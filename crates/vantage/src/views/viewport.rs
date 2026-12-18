@@ -14,7 +14,10 @@ impl VantageApp {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::AnyElement {
+        if self.active_section == NavSection::Changes && self.selected_repo().is_some() {
+            return self.render_workbench(window, cx);
+        }
         let banner = self.render_scan_error_banner();
         let content = if self.repos.is_empty() {
             self.render_empty_repos(cx).into_any_element()
@@ -36,6 +39,7 @@ impl VantageApp {
                 self.settings.right_panel_open, self.settings.right_panel_fraction
             )))
             .overflow_y_scroll()
+            .track_scroll(&self.repo_list_scroll)
             .child(
                 div()
                     .flex()
@@ -49,6 +53,7 @@ impl VantageApp {
                     .when_some(banner, |shell, banner| shell.child(banner))
                     .child(content),
             )
+            .into_any_element()
     }
 
     /// Scan failures from the last refresh, shown above whichever section is

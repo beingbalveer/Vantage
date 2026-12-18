@@ -2,8 +2,10 @@
 //!
 //! Hex values are the Tailwind v4 `theme.css` tokens (the app pins
 //! `tailwindcss@4.3.3`) converted from OKLCH to sRGB, so every value below is
-//! the colour the browser actually paints. Nothing here is invented: each field
-//! maps to a class used in `src/App.tsx` / `src/components/*.tsx`.
+//! the colour the browser actually paints. Each field maps to a class used in
+//! `src/App.tsx` / `src/components/*.tsx`, with one documented exception:
+//! `SLATE_550`, a Vantage-only step that keeps secondary metadata readable on
+//! every surface.
 
 use gpui::{px, rgb, FontWeight, Pixels, Rgba};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,6 +22,11 @@ pub const SLATE_200: u32 = 0xe2e8f0;
 pub const SLATE_300: u32 = 0xcad5e2;
 pub const SLATE_400: u32 = 0x90a1b9;
 pub const SLATE_500: u32 = 0x62748e;
+/// A Vantage-only step between `SLATE_500` and `SLATE_600`. Tailwind has no
+/// value that is both visibly quieter than body text and comfortably above
+/// 4.5:1 on the tinted surfaces metadata sits on: slate-500 falls to 4.35:1 on
+/// slate-100. `SLATE_550` stays at 5.58:1 or better on every one of them.
+pub const SLATE_550: u32 = 0x59636e;
 pub const SLATE_600: u32 = 0x45556c;
 pub const SLATE_700: u32 = 0x314158;
 pub const SLATE_800: u32 = 0x1d293d;
@@ -157,7 +164,7 @@ pub fn scaled_px(base: f32, area: TextArea) -> Pixels {
 
 /// Height of the merged app header. The macOS traffic lights are centered in
 /// this band, so changing it also means changing `traffic_light_position`.
-pub const HEADER_HEIGHT: Pixels = px(42.0);
+pub const HEADER_HEIGHT: Pixels = px(40.0);
 
 pub const W_MEDIUM: FontWeight = FontWeight(500.0);
 pub const W_SEMIBOLD: FontWeight = FontWeight(600.0);
@@ -179,11 +186,11 @@ pub struct Theme {
     // Sidebar navigation
     pub nav_active_bg: Rgba,   // bg-slate-100        / dark:bg-slate-800
     pub nav_active_text: Rgba, // text-slate-900      / dark:text-slate-100
-    pub nav_idle_text: Rgba,   // text-slate-600      / dark:text-slate-400
+    pub nav_idle_text: Rgba,   // text-slate-550      / dark:text-slate-400
     pub nav_hover_bg: Rgba,    // hover:bg-slate-50   / dark:hover:bg-slate-800/50
     pub nav_hover_text: Rgba,  // hover:text-slate-900 / dark:hover:text-slate-100
     pub icon_idle: Rgba,       // text-slate-400      / dark:text-slate-500
-    pub label_muted: Rgba,     // text-slate-600      / dark:text-slate-300
+    pub label_muted: Rgba,     // text-slate-550      / dark:text-slate-300
     pub subtle_bg: Rgba,       // bg-slate-50         / dark:bg-slate-800/70
 
     // Accent
@@ -199,6 +206,12 @@ pub struct Theme {
     pub secondary_bg_hover: Rgba, // bg-slate-50    / dark:bg-slate-700
     pub secondary_border: Rgba,   // border-slate-200 / dark:border-slate-700
     pub secondary_text: Rgba,     // text-slate-700 / dark:text-slate-200
+    /// Face and label of a button that cannot run. Disabled controls are exempt
+    /// from WCAG 1.4.3, but a disabled button still shows its word, so the pair
+    /// is measured: it clears AA in both appearances and reads as unavailable
+    /// rather than merely faded.
+    pub disabled_bg: Rgba,
+    pub disabled_text: Rgba,
 
     // Tables
     pub table_head_bg: Rgba, // bg-slate-50/70   / dark:bg-slate-900/50
@@ -207,10 +220,11 @@ pub struct Theme {
     pub row_border: Rgba,    // divide-slate-200 / dark:divide-slate-800
     pub text_soft: Rgba,     // text-slate-800   / dark:text-slate-200
     pub text_body: Rgba,     // text-slate-600   / dark:text-slate-300
-    /// Useful secondary text — timestamps, branches, paths, counts. Chosen so
-    /// every pair stays at or above WCAG AA (4.5:1) on both the panel and the
-    /// app background. See the contrast tests at the bottom of this file.
-    pub text_meta: Rgba, // text-slate-600 / dark:text-slate-400
+    /// Useful secondary text — timestamps, branches, paths, counts. It is a
+    /// step quieter than [`Theme::text_body`] but stays at or above WCAG AA
+    /// (4.5:1) on every surface it lands on. See the contrast tests at the
+    /// bottom of this file.
+    pub text_meta: Rgba, // text-slate-550 / dark:text-slate-400
     /// Decorative only: separators, disabled glyphs and the large empty-state
     /// icon. It measures below 4.5:1 in both themes, so it must not carry text.
     pub text_dim: Rgba, // text-slate-400 / dark:text-slate-600
@@ -263,11 +277,11 @@ impl Theme {
 
             nav_active_bg: rgb(SLATE_100),
             nav_active_text: rgb(SLATE_900),
-            nav_idle_text: rgb(SLATE_600),
+            nav_idle_text: rgb(SLATE_550),
             nav_hover_bg: rgb(SLATE_50),
             nav_hover_text: rgb(SLATE_900),
             icon_idle: rgb(SLATE_400),
-            label_muted: rgb(SLATE_600),
+            label_muted: rgb(SLATE_550),
             subtle_bg: rgb(SLATE_50),
 
             accent: rgb(BLUE_600),
@@ -281,6 +295,8 @@ impl Theme {
             secondary_bg_hover: rgb(SLATE_50),
             secondary_border: rgb(SLATE_200),
             secondary_text: rgb(SLATE_700),
+            disabled_bg: rgb(SLATE_100),
+            disabled_text: rgb(SLATE_550),
 
             table_head_bg: alpha(rgb(SLATE_50), 0.7),
             group_head_bg: alpha(rgb(SLATE_50), 0.9),
@@ -288,7 +304,7 @@ impl Theme {
             row_border: rgb(SLATE_200),
             text_soft: rgb(SLATE_800),
             text_body: rgb(SLATE_600),
-            text_meta: rgb(SLATE_600),
+            text_meta: rgb(SLATE_550),
             text_dim: rgb(SLATE_400),
 
             status_amber: rgb(AMBER_700),
@@ -353,6 +369,8 @@ impl Theme {
             secondary_bg_hover: rgb(SLATE_700),
             secondary_border: rgb(SLATE_700),
             secondary_text: rgb(SLATE_200),
+            disabled_bg: rgb(SLATE_800),
+            disabled_text: rgb(SLATE_400),
 
             table_head_bg: alpha(rgb(SLATE_900), 0.5),
             group_head_bg: alpha(rgb(SLATE_800), 0.5),
@@ -435,35 +453,79 @@ mod tests {
         assert_contrast(label, foreground, background, 4.5);
     }
 
+    /// Flatten a translucent colour over an opaque base so a measurement uses
+    /// the colour the screen actually paints.
+    fn over(foreground: Rgba, background: Rgba) -> Rgba {
+        assert!(
+            background.a >= 1.0,
+            "the base colour must be opaque before flattening"
+        );
+        let alpha = foreground.a;
+        let mix = |front: f32, back: f32| front * alpha + back * (1.0 - alpha);
+        Rgba {
+            r: mix(foreground.r, background.r),
+            g: mix(foreground.g, background.g),
+            b: mix(foreground.b, background.b),
+            a: 1.0,
+        }
+    }
+
+    /// The surfaces metadata is painted on, flattened to opaque colours.
+    fn metadata_surfaces(theme: &Theme) -> Vec<(&'static str, Rgba)> {
+        vec![
+            ("panel", theme.panel),
+            ("app", theme.bg_app),
+            ("subtle", over(theme.subtle_bg, theme.panel)),
+            ("nav active", theme.nav_active_bg),
+            ("group head", over(theme.group_head_bg, theme.panel)),
+            ("table head", over(theme.table_head_bg, theme.panel)),
+            ("row hover", over(theme.row_hover_bg, theme.panel)),
+        ]
+    }
+
     #[test]
     fn metadata_text_meets_wcag_aa_in_both_themes() {
         for (appearance, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
-            for (surface, background) in [("panel", theme.panel), ("app", theme.bg_app)] {
-                assert_text_contrast(
-                    &format!("{appearance} text_meta on {surface}"),
-                    theme.text_meta,
-                    background,
-                );
-                assert_text_contrast(
-                    &format!("{appearance} text_body on {surface}"),
-                    theme.text_body,
-                    background,
-                );
+            for (surface, background) in metadata_surfaces(&theme) {
+                for (name, color) in [
+                    ("text_meta", theme.text_meta),
+                    ("label_muted", theme.label_muted),
+                    ("nav_idle_text", theme.nav_idle_text),
+                    ("text_body", theme.text_body),
+                    ("text_soft", theme.text_soft),
+                ] {
+                    assert_text_contrast(
+                        &format!("{appearance} {name} on {surface}"),
+                        color,
+                        background,
+                    );
+                }
             }
             assert_text_contrast(
                 &format!("{appearance} text_app on panel"),
                 theme.text_app,
                 theme.panel,
             );
-            assert_text_contrast(
-                &format!("{appearance} text_soft on panel"),
-                theme.text_soft,
-                theme.panel,
+        }
+    }
+
+    #[test]
+    fn metadata_stays_quieter_than_body_text() {
+        for (appearance, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            assert!(
+                contrast(theme.text_meta, theme.panel) < contrast(theme.text_body, theme.panel),
+                "{appearance} text_meta should sit below text_body in the hierarchy"
             );
+        }
+    }
+
+    #[test]
+    fn disabled_button_text_meets_wcag_aa_in_both_themes() {
+        for (appearance, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
             assert_text_contrast(
-                &format!("{appearance} label_muted on panel"),
-                theme.label_muted,
-                theme.panel,
+                &format!("{appearance} disabled_text on disabled_bg"),
+                theme.disabled_text,
+                theme.disabled_bg,
             );
         }
     }

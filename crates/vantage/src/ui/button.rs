@@ -153,7 +153,9 @@ pub fn destructive_button(theme: &Theme, label: impl IntoElement) -> Div {
 }
 
 /// The disabled face of [`accent_button`]: same footprint, flat and muted, so a
-/// button that cannot run looks unavailable instead of just faded.
+/// button that cannot run looks unavailable instead of just faded. The label
+/// still clears WCAG AA on its own fill, so it can be read at a glance while the
+/// button is unavailable.
 pub fn disabled_button(theme: &Theme, label: impl IntoElement) -> Div {
     div()
         .flex()
@@ -163,11 +165,11 @@ pub fn disabled_button(theme: &Theme, label: impl IntoElement) -> Div {
         .h(px(ROW_CONTROL_HEIGHT))
         .px(px(14.0))
         .rounded(px(RADIUS_MD))
-        .bg(crate::theme::alpha(theme.label_muted, 0.14))
+        .bg(theme.disabled_bg)
         .whitespace_nowrap()
         .flex_shrink_0()
         .xs()
         .medium()
-        .fg(theme.label_muted)
+        .fg(theme.disabled_text)
         .child(label)
 }

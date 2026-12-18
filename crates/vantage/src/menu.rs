@@ -41,6 +41,7 @@ actions!(
         SelectPrevRepo,
         SelectNextRepo,
         OpenRepo,
+        FocusRepoSearch,
         DismissModal,
     ]
 );
@@ -69,6 +70,8 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
         KeyBinding::new("up", SelectPrevRepo, Some(REPO_LIST_KEY_CONTEXT)),
         KeyBinding::new("down", SelectNextRepo, Some(REPO_LIST_KEY_CONTEXT)),
         KeyBinding::new("enter", OpenRepo, Some(REPO_LIST_KEY_CONTEXT)),
+        // ⌘K puts the caret in the inventory search without changing its text.
+        KeyBinding::new("cmd-k", FocusRepoSearch, None),
         // Dialogs own Escape while they are open. The card carries the context,
         // so this matches no matter which control inside has focus. Tab is
         // handled by the focused control, where a Window is available.
@@ -197,6 +200,12 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
         let app = app.clone();
         move |_: &OpenRepo, cx: &mut App| {
             app.update(cx, |app, cx| app.open_selected(cx));
+        }
+    });
+    cx.on_action({
+        let app = app.clone();
+        move |_: &FocusRepoSearch, cx: &mut App| {
+            app.update(cx, |app, cx| app.focus_repo_search(cx));
         }
     });
     cx.on_action({

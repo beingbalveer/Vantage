@@ -65,6 +65,9 @@ impl StatusKind {
         }
     }
 
+    /// The non-colour cue for this state. Every kind has its own glyph so the
+    /// indicators stay distinguishable in greyscale and under colour-vision
+    /// differences; colour is always redundant with this shape and the label.
     pub fn icon(self) -> &'static str {
         match self {
             Self::Conflict => "alert-triangle",
@@ -75,6 +78,8 @@ impl StatusKind {
         }
     }
 
+    /// Redundant emphasis only: callers always render [`StatusKind::icon`] and
+    /// a word or count beside it.
     pub fn color(self, theme: &Theme) -> Rgba {
         match self {
             Self::Conflict | Self::Behind(_) => theme.status_red,
@@ -176,7 +181,7 @@ fn badge(theme: &Theme, kind: StatusKind, density: BadgeDensity) -> Div {
     // exceptions carry the colour and words.
     if kind == StatusKind::Clean {
         return div().flex().items_center().flex_shrink_0().child(icon(
-            "circle-check-big",
+            kind.icon(),
             IconSize::Xxs,
             theme.label_muted,
         ));
@@ -255,5 +260,53 @@ mod tests {
         );
         assert_eq!(StatusKind::Clean.compact_label().as_deref(), Some("Clean"));
         assert_eq!(StatusKind::Changes(4).label(), "4 changes");
+    }
+
+    fn every_kind() -> [StatusKind; 5] {
+        [
+            StatusKind::Conflict,
+            StatusKind::Changes(2),
+            StatusKind::Ahead(2),
+            StatusKind::Behind(2),
+            StatusKind::Clean,
+        ]
+    }
+
+    #[test]
+    fn every_status_has_a_distinct_glyph_and_a_word() {
+        let kinds = every_kind();
+        for kind in kinds {
+            assert!(!kind.icon().is_empty(), "{kind:?} needs a non-colour cue");
+            assert!(
+                !kind.label().is_empty(),
+                "{kind:?} needs a word for its tooltip"
+            );
+            assert!(
+                kind.compact_label().is_some_and(|label| !label.is_empty()),
+                "{kind:?} needs a compact label"
+            );
+        }
+        for (index, kind) in kinds.iter().enumerate() {
+            for other in &kinds[index + 1..] {
+                assert_ne!(
+                    kind.icon(),
+                    other.icon(),
+                    "{kind:?} and {other:?} must not share a glyph"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_status_glyph_is_shipped_with_the_app() {
+        for kind in every_kind() {
+            assert!(
+                crate::icons::ALL
+                    .iter()
+                    .any(|(name, _)| *name == kind.icon()),
+                "{kind:?} points at {}, which the asset registry does not ship",
+                kind.icon()
+            );
+        }
     }
 }

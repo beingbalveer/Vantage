@@ -2,7 +2,7 @@
 
 use gpui::{deferred, div, prelude::*, px, Context, Div, IntoElement, Styled, Window};
 
-use crate::app::{DetailsState, InspectorTab, RepoOp, VantageApp};
+use crate::app::{BranchPromptKind, DetailsState, InspectorTab, RepoOp, VantageApp};
 use crate::theme::Theme;
 use crate::ui::{
     accent_button, accent_button_with, checkbox, disabled_button, label_tooltip, secondary_button,
@@ -31,8 +31,6 @@ impl VantageApp {
         };
         let tab = self.inspector_tab;
         let expanded = self.expanded_file.clone();
-        let copied = self.copied_path;
-        let menu_open = self.group_menu_open;
         let theme = self.theme;
 
         let panel = div()
@@ -47,8 +45,8 @@ impl VantageApp {
             .bg(theme.panel)
             .border_l_1()
             .border_color(theme.divider)
-            .child(self.render_inspector_header(&repo, copied, layout.compact_inspector(), cx))
-            .child(self.render_inspector_tabs(&repo, menu_open, cx))
+            .child(self.render_inspector_header(&repo, layout.compact_inspector(), cx))
+            .child(self.render_inspector_tabs(&repo, cx))
             .child({
                 // A commit view owns its own scrolling: the file list and the
                 // diff each scroll, the tab around them does not.
@@ -161,13 +159,13 @@ impl VantageApp {
     fn render_inspector_header(
         &self,
         repo: &crate::model::Repository,
-        copied: bool,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let path = repo.local_path.clone();
 
+        // The group selector is repository metadata, so it belongs beside the
+        // name rather than in the tab row below.
         let title = div()
             .flex()
             .items_center()
@@ -176,17 +174,18 @@ impl VantageApp {
             .min_w(px(0.0))
             .child(
                 div()
-                    .flex_1()
+                    .flex_shrink()
                     .min_w(px(0.0))
                     .display_lg()
                     .font_weight(crate::theme::W_MEDIUM)
                     .fg(theme.text_app)
                     .truncate()
                     .child(repo.name.clone()),
-            );
+            )
+            .child(self.render_group_dropdown(repo, self.group_menu_open, cx));
 
-        // The branch gives way first; the path keeps a minimum column so it
-        // stays identifiable even beside a long branch name.
+        // The branch is the only metadata under the name now that the full
+        // path lives in the repository list and its tooltip.
         let branch_tip = repo.current_branch.clone();
         let branch = div()
             .flex()
@@ -214,45 +213,8 @@ impl VantageApp {
                     .child(repo.current_branch.clone()),
             );
 
-        let path_for_click = path.clone();
-        let path_for_tip = path.clone();
-        let path_link = div()
-            .debug_selector(|| "copy-path".to_string())
-            .id("copy-path")
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .flex_1()
-            .min_w(px(96.0))
-            .cursor_pointer()
-            .text_size(crate::theme::scaled_px(
-                10.0,
-                crate::theme::TextArea::Interface,
-            ))
-            .line_height(px(14.0))
-            .font_family(crate::theme::FONT_MONO)
-            .fg(theme.text_dim)
-            .hover(move |s| s.fg(theme.text_app))
-            .on_click(cx.listener(move |this, _e, _w, cx| {
-                this.copy_local_path(path_for_click.clone(), cx);
-            }))
-            .tooltip(move |_window, cx| {
-                cx.new(|_| crate::ui::TextTooltip::new(theme, path_for_tip.clone()))
-                    .into()
-            })
-            .child(div().flex_1().min_w(px(0.0)).truncate().child(path.clone()))
-            .child(icon(
-                if copied { "check" } else { "copy" },
-                IconSize::Xs,
-                if copied {
-                    theme.status_green
-                } else {
-                    theme.icon_idle
-                },
-            ));
-
         let meta = div()
-            .debug_selector(|| "inspector-path".to_string())
+            .debug_selector(|| "inspector-meta".to_string())
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -260,9 +222,7 @@ impl VantageApp {
             .min_w(px(0.0))
             .xs()
             .fg(theme.label_muted)
-            .child(branch)
-            .child(div().flex_shrink_0().child("·"))
-            .child(path_link);
+            .child(branch);
 
         let menu = div()
             .debug_selector(|| "repo-menu".to_string())
@@ -285,12 +245,11 @@ impl VantageApp {
                     let uncommitted = repo.uncommitted_files.len();
                     let stashes = repo.stash_count;
                     move |this, event: &gpui::MouseDownEvent, _w, cx| {
-                        this.open_repo_menu(
+                        this.open_inspector_repo_menu(
                             &menu_repo,
                             &menu_name,
                             uncommitted,
                             stashes,
-                            false,
                             f32::from(event.position.x),
                             f32::from(event.position.y),
                             cx,
@@ -299,9 +258,8 @@ impl VantageApp {
                 }),
             );
 
-        let close = crate::ui::icon_button(&theme, "x", "close-inspector", "Close details panel")
-            .debug_selector(|| "close-inspector".to_string())
-            .on_click(cx.listener(|this, _e, _w, cx| this.close_right_panel(cx)));
+        // Closing the pane is a labelled row in the overflow menu; the header
+        // itself no longer carries a bare ×.
         let actions = self.render_action_buttons(repo, compact, cx);
 
         let header = div()
@@ -314,8 +272,8 @@ impl VantageApp {
             .border_color(theme.divider);
 
         if compact {
-            // Two rows: identity above (with the menu and close always in the
-            // corner), path and compact git actions below. Nothing can paint
+            // Two rows: identity and its group above (with the menu in the
+            // corner), branch and compact git actions below. Nothing can paint
             // under the action buttons because they own their own column.
             return header
                 .gap(px(8.0))
@@ -327,8 +285,7 @@ impl VantageApp {
                         .w_full()
                         .min_w(px(0.0))
                         .child(title)
-                        .child(menu)
-                        .child(close),
+                        .child(menu),
                 )
                 .child(
                     div()
@@ -365,8 +322,7 @@ impl VantageApp {
                     .gap(px(2.0))
                     .flex_shrink_0()
                     .child(menu)
-                    .child(actions)
-                    .child(close),
+                    .child(actions),
             )
     }
 
@@ -464,7 +420,6 @@ impl VantageApp {
     fn render_inspector_tabs(
         &self,
         repo: &crate::model::Repository,
-        menu_open: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
@@ -501,19 +456,200 @@ impl VantageApp {
             );
         }
 
-        // The group selector lives here rather than in its own band: it is a
-        // rare action, and this row already has the space for it.
+        // The tab row holds only tabs; the group selector moved up beside the
+        // repository name, where it reads as repository metadata.
         div()
             .flex()
             .items_center()
-            .justify_between()
             .gap(px(16.0))
             .px(px(24.0))
             .pt(px(12.0))
             .border_b_1()
             .border_color(theme.divider)
             .child(tab_row)
-            .child(self.render_group_dropdown(repo, menu_open, cx))
+    }
+
+    /// The clean-tree state: a calm status line, the actions worth taking next,
+    /// and just enough repository context to orient without turning the mostly
+    /// empty pane into a dashboard.
+    fn render_clean_launchpad(
+        &self,
+        repo: &crate::model::Repository,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let editor_path = repo.local_path.clone();
+        let terminal_path = repo.local_path.clone();
+
+        let mut quick_actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                secondary_button(&theme, "Open in Editor", Some("folder-git-2"))
+                    .id("clean-open-editor")
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_in_editor(editor_path.clone(), cx);
+                    })),
+            )
+            .child(
+                secondary_button(&theme, "Open in Terminal", Some("chevron-right"))
+                    .id("clean-open-terminal")
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_in_terminal(terminal_path.clone(), cx);
+                    })),
+            );
+        if !repo.is_detached {
+            let branch_repo = repo.id.clone();
+            let branch_base = repo.current_branch.clone();
+            quick_actions = quick_actions.child(
+                secondary_button(&theme, "New Branch", Some("plus"))
+                    .id("clean-new-branch")
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.start_branch_prompt(
+                            &branch_repo,
+                            BranchPromptKind::Create {
+                                base: branch_base.clone(),
+                            },
+                            cx,
+                        );
+                    })),
+            );
+        }
+        if repo.has_remote {
+            let remote_repo = repo.id.clone();
+            quick_actions = quick_actions.child(
+                secondary_button(&theme, "Open on Remote", Some("external-link"))
+                    .id("clean-open-remote")
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_repo_remote(&remote_repo, cx);
+                    })),
+            );
+        }
+
+        let mut context = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .min_w(px(0.0))
+            .border_t_1()
+            .border_color(theme.divider)
+            .pt(px(12.0));
+
+        if let Some(commit) = repo.recent_commits.first() {
+            context = context.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .mono_xs()
+                                    .flex_shrink_0()
+                                    .fg(theme.text_body)
+                                    .child(commit.sha.clone()),
+                            )
+                            .child(
+                                div()
+                                    .xs()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .fg(theme.text_soft)
+                                    .child(commit.message.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .xs()
+                            .truncate()
+                            .fg(theme.label_muted)
+                            .child(format!("{} · {}", commit.author, commit.relative_time)),
+                    ),
+            );
+        }
+
+        if let Some(sync) = sync_summary(repo) {
+            context = context.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w(px(0.0))
+                    .child(icon("git-branch", IconSize::Xxs, theme.text_dim))
+                    .child(div().xs().truncate().fg(theme.text_meta).child(sync)),
+            );
+        }
+
+        if repo.stash_count > 0 {
+            context = context.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon("layers", IconSize::Xxs, theme.text_dim))
+                    .child(
+                        div()
+                            .xs()
+                            .fg(theme.text_meta)
+                            .child(match repo.stash_count {
+                                1 => "1 stash".to_string(),
+                                count => format!("{count} stashes"),
+                            }),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .w_full()
+            .min_w(px(0.0))
+            .py(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon("circle-check-big", IconSize::Sm, theme.status_green))
+                    .child(
+                        div()
+                            .xs()
+                            .fg(theme.text_meta)
+                            .child("Working tree is clean on"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.nav_active_bg)
+                            .mono_xs()
+                            .fg(theme.text_body)
+                            .child(repo.current_branch.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(div().xs().fg(theme.label_muted).child("Quick actions"))
+                    .child(quick_actions),
+            )
+            .child(context)
     }
 
     fn render_changes_tab(
@@ -525,25 +661,7 @@ impl VantageApp {
         let theme = self.theme;
 
         if repo.uncommitted_files.is_empty() {
-            return div()
-                .flex()
-                .justify_center()
-                .py(px(48.0))
-                .xs()
-                .fg(theme.label_muted)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child("Working tree is clean on")
-                        .child(
-                            div()
-                                .mono_xs()
-                                .fg(theme.text_body)
-                                .child(format!("{}.", repo.current_branch)),
-                        ),
-                );
+            return self.render_clean_launchpad(repo, cx);
         }
 
         // One control for the whole list: ticked means every file is staged, so
@@ -1942,8 +2060,9 @@ impl VantageApp {
     /// The git actions for the repository, sized for the header band.
     ///
     /// In the compact header the buttons keep their icon and count but drop
-    /// the words, so the path column beside them keeps enough room to identify
-    /// the repository. The tooltip still spells out the action.
+    /// the words, so the branch line beside them keeps enough room to identify
+    /// the repository. The tooltip still spells out the action, including why a
+    /// disabled control cannot run.
     fn render_action_buttons(
         &self,
         repo: &crate::model::Repository,
@@ -1985,17 +2104,58 @@ impl VantageApp {
         } else {
             "Pull".to_string()
         };
+        let upstream_label = upstream_ref(repo).unwrap_or_else(|| "origin".to_string());
         let push_tip = if ahead > 0 {
-            format!("Push {ahead} commits to origin")
+            format!("Push {ahead} commits to {upstream_label}")
         } else {
-            "Push to origin".to_string()
+            format!("Push to {upstream_label}")
         };
         let pull_tip = if behind > 0 {
-            format!("Pull {behind} commits from origin")
+            format!("Pull {behind} commits from {upstream_label}")
         } else {
-            "Pull from origin".to_string()
+            format!("Pull from {upstream_label}")
+        };
+        // A disabled control still has to explain itself: the tooltip says
+        // exactly which precondition is missing instead of leaving a dead
+        // button.
+        let push_disabled_tip = if busy {
+            "Wait for the current git operation to finish".to_string()
+        } else if !repo.has_remote {
+            "No remote — add an origin to push".to_string()
+        } else if let Some(reason) = repo.push_blocked_reason() {
+            reason.to_string()
+        } else {
+            format!("Nothing to push — 0 commits ahead of {upstream_label}")
+        };
+        let pull_disabled_tip = if busy {
+            "Wait for the current git operation to finish".to_string()
+        } else if !repo.has_remote {
+            "No remote — add an origin to pull".to_string()
+        } else if !repo.has_upstream {
+            format!(
+                "Nothing to pull — {} has no upstream yet",
+                repo.current_branch
+            )
+        } else {
+            format!("Nothing to pull — up to date with {upstream_label}")
+        };
+        let push_tooltip = if can_push {
+            push_tip.clone()
+        } else {
+            push_disabled_tip
+        };
+        let pull_tooltip = if can_pull {
+            pull_tip.clone()
+        } else {
+            pull_disabled_tip
+        };
+        let fetch_tip = match self.last_fetch_at {
+            Some(at) => format!("Fetch origin — Last fetched {}", relative_ago(at.elapsed())),
+            None => "Fetch origin".to_string(),
         };
         let fetch_id = repo.id.clone();
+        let editor_path = repo.local_path.clone();
+        let terminal_path = repo.local_path.clone();
         let gap = if compact { 4.0 } else { 8.0 };
 
         let spinner_leading = |theme: &Theme, kind: RepoOp, id: &str| {
@@ -2022,6 +2182,25 @@ impl VantageApp {
             .gap(px(gap))
             .flex_shrink_0()
             .child(
+                crate::ui::icon_button(&theme, "folder-git-2", "open-in-editor", "Open in Editor")
+                    .debug_selector(|| "open-in-editor".to_string())
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_in_editor(editor_path.clone(), cx);
+                    })),
+            )
+            .child(
+                crate::ui::icon_button(
+                    &theme,
+                    "chevron-right",
+                    "open-in-terminal",
+                    "Open in Terminal",
+                )
+                .debug_selector(|| "open-in-terminal".to_string())
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.open_in_terminal(terminal_path.clone(), cx);
+                })),
+            )
+            .child(
                 div()
                     .flex()
                     .items_center()
@@ -2040,19 +2219,39 @@ impl VantageApp {
                                 .into()
                         })
                         .into_any_element()
-                    } else {
+                    } else if can_pull {
                         secondary_button(&theme, pull_label, Some("arrow-down"))
                             .debug_selector(|| "pull-selected".to_string())
                             .id("pull-selected")
                             .tooltip(move |_window, cx| {
-                                cx.new(|_| crate::ui::TextTooltip::new(theme, pull_tip.clone()))
+                                cx.new(|_| crate::ui::TextTooltip::new(theme, pull_tooltip.clone()))
                                     .into()
                             })
-                            .when(!can_pull, |d| d.opacity(0.5))
-                            .when(can_pull, |d| {
-                                d.on_click(cx.listener(|this, _e, _w, cx| this.pull_selected(cx)))
-                            })
+                            .on_click(cx.listener(|this, _e, _w, cx| this.pull_selected(cx)))
                             .into_any_element()
+                    } else {
+                        // A disabled control uses the token-based face rather
+                        // than dimming the enabled one, which would drop the
+                        // label below AA contrast. The tooltip still explains
+                        // why there is nothing to pull.
+                        disabled_button(
+                            &theme,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon("arrow-down", IconSize::Sm, theme.disabled_text))
+                                .child(pull_label),
+                        )
+                        .debug_selector(|| "pull-selected".to_string())
+                        .id("pull-selected")
+                        .h(px(HIT_TARGET_MIN))
+                        .px(px(12.0))
+                        .tooltip(move |_window, cx| {
+                            cx.new(|_| crate::ui::TextTooltip::new(theme, pull_tooltip.clone()))
+                                .into()
+                        })
+                        .into_any_element()
                     })
                     .child(if running == Some(RepoOp::Push) {
                         secondary_button_with(
@@ -2067,19 +2266,37 @@ impl VantageApp {
                                 .into()
                         })
                         .into_any_element()
-                    } else {
+                    } else if can_push {
                         secondary_button(&theme, push_label, Some("arrow-up"))
                             .debug_selector(|| "push-selected".to_string())
                             .id("push-selected")
                             .tooltip(move |_window, cx| {
-                                cx.new(|_| crate::ui::TextTooltip::new(theme, push_tip.clone()))
+                                cx.new(|_| crate::ui::TextTooltip::new(theme, push_tooltip.clone()))
                                     .into()
                             })
-                            .when(!can_push, |d| d.opacity(0.5))
-                            .when(can_push, |d| {
-                                d.on_click(cx.listener(|this, _e, _w, cx| this.push_selected(cx)))
-                            })
+                            .on_click(cx.listener(|this, _e, _w, cx| this.push_selected(cx)))
                             .into_any_element()
+                    } else {
+                        // Same disabled face as Pull, and the same explanation
+                        // in the tooltip; never an opacity dim.
+                        disabled_button(
+                            &theme,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon("arrow-up", IconSize::Sm, theme.disabled_text))
+                                .child(push_label),
+                        )
+                        .debug_selector(|| "push-selected".to_string())
+                        .id("push-selected")
+                        .h(px(HIT_TARGET_MIN))
+                        .px(px(12.0))
+                        .tooltip(move |_window, cx| {
+                            cx.new(|_| crate::ui::TextTooltip::new(theme, push_tooltip.clone()))
+                                .into()
+                        })
+                        .into_any_element()
                     })
                     .child(if running == Some(RepoOp::Fetch) {
                         secondary_button_with(
@@ -2107,7 +2324,7 @@ impl VantageApp {
                         .debug_selector(|| "fetch-origin".to_string())
                         .id("fetch-origin")
                         .tooltip(move |_window, cx| {
-                            cx.new(|_| crate::ui::TextTooltip::new(theme, "Fetch origin"))
+                            cx.new(|_| crate::ui::TextTooltip::new(theme, fetch_tip.clone()))
                                 .into()
                         })
                         .when(!can_fetch, |d| d.opacity(0.5))
@@ -2148,7 +2365,7 @@ fn split_path(path: &str) -> (String, String) {
 /// Colour carries the meaning (added / removed / hunk) and a faint tint marks
 /// the changed rows, so the block reads the same in light and dark mode instead
 /// of being a single dark slab.
-fn preview_row(theme: &Theme, line: &crate::model::PreviewLine) -> Div {
+pub(crate) fn preview_row(theme: &Theme, line: &crate::model::PreviewLine) -> Div {
     use crate::model::PreviewKind;
 
     let (sign, color, background) = match line.kind {
@@ -2235,14 +2452,71 @@ fn branch_tooltip(branch: &crate::model::BranchInfo) -> String {
     lines.join("\n")
 }
 
+/// The remote-tracking ref the checked-out branch follows, when the model
+/// knows it. Details carry the exact name; the overview snapshot only knows
+/// that an upstream exists, so it falls back to the usual `origin/<branch>`.
+fn upstream_ref(repo: &crate::model::Repository) -> Option<String> {
+    if !repo.has_upstream || repo.is_detached {
+        return None;
+    }
+    repo.branches
+        .iter()
+        .find(|branch| branch.is_current)
+        .and_then(|branch| branch.upstream.clone())
+        .or_else(|| Some(format!("origin/{}", repo.current_branch)))
+}
+
+/// How the branch stands relative to its upstream, in one calm line.
+fn sync_summary(repo: &crate::model::Repository) -> Option<String> {
+    if repo.is_detached {
+        return Some("HEAD is detached".to_string());
+    }
+    let Some(upstream) = upstream_ref(repo) else {
+        return Some(if repo.has_remote {
+            "No upstream yet — push to publish the branch".to_string()
+        } else {
+            "No remote".to_string()
+        });
+    };
+    Some(match (repo.ahead_count.max(0), repo.behind_count.max(0)) {
+        (0, 0) => format!("Up to date with {upstream}"),
+        (ahead, 0) => format!("{ahead} ahead of {upstream}"),
+        (0, behind) => format!("{behind} behind {upstream}"),
+        (ahead, behind) => format!("{ahead} ahead, {behind} behind {upstream}"),
+    })
+}
+
+/// A short, human relative time for tooltips ("4m ago", "2h ago").
+fn relative_ago(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        "just now".to_string()
+    } else if seconds < 3_600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3_600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{px, size, AppContext, TestAppContext};
 
-    use super::{shows_commit_bar, split_path};
+    use super::{relative_ago, shows_commit_bar, split_path};
     use crate::app::{InspectorTab, VantageApp};
     use crate::model::{RepoSyncState, Repository};
     use crate::root::RootView;
+    use std::time::Duration;
+
+    #[test]
+    fn relative_fetch_times_stay_short() {
+        assert_eq!(relative_ago(Duration::from_secs(20)), "just now");
+        assert_eq!(relative_ago(Duration::from_secs(4 * 60)), "4m ago");
+        assert_eq!(relative_ago(Duration::from_secs(3 * 3_600)), "3h ago");
+        assert_eq!(relative_ago(Duration::from_secs(2 * 86_400)), "2d ago");
+    }
 
     #[test]
     fn split_path_keeps_the_file_name() {
@@ -2265,22 +2539,18 @@ mod tests {
     }
 
     #[gpui::test]
-    fn long_path_stays_clear_of_the_header_actions(cx: &mut TestAppContext) {
+    fn long_identity_stays_clear_of_the_header_actions(cx: &mut TestAppContext) {
         let app = cx.new(VantageApp::new);
         let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
 
-        let long_path = format!(
-            "/private/var/folders/{}/{}",
-            "x".repeat(120),
-            "vantage-repository"
-        );
+        let long_name = format!("vantage-{}", "repository-".repeat(10));
         app.update(cx, |app, _cx| {
             app.settings.right_panel_open = true;
             app.repos.push(Repository {
                 id: "repo-1".to_string(),
-                name: "vantage".to_string(),
+                name: long_name,
                 workspace: "Ungrouped".to_string(),
-                local_path: long_path,
+                local_path: "/tmp/vantage-repository".to_string(),
                 head_sha: None,
                 has_remote: true,
                 stash_count: 0,
@@ -2311,20 +2581,20 @@ mod tests {
             let header = cx
                 .debug_bounds("inspector-header")
                 .expect("inspector header bounds");
-            let path = cx
-                .debug_bounds("inspector-path")
-                .expect("inspector path bounds");
+            let meta = cx
+                .debug_bounds("inspector-meta")
+                .expect("inspector metadata bounds");
             let actions = cx
                 .debug_bounds("inspector-actions")
                 .expect("inspector action bounds");
             assert!(
-                path.left() >= header.left() && path.right() <= header.right(),
-                "path {path:?} must stay inside the header {header:?}"
+                meta.left() >= header.left() && meta.right() <= header.right(),
+                "metadata {meta:?} must stay inside the header {header:?}"
             );
-            if actions.left() > path.left() + px(1.0) {
+            if actions.left() > meta.left() + px(1.0) {
                 assert!(
-                    path.right() <= actions.left(),
-                    "path {path:?} must stay left of the action cluster {actions:?}"
+                    meta.right() <= actions.left(),
+                    "metadata {meta:?} must stay left of the action cluster {actions:?}"
                 );
             }
             assert!(

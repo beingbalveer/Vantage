@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     deferred, div, prelude::*, px, rgba, ClipboardItem, Context, FocusHandle, IntoElement,
-    KeyDownEvent, MouseButton, PathPromptOptions, Window, WindowAppearance,
+    KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, Window, WindowAppearance,
 };
 
 use crate::backend::details::RepoDetails;
@@ -716,6 +716,8 @@ pub enum FieldId {
     CloneParent,
     NewRepoName,
     NewRepoParent,
+    /// The inventory search above the repository list.
+    RepoSearch,
 }
 
 impl FieldId {
@@ -742,6 +744,8 @@ enum FocusTarget {
     RepoList,
     Field(FieldId),
     Modal,
+    /// One summary filter pill above the repository list.
+    SummaryPill(SummaryFilter),
 }
 
 pub struct VantageApp {
@@ -756,6 +760,9 @@ pub struct VantageApp {
     pub settings_reset_confirm: bool,
     pub diagnostics: Option<Diagnostics>,
     pub last_auto_fetch: Option<Instant>,
+    /// When the last fetch finished with at least one repository reached.
+    /// Drives the "Last fetched: 4m ago" stamp in the status bar.
+    pub last_fetch_at: Option<Instant>,
     pub did_initial_fetch: bool,
     pub repos: Vec<Repository>,
     pub groups: Vec<String>,
@@ -797,7 +804,6 @@ pub struct VantageApp {
     pub inspector_tab: InspectorTab,
     pub expanded_file: Option<String>,
     pub group_menu_open: bool,
-    pub copied_path: bool,
     /// Commit message, body and amend mode for the selected repository.
     /// Inactive repositories keep their unfinished drafts here too.
     composers: ComposerStore,
@@ -901,6 +907,22 @@ pub struct VantageApp {
     /// Owns the plain arrow/Enter bindings while the repository list is the
     /// active keyboard context. Clicking a row focuses it.
     repo_list_focus: FocusHandle,
+    /// Live inventory search. In memory only: restarting starts unfiltered.
+    pub repo_search: FieldState,
+    repo_search_focus: FocusHandle,
+    /// One focus handle per summary pill, in [`SummaryFilter::ALL`] order, so
+    /// the strip is keyboard reachable and shows a visible focus ring.
+    summary_focus: [FocusHandle; 4],
+    /// The viewport's scroll container, used to reveal the row Up/Down moved to.
+    pub(crate) repo_list_scroll: ScrollHandle,
+    /// Content-space boxes of the repository rows, keyed by id and recorded
+    /// during prepaint, so list navigation can scroll a row into view.
+    pub(crate) repo_row_bounds: std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>,
+    >,
+    /// Set by list navigation; consumed by the next render to scroll the
+    /// selected row into view.
+    pub(crate) repo_scroll_to_selection: bool,
     /// The dialog card itself: focused for dialogs without a field, and the
     /// ancestor key context that makes Escape/Tab work anywhere inside.
     pub(crate) modal_focus: FocusHandle,
@@ -963,6 +985,10 @@ impl VantageApp {
             app.flush_state();
             async {}
         });
+        let repo_list_scroll = ScrollHandle::new();
+        let repo_row_bounds =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let summary_focus = std::array::from_fn(|_| cx.focus_handle());
 
         Self {
             theme: if settings.theme == ThemeChoice::Dark {
@@ -977,6 +1003,7 @@ impl VantageApp {
             settings_reset_confirm: false,
             diagnostics: None,
             last_auto_fetch: None,
+            last_fetch_at: None,
             did_initial_fetch: false,
             // Repositories come exclusively from the engine scan; a fresh
             // install starts empty so the viewport can render its empty state.
@@ -1008,7 +1035,6 @@ impl VantageApp {
             inspector_tab: InspectorTab::Changes,
             expanded_file: None,
             group_menu_open: false,
-            copied_path: false,
             composers: ComposerStore::default(),
             commit_focus: cx.focus_handle(),
 
@@ -1074,6 +1100,12 @@ impl VantageApp {
             modal_path_focus: cx.focus_handle(),
             modal_custom_group_focus: cx.focus_handle(),
             repo_list_focus: cx.focus_handle(),
+            repo_search: FieldState::new(),
+            repo_search_focus: cx.focus_handle(),
+            summary_focus,
+            repo_list_scroll,
+            repo_row_bounds,
+            repo_scroll_to_selection: false,
             modal_focus: cx.focus_handle(),
             last_main_focus: None,
             pending_focus: None,
@@ -1459,6 +1491,13 @@ impl VantageApp {
             list.retain(|r| r.needs_attention());
         }
 
+        // The search box narrows the inventory itself, so it survives section
+        // switches but never gets persisted.
+        let query = self.repo_search.value.trim().to_lowercase();
+        if !query.is_empty() {
+            list.retain(|repo| repo_matches_search(repo, &query));
+        }
+
         if let Some(filter) = self.summary_filter {
             list.retain(|repo| match filter {
                 SummaryFilter::All => true,
@@ -1496,14 +1535,6 @@ impl VantageApp {
             }),
         }
         list
-    }
-
-    pub fn group_count(&self, group: &str) -> usize {
-        if group == "All" {
-            self.repos.len()
-        } else {
-            self.repos.iter().filter(|r| r.workspace == group).count()
-        }
     }
 
     pub fn selected_repo(&self) -> Option<&Repository> {
@@ -1769,6 +1800,12 @@ impl VantageApp {
 
     pub fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
         self.active_section = section;
+        // Leaving the workbench for a dashboard section drops the workspace
+        // selection, so the inventory is not drawn behind a stale repo header.
+        if section != NavSection::Changes {
+            self.selected_repo_id = None;
+            self.expanded_file = None;
+        }
         cx.notify();
     }
 
@@ -1812,7 +1849,6 @@ impl VantageApp {
             self.expanded_file = None;
             self.context_menu = None;
             self.group_menu_open = false;
-            self.copied_path = false;
         }
         // Load this repository's own draft before the pane renders. Amend mode
         // is dropped for the repository we are leaving.
@@ -1826,6 +1862,21 @@ impl VantageApp {
             self.ensure_details_for(&repo, cx);
             self.ensure_avatars(&repo, cx);
         }
+        cx.notify();
+    }
+
+    /// Open a repository from the workspace rail: select it and switch the
+    /// canvas to its workbench (changes column plus diff).
+    pub fn open_workspace(&mut self, id: String, cx: &mut Context<Self>) {
+        // The workbench already shows the working tree, so opening a
+        // workspace must not also force the details panel over the canvas.
+        let panel_was_open = self.settings.right_panel_open;
+        self.select_repo(id, cx);
+        if !panel_was_open {
+            self.settings.right_panel_open = false;
+            self.save_settings(cx);
+        }
+        self.active_section = NavSection::Changes;
         cx.notify();
     }
 
@@ -2360,12 +2411,19 @@ impl VantageApp {
         if ids.is_empty() {
             return;
         }
+        let attempted = ids.len();
         cx.spawn(async move |this, cx| {
             let failures = cx
                 .background_executor()
                 .spawn(async move { backend.fetch_all(&ids) })
                 .await;
             this.update(cx, |app, cx| {
+                // Reaching at least one remote is a real fetch; stamping when
+                // every remote failed (offline, auth) would claim freshness
+                // the branches do not have.
+                if failures.len() < attempted {
+                    app.last_fetch_at = Some(Instant::now());
+                }
                 if !failures.is_empty() {
                     let failures: Vec<String> = failures
                         .into_iter()
@@ -2964,6 +3022,10 @@ impl VantageApp {
             ContextAction::RevealInFinder { repo_id } => self.reveal_repo(repo_id, cx),
             ContextAction::OpenInTerminal { repo_id } => self.open_repo_terminal(repo_id, cx),
             ContextAction::OpenInEditor { repo_id } => self.open_repo_editor(repo_id, cx),
+            ContextAction::CloseDetailsPanel { .. } => {
+                self.context_menu = None;
+                self.close_right_panel(cx);
+            }
             ContextAction::CheckoutBranch { repo_id, branch } => {
                 if self.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
                     self.close_file_menu(cx);
@@ -3035,10 +3097,11 @@ impl VantageApp {
         }
     }
 
-    /// Sidebar width in points while it is expanded.
+    /// Workspace rail width in points. A collapsed rail is not rendered, so it
+    /// contributes nothing to the pane geometry.
     pub fn sidebar_width(&self) -> f32 {
         if self.sidebar_collapsed {
-            56.0
+            0.0
         } else {
             self.settings.sidebar_width
         }
@@ -3069,7 +3132,7 @@ impl VantageApp {
     /// thresholds the list and inspector headers use.
     pub fn dashboard_layout(&self, window: &Window) -> crate::layout::DashboardLayout {
         crate::layout::dashboard_layout(
-            f32::from(window.viewport_size().width),
+            (f32::from(window.viewport_size().width) - crate::views::rail::RAIL_WIDTH).max(0.0),
             self.sidebar_width(),
             self.sidebar_collapsed,
             self.settings.right_panel_open,
@@ -3160,6 +3223,34 @@ impl VantageApp {
             uncommitted,
             stashes,
             with_changes,
+            from_inspector: false,
+            x,
+            y,
+        });
+        cx.notify();
+    }
+
+    /// Open the inspector header's overflow menu. It is a repository menu with
+    /// one extra row: the panel it was opened from can be closed from here
+    /// rather than from a bare × in the header.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_inspector_repo_menu(
+        &mut self,
+        repo_id: &str,
+        name: &str,
+        uncommitted: usize,
+        stashes: usize,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenu::Repo {
+            repo_id: repo_id.to_string(),
+            name: name.to_string(),
+            uncommitted,
+            stashes,
+            with_changes: false,
+            from_inspector: true,
             x,
             y,
         });
@@ -3876,11 +3967,16 @@ impl VantageApp {
 
     /// Open the repository in the platform's terminal.
     pub fn open_repo_terminal(&mut self, repo_id: &str, cx: &mut Context<Self>) {
-        self.context_menu = None;
         let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
             return;
         };
-        let path = expand_home(&repo.local_path);
+        self.open_in_terminal(repo.local_path.clone(), cx);
+    }
+
+    /// Open any repository path in the platform's terminal.
+    pub fn open_in_terminal(&mut self, path: String, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let path = expand_home(&path);
         match spawn_external(vantage_core::detect::open_terminal_at(&path)) {
             Ok(()) => cx.notify(),
             Err(error) => self.show_error_toast(format!("Could not open a terminal: {error}"), cx),
@@ -3890,11 +3986,16 @@ impl VantageApp {
     /// Open the repository in the editor the user configured, or the one the
     /// environment names.
     pub fn open_repo_editor(&mut self, repo_id: &str, cx: &mut Context<Self>) {
-        self.context_menu = None;
         let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
             return;
         };
-        let path = expand_home(&repo.local_path);
+        self.open_in_editor(repo.local_path.clone(), cx);
+    }
+
+    /// Open any repository path in the configured editor.
+    pub fn open_in_editor(&mut self, path: String, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let path = expand_home(&path);
         let preference = self.settings.editor_command.clone();
         match spawn_external(vantage_core::detect::open_editor_at(
             &path,
@@ -3903,6 +4004,36 @@ impl VantageApp {
             Ok(()) => cx.notify(),
             Err(error) => self.show_error_toast(format!("Could not open the editor: {error}"), cx),
         }
+    }
+
+    /// Open the repository's hosted remote page, when it has a web URL.
+    ///
+    /// Unlike the older context-menu entry this refuses a remote that does not
+    /// turn into an HTTP(S) page, so the quick action never hands a local path
+    /// to the browser.
+    pub fn open_repo_remote(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let id = repo_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_executor()
+                .spawn(async move { backend.origin_page(&id) })
+                .await;
+            this.update(cx, |app, cx| match page {
+                Ok(Some(url)) if url.starts_with("https://") || url.starts_with("http://") => {
+                    app.open_url(&url, cx)
+                }
+                Ok(_) => app.show_toast("This repository has no web remote to open", cx),
+                Err(error) => {
+                    app.show_error_toast(format!("Could not read the remote: {error}"), cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Move the highlighted repository up or down, without opening the pane.
@@ -3928,6 +4059,7 @@ impl VantageApp {
             self.expanded_file = None;
         }
         self.selected_repo_id = Some(id);
+        self.repo_scroll_to_selection = true;
         if let Some(repo) = self.selected_repo().cloned() {
             self.ensure_details_for(&repo, cx);
         }
@@ -4944,6 +5076,9 @@ impl VantageApp {
                 app.busy_repos.remove(&id);
                 match result {
                     Ok(value) => {
+                        if op_kind == RepoOp::Fetch {
+                            app.last_fetch_at = Some(Instant::now());
+                        }
                         if matches!(
                             op_kind,
                             RepoOp::Amend
@@ -4979,27 +5114,11 @@ impl VantageApp {
         self.busy_repos.get(repo_id).copied()
     }
 
-    pub fn copy_local_path(&mut self, path: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-        self.copied_path = true;
-        self.show_toast(format!("Copied path {path}"), cx);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1800))
-                .await;
-            this.update(cx, |this, cx| {
-                this.copied_path = false;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     pub fn reset_filters(&mut self, cx: &mut Context<Self>) {
         self.active_group = "All".to_string();
         self.active_section = NavSection::Overview;
+        self.repo_search.clear();
+        self.repo_scroll_to_selection = false;
         cx.notify();
     }
 
@@ -5728,6 +5847,11 @@ impl VantageApp {
         if handle == &self.modal_focus {
             return Some(FocusTarget::Modal);
         }
+        for filter in SummaryFilter::ALL {
+            if handle == &self.summary_filter_focus(filter) {
+                return Some(FocusTarget::SummaryPill(filter));
+            }
+        }
         for id in [
             FieldId::NewGroup,
             FieldId::ModalPath,
@@ -5740,6 +5864,7 @@ impl VantageApp {
             FieldId::CloneParent,
             FieldId::NewRepoName,
             FieldId::NewRepoParent,
+            FieldId::RepoSearch,
         ] {
             if handle == &self.field_focus(id) {
                 return Some(FocusTarget::Field(id));
@@ -5753,6 +5878,7 @@ impl VantageApp {
             FocusTarget::RepoList => self.repo_list_focus.clone(),
             FocusTarget::Modal => self.modal_focus.clone(),
             FocusTarget::Field(id) => self.field_focus(id),
+            FocusTarget::SummaryPill(filter) => self.summary_filter_focus(filter),
         }
     }
 
@@ -5761,6 +5887,7 @@ impl VantageApp {
         match target {
             FocusTarget::RepoList => self.repo_list_visible(),
             FocusTarget::Modal => self.has_modal_open(),
+            FocusTarget::SummaryPill(_) => self.repo_list_visible(),
             FocusTarget::Field(id) => match id {
                 FieldId::NewGroup => self.is_adding_group,
                 FieldId::ModalPath | FieldId::ModalCustomGroup => self.is_add_modal_open,
@@ -5772,6 +5899,7 @@ impl VantageApp {
                 ),
                 FieldId::CloneUrl | FieldId::CloneParent => self.is_clone_modal_open,
                 FieldId::NewRepoName | FieldId::NewRepoParent => self.is_new_repo_modal_open,
+                FieldId::RepoSearch => self.repo_list_visible(),
             },
         }
     }
@@ -5826,6 +5954,29 @@ impl VantageApp {
     /// active key context.
     pub fn repo_list_focus(&self) -> FocusHandle {
         self.repo_list_focus.clone()
+    }
+
+    /// Focus handle for one summary filter pill, so it can take keyboard focus
+    /// and paint a visible ring.
+    pub fn summary_filter_focus(&self, filter: SummaryFilter) -> FocusHandle {
+        self.summary_focus[filter.index()].clone()
+    }
+
+    /// ⌘K: put the caret in the inventory search without disturbing its text.
+    pub fn focus_repo_search(&mut self, cx: &mut Context<Self>) {
+        if self.has_modal_open() {
+            return;
+        }
+        self.pending_focus = Some(FocusTarget::Field(FieldId::RepoSearch));
+        cx.notify();
+    }
+
+    /// Clear the inventory search. The keyboard stays where it is; the caller
+    /// decides whether to hand it back to the list.
+    pub fn clear_repo_search(&mut self, cx: &mut Context<Self>) {
+        self.repo_search.clear();
+        self.repo_scroll_to_selection = false;
+        cx.notify();
     }
 
     /// New Group toggles the inline field and puts the caret in it.
@@ -5898,6 +6049,7 @@ impl VantageApp {
             FieldId::CloneParent => &mut self.clone_parent,
             FieldId::NewRepoName => &mut self.new_repo_name,
             FieldId::NewRepoParent => &mut self.new_repo_parent,
+            FieldId::RepoSearch => &mut self.repo_search,
         }
     }
 
@@ -5915,6 +6067,7 @@ impl VantageApp {
             FieldId::CloneParent => &self.clone_parent,
             FieldId::NewRepoName => &self.new_repo_name,
             FieldId::NewRepoParent => &self.new_repo_parent,
+            FieldId::RepoSearch => &self.repo_search,
         }
     }
 
@@ -5932,6 +6085,7 @@ impl VantageApp {
             FieldId::CloneParent => self.clone_parent_focus.clone(),
             FieldId::NewRepoName => self.new_repo_name_focus.clone(),
             FieldId::NewRepoParent => self.new_repo_parent_focus.clone(),
+            FieldId::RepoSearch => self.repo_search_focus.clone(),
         }
     }
 
@@ -5964,6 +6118,9 @@ impl VantageApp {
             }
             FieldKey::Cancel => {
                 self.cancel_field(id, cx);
+                if id == FieldId::RepoSearch {
+                    self.focus_repo_list(window);
+                }
                 true
             }
             FieldKey::Submit => {
@@ -5975,6 +6132,12 @@ impl VantageApp {
 
     /// Escape in a field: close whichever surface owns it.
     fn cancel_field(&mut self, id: FieldId, cx: &mut Context<Self>) {
+        if id == FieldId::RepoSearch {
+            self.repo_search.clear();
+            self.repo_scroll_to_selection = false;
+            cx.notify();
+            return;
+        }
         if id == FieldId::BranchName {
             self.branch_prompt = None;
             self.branch_field.clear();
@@ -6026,6 +6189,9 @@ impl VantageApp {
             FieldId::CloneParent => self.submit_clone(cx),
             FieldId::NewRepoName => self.submit_new_repo(cx),
             FieldId::NewRepoParent => self.submit_new_repo(cx),
+            // The search field has no submit action; Enter hands the keyboard
+            // back to the list (handled by the field's own wrapper).
+            FieldId::RepoSearch => {}
         }
     }
 
@@ -6132,7 +6298,9 @@ impl Render for VantageApp {
                         let Some((start_x, start_fraction)) = this.right_panel_drag_start else {
                             return;
                         };
-                        let content_width = f32::from(window.bounds().size.width) - sidebar_width;
+                        let content_width = f32::from(window.bounds().size.width)
+                            - sidebar_width
+                            - crate::views::rail::RAIL_WIDTH;
                         if content_width <= 0.0 {
                             return;
                         }
@@ -6171,9 +6339,22 @@ impl Render for VantageApp {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .child(self.render_sidebar(window, cx))
-            .when(!self.sidebar_collapsed, |d| d.child(sidebar_splitter))
-            .child(main)
+            .child(self.render_activity_rail(cx))
+            .when(!self.sidebar_collapsed, |d| {
+                d.child(self.render_sidebar(window, cx))
+                    .child(sidebar_splitter)
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .h_full()
+                    .child(main)
+                    .child(self.render_status_bar(cx)),
+            )
             .on_mouse_move(
                 cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
                     let Some((start_x, start_width)) = this.sidebar_drag_start else {
@@ -6666,6 +6847,8 @@ pub enum ContextMenu {
         /// Opened from the Changes header: stash/discard belong there; the
         /// repository menu itself only carries repository actions.
         with_changes: bool,
+        /// Opened from the inspector header, which adds the panel-close row.
+        from_inspector: bool,
         x: f32,
         y: f32,
     },
@@ -6725,6 +6908,7 @@ impl ContextMenu {
                 uncommitted,
                 stashes,
                 with_changes,
+                from_inspector,
                 ..
             } => {
                 // One menu, one subject: the working tree where it was opened
@@ -6768,6 +6952,11 @@ impl ContextMenu {
                         repo_id: repo_id.clone(),
                     });
                     actions.push(ContextAction::OpenInEditor {
+                        repo_id: repo_id.clone(),
+                    });
+                }
+                if *from_inspector {
+                    actions.push(ContextAction::CloseDetailsPanel {
                         repo_id: repo_id.clone(),
                     });
                 }
@@ -6899,6 +7088,9 @@ pub enum ContextAction {
     OpenInEditor {
         repo_id: String,
     },
+    CloseDetailsPanel {
+        repo_id: String,
+    },
     CheckoutBranch {
         repo_id: String,
         branch: String,
@@ -6954,6 +7146,7 @@ impl ContextAction {
             Self::RevealInFinder { .. } => "Reveal in Finder",
             Self::OpenInTerminal { .. } => "Open in Terminal",
             Self::OpenInEditor { .. } => "Open in editor",
+            Self::CloseDetailsPanel { .. } => "Close details panel",
             Self::CheckoutBranch { .. } => "Checkout branch",
             Self::MergeBranch { .. } => "Merge into current branch",
             Self::CompareWithCurrent { .. } => "Compare with current",
@@ -6992,6 +7185,7 @@ impl ContextAction {
             | Self::RevealInFinder { repo_id }
             | Self::OpenInTerminal { repo_id }
             | Self::OpenInEditor { repo_id }
+            | Self::CloseDetailsPanel { repo_id }
             | Self::CheckoutBranch { repo_id, .. }
             | Self::MergeBranch { repo_id, .. }
             | Self::CompareWithCurrent { repo_id, .. }
@@ -7012,6 +7206,20 @@ pub enum SummaryFilter {
     Uncommitted,
     Unpushed,
     Clean,
+}
+
+impl SummaryFilter {
+    /// Pills in rendering order; also the order their focus handles are stored.
+    pub const ALL: [Self; 4] = [Self::All, Self::Uncommitted, Self::Unpushed, Self::Clean];
+
+    fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Uncommitted => 1,
+            Self::Unpushed => 2,
+            Self::Clean => 3,
+        }
+    }
 }
 
 /// Repository counts shown above the list.
@@ -7127,6 +7335,15 @@ fn repo_is_clean(repo: &Repository) -> bool {
         && repo.ahead_count <= 0
         && repo.behind_count <= 0
         && repo.sync_state != RepoSyncState::Conflict
+}
+
+/// Case-insensitive match for the inventory search. `query` is already
+/// lowercased. Name, path and group all count: the group is the closest thing
+/// a repository has to a tag.
+fn repo_matches_search(repo: &Repository, query: &str) -> bool {
+    repo.name.to_lowercase().contains(query)
+        || repo.local_path.to_lowercase().contains(query)
+        || repo.workspace.to_lowercase().contains(query)
 }
 
 /// Resolve which files a commit includes: the user's tick wins over the flag the
@@ -8203,6 +8420,174 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cmd_k_focuses_the_inventory_search_and_typing_filters_rows(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(
+            cx,
+            vec![
+                list_repo("repo-1", "alpha-service", 0),
+                list_repo("repo-2", "beta-ui", 1),
+            ],
+        );
+        draw(window);
+
+        let search = window.update(|_window, cx| app.read(cx).field_focus(FieldId::RepoSearch));
+        window.simulate_keystrokes("cmd-k");
+        draw(window);
+        assert!(focused(window, &search), "⌘K focuses the inventory search");
+        assert!(
+            window.debug_bounds("repo-search").is_some(),
+            "the search field sits above the summary strip"
+        );
+
+        window.simulate_keystrokes("b e t a");
+        let matches = window.update(|_window, cx| {
+            app.read(cx)
+                .filtered_repos()
+                .iter()
+                .map(|repo| repo.id.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(matches, vec!["repo-2".to_string()]);
+
+        window.simulate_keystrokes("cmd-a z e t a");
+        draw(window);
+        assert!(
+            window.debug_bounds("repo-table-empty").is_some(),
+            "a query that matches nothing shows the search empty state"
+        );
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).repo_search.value.clone()),
+            "",
+            "Escape clears the search"
+        );
+        let list = window.update(|_window, cx| app.read(cx).repo_list_focus());
+        assert!(
+            focused(window, &list),
+            "Escape hands the keyboard back to the list"
+        );
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).filtered_repos().len()),
+            2,
+            "clearing the search restores both rows"
+        );
+    }
+
+    #[gpui::test]
+    fn summary_pills_toggle_the_filter_and_all_clears_it(cx: &mut TestAppContext) {
+        let mut clean = list_repo("repo-2", "beta-ui", 1);
+        clean.uncommitted_files.clear();
+        let (app, window) =
+            open_test_window(cx, vec![list_repo("repo-1", "alpha-service", 0), clean]);
+        draw(window);
+
+        let uncommitted = window
+            .debug_bounds("summary-uncommitted")
+            .expect("the uncommitted pill is drawn");
+        window.simulate_click(uncommitted.center(), Modifiers::none());
+        draw(window);
+        let (filter, ids) = window.update(|_window, cx| {
+            let app = app.read(cx);
+            (
+                app.summary_filter,
+                app.filtered_repos()
+                    .iter()
+                    .map(|repo| repo.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(filter, Some(SummaryFilter::Uncommitted));
+        assert_eq!(ids, vec!["repo-1".to_string()]);
+
+        let all = window
+            .debug_bounds("summary-repositories")
+            .expect("the All pill is drawn");
+        window.simulate_click(all.center(), Modifiers::none());
+        draw(window);
+        let (filter, len) = window.update(|_window, cx| {
+            let app = app.read(cx);
+            (app.summary_filter, app.filtered_repos().len())
+        });
+        assert_eq!(filter, None, "All clears the summary filter");
+        assert_eq!(len, 2, "the full list returns");
+    }
+
+    #[gpui::test]
+    fn arrow_navigation_scrolls_the_selected_row_into_view(cx: &mut TestAppContext) {
+        let repos: Vec<Repository> = (0..20)
+            .map(|index| {
+                list_repo(
+                    &format!("repo-{index}"),
+                    &format!("repository-{index}"),
+                    index,
+                )
+            })
+            .collect();
+        let (app, window) = open_test_window(cx, repos);
+        draw(window);
+        let before = window.update(|_window, cx| app.read(cx).repo_list_scroll.offset().y);
+
+        for _ in 0..19 {
+            window.simulate_keystrokes("down");
+        }
+        draw(window);
+
+        let (after, selected) = window.update(|_window, cx| {
+            let app = app.read(cx);
+            (
+                app.repo_list_scroll.offset().y,
+                app.selected_repo_id.clone(),
+            )
+        });
+        assert!(selected.is_some(), "arrow keys move the selection");
+        assert!(
+            after < before,
+            "moving below the viewport should scroll the list ({before:?} -> {after:?})"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_a_workspace_shows_the_workbench_without_the_details_panel(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        draw(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.open_workspace("repo-1".to_string(), cx));
+        });
+        draw(window);
+
+        assert!(
+            window.debug_bounds("workbench").is_some(),
+            "the ruleset replaces the inventory table"
+        );
+        assert!(window.debug_bounds("workbench-changes").is_some());
+        assert!(window.debug_bounds("workbench-empty-canvas").is_some());
+        assert!(
+            !window.update(|_window, cx| app.read(cx).settings.right_panel_open),
+            "the workbench owns the canvas, so the details panel stays closed"
+        );
+
+        let row: &'static str =
+            Box::leak(format!("workbench-file-{}", "src/lib.rs").into_boxed_str());
+        let bounds = window
+            .debug_bounds(row)
+            .expect("the changed file is listed in the index column");
+        window.simulate_click(bounds.center(), Modifiers::none());
+        draw(window);
+
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).expanded_file.clone()),
+            Some("src/lib.rs".to_string())
+        );
+        assert!(
+            window.debug_bounds("workbench-canvas").is_some(),
+            "selecting a file swaps the empty state for its patch"
+        );
+    }
+
+    #[gpui::test]
     fn each_dialog_focuses_its_first_control(cx: &mut TestAppContext) {
         let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
         draw(window);
@@ -8579,6 +8964,20 @@ mod tests {
             uncommitted,
             stashes,
             with_changes,
+            from_inspector: false,
+            x: 20.0,
+            y: 40.0,
+        }
+    }
+
+    fn inspector_repo_menu() -> ContextMenu {
+        ContextMenu::Repo {
+            repo_id: "repo-1".to_string(),
+            name: "fixture".to_string(),
+            uncommitted: 0,
+            stashes: 0,
+            with_changes: false,
+            from_inspector: true,
             x: 20.0,
             y: 40.0,
         }
@@ -8630,6 +9029,7 @@ mod tests {
             file_menu(),
             repo_menu(true, 2, 1),
             repo_menu(false, 0, 1),
+            inspector_repo_menu(),
             branch_menu(false, false),
             branch_menu(true, false),
             branch_menu(false, true),
@@ -8745,6 +9145,25 @@ mod tests {
                 repo_id: "repo-1".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn the_inspector_menu_carries_the_panel_close_row() {
+        let menu = inspector_repo_menu();
+        assert_eq!(
+            styled_labels(&menu).last(),
+            Some(&("Close details panel", false))
+        );
+        assert_eq!(
+            action_rows(&menu).last(),
+            Some(&ContextAction::CloseDetailsPanel {
+                repo_id: "repo-1".to_string(),
+            })
+        );
+        // The repository's own menu elsewhere must not offer a panel action.
+        assert!(!styled_labels(&repo_menu(false, 0, 1))
+            .iter()
+            .any(|(label, _)| *label == "Close details panel"));
     }
 
     #[test]
@@ -9019,5 +9438,54 @@ mod tests {
         let partial = scan_failure_message(2, &failures[..1]);
         assert!(partial.starts_with("Added 2 of 3 repositories."));
         assert!(partial.contains("a: not a repository"));
+    }
+
+    #[test]
+    fn inventory_search_matches_name_path_and_group() {
+        let mut repo = repo_with(Vec::new());
+        repo.name = "Vantage".to_string();
+        repo.local_path = "/Users/me/Projects/Vantage".to_string();
+        repo.workspace = "Client Work".to_string();
+
+        assert!(repo_matches_search(&repo, "vantage"));
+        assert!(repo_matches_search(&repo, "projects"));
+        assert!(repo_matches_search(&repo, "client"));
+        assert!(!repo_matches_search(&repo, "github"));
+    }
+
+    #[gpui::test]
+    fn search_narrows_the_inventory_and_survives_section_switches(cx: &mut TestAppContext) {
+        let app = cx.new(VantageApp::new);
+        app.update(cx, |app, cx| {
+            let mut second = repo_with(Vec::new());
+            second.id = "repo-2".to_string();
+            second.name = "notes".to_string();
+            second.local_path = "/tmp/notes".to_string();
+            second.workspace = "Personal".to_string();
+            app.repos = vec![repo_with(vec![file("src/lib.rs", false)]), second];
+            app.selected_repo_id = None;
+            app.repo_search.set("fix");
+
+            assert_eq!(app.filtered_repos().len(), 1);
+            assert_eq!(app.filtered_repos()[0].id, "repo-1");
+
+            app.active_section = NavSection::Attention;
+            assert_eq!(
+                app.repo_search.value, "fix",
+                "the query outlives a section switch"
+            );
+            assert_eq!(app.filtered_repos().len(), 1);
+
+            app.repo_search.set("nothing-matches");
+            assert!(app.filtered_repos().is_empty());
+
+            app.repo_search.clear();
+            assert_eq!(
+                app.filtered_repos().len(),
+                1,
+                "clearing the search reveals the attention list again"
+            );
+            cx.notify();
+        });
     }
 }
