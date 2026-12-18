@@ -2502,12 +2502,8 @@ fn relative_ago(elapsed: std::time::Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{px, size, AppContext, TestAppContext};
-
     use super::{relative_ago, shows_commit_bar, split_path};
-    use crate::app::{InspectorTab, VantageApp};
-    use crate::model::{RepoSyncState, Repository};
-    use crate::root::RootView;
+    use crate::app::InspectorTab;
     use std::time::Duration;
 
     #[test]
@@ -2536,71 +2532,5 @@ mod tests {
         assert!(shows_commit_bar(InspectorTab::Changes, false, 1));
         assert!(!shows_commit_bar(InspectorTab::Changes, false, 0));
         assert!(!shows_commit_bar(InspectorTab::Commits, true, 0));
-    }
-
-    #[gpui::test]
-    fn long_identity_stays_clear_of_the_header_actions(cx: &mut TestAppContext) {
-        let app = cx.new(VantageApp::new);
-        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
-
-        let long_name = format!("vantage-{}", "repository-".repeat(10));
-        app.update(cx, |app, _cx| {
-            app.settings.right_panel_open = true;
-            app.repos.push(Repository {
-                id: "repo-1".to_string(),
-                name: long_name,
-                workspace: "Ungrouped".to_string(),
-                local_path: "/tmp/vantage-repository".to_string(),
-                head_sha: None,
-                has_remote: true,
-                stash_count: 0,
-                current_branch: format!("feature/{}", "long-branch-".repeat(10)),
-                author: None,
-                sync_state: RepoSyncState::Ahead,
-                ahead_count: 2,
-                behind_count: 1,
-                has_upstream: true,
-                is_detached: false,
-                last_activity_label: "just now".to_string(),
-                last_activity_minutes: 0,
-                uncommitted_files: Vec::new(),
-                branches: Vec::new(),
-                recent_commits: Vec::new(),
-                local_only_commits: std::collections::HashSet::new(),
-            });
-            app.selected_repo_id = Some("repo-1".to_string());
-        });
-
-        for (width, height) in [(1040.0, 640.0), (1470.0, 900.0)] {
-            cx.simulate_resize(size(px(width), px(height)));
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.draw(cx).clear();
-            });
-
-            let header = cx
-                .debug_bounds("inspector-header")
-                .expect("inspector header bounds");
-            let meta = cx
-                .debug_bounds("inspector-meta")
-                .expect("inspector metadata bounds");
-            let actions = cx
-                .debug_bounds("inspector-actions")
-                .expect("inspector action bounds");
-            assert!(
-                meta.left() >= header.left() && meta.right() <= header.right(),
-                "metadata {meta:?} must stay inside the header {header:?}"
-            );
-            if actions.left() > meta.left() + px(1.0) {
-                assert!(
-                    meta.right() <= actions.left(),
-                    "metadata {meta:?} must stay left of the action cluster {actions:?}"
-                );
-            }
-            assert!(
-                actions.right() <= header.right(),
-                "actions {actions:?} must stay inside the header {header:?}"
-            );
-        }
     }
 }

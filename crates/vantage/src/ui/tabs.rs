@@ -1,6 +1,6 @@
 //! Tabs and segmented choice chips.
 
-use gpui::{div, prelude::*, px, rgba, ElementId, IntoElement, SharedString, Stateful, Styled};
+use gpui::{div, prelude::*, px, ElementId, IntoElement, SharedString, Stateful, Styled};
 
 use crate::theme::Theme;
 
@@ -8,19 +8,22 @@ use super::text::Txt;
 use super::tokens::{HIT_TARGET_MIN, RADIUS_MD};
 
 /// Underline tab used inside detail panels.
+///
+/// Active tabs take the primary text colour with a matching underline;
+/// inactive tabs sit at secondary text weight and darken on hover.
 pub fn tab(
     theme: &Theme,
     label: impl IntoElement,
     active: bool,
     id: impl Into<ElementId>,
 ) -> Stateful<gpui::Div> {
-    let active_color = theme.accent;
+    let active_color = theme.text_app;
     let text = if active {
         theme.text_app
     } else {
-        theme.text_meta
+        theme.text_body
     };
-    let hover_text = theme.text_soft;
+    let hover_text = theme.text_app;
 
     div()
         .id(id)
@@ -30,11 +33,7 @@ pub fn tab(
         .pt(px(6.0))
         .pb(px(10.0))
         .border_b_2()
-        .border_color(if active {
-            active_color
-        } else {
-            rgba(0x00000000)
-        })
+        .border_color(if active { active_color } else { theme.divider })
         .cursor_pointer()
         .whitespace_nowrap()
         .flex_shrink_0()
@@ -45,7 +44,11 @@ pub fn tab(
         .child(label)
 }
 
-/// Segmented option chip used in Settings.
+/// Segmented option chip used for filters and settings choices.
+///
+/// Selected: solid near-black fill with white text, 8 px radius. Unselected:
+/// white surface, 1 px border, secondary text and a surface-container hover —
+/// the design's filter pills.
 pub fn choice_button(
     theme: &Theme,
     label: impl Into<gpui::SharedString>,
@@ -53,17 +56,17 @@ pub fn choice_button(
     id: String,
 ) -> Stateful<gpui::Div> {
     let border = if selected {
-        theme.accent
+        theme.primary_bg
     } else {
         theme.secondary_border
     };
     let bg = if selected {
-        theme.accent_soft
+        theme.primary_bg
     } else {
-        theme.field_bg
+        theme.panel
     };
     let fg = if selected {
-        theme.accent_text
+        theme.primary_text
     } else {
         theme.secondary_text
     };
@@ -83,6 +86,8 @@ pub fn choice_button(
         .bg(bg)
         .fg(fg)
         .cursor_pointer()
+        .whitespace_nowrap()
+        .flex_shrink_0()
         .xs()
         .medium()
         .when(!selected, move |d| d.hover(move |s| s.bg(hover)))

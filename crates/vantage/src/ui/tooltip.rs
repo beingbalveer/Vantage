@@ -3,6 +3,7 @@
 use gpui::{div, prelude::*, px, AnyView, App, Context, IntoElement, Render, Window};
 
 use crate::theme::Theme;
+use crate::ui::tokens::{RADIUS_MD, RADIUS_SM};
 use crate::ui::Txt;
 
 /// Name and email shown when the pointer rests on an avatar.
@@ -31,9 +32,9 @@ impl Render for IdentityTooltip {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(RADIUS_MD))
             .border_1()
             .border_color(self.theme.divider)
             .bg(self.theme.panel)
@@ -78,7 +79,7 @@ impl Render for TextTooltip {
         div()
             .px(px(8.0))
             .py(px(4.0))
-            .rounded(px(6.0))
+            .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(self.theme.divider)
             .bg(self.theme.panel)

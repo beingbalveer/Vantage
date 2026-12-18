@@ -3,8 +3,9 @@
 use gpui::{div, px, Div, ParentElement, Pixels, Rgba, SharedString, Styled};
 
 use crate::theme::{
-    TextArea, Theme, FONT_DISPLAY, FONT_MONO, FONT_SANS, LH_BASE, LH_LG, LH_SM, LH_XS, TEXT_BASE,
-    TEXT_LG, TEXT_SM, TEXT_XS, W_MEDIUM, W_SEMIBOLD,
+    TextArea, Theme, FONT_DISPLAY, FONT_MONO, FONT_SANS, HEADLINE_LG, HEADLINE_MD, HEADLINE_SM,
+    LH_HEADLINE_LG, LH_HEADLINE_MD, LH_HEADLINE_SM, LH_LG, LH_SM, LH_XS, TEXT_LG, TEXT_SM, TEXT_XS,
+    TITLE_LG, W_MEDIUM, W_SEMIBOLD,
 };
 
 pub trait Txt: Styled + Sized {
@@ -27,21 +28,52 @@ pub trait Txt: Styled + Sized {
             sizes.line(line_height, area),
         )
     }
-    /// text-xs
+    /// label-sm (12 px / 18)
     fn xs(self) -> Self {
         self.scaled_fam(FONT_SANS, TEXT_XS, LH_XS, TextArea::Interface)
     }
-    /// text-sm
+    /// body-sm (14 px / 21)
     fn sm(self) -> Self {
         self.scaled_fam(FONT_SANS, TEXT_SM, LH_SM, TextArea::Interface)
     }
-    /// font-display text-base
-    fn display_base(self) -> Self {
-        self.scaled_fam(FONT_DISPLAY, TEXT_BASE, LH_BASE, TextArea::Interface)
-    }
-    /// font-display text-lg
+    /// font-display text-lg (title-lg, 20 px)
     fn display_lg(self) -> Self {
         self.scaled_fam(FONT_DISPLAY, TEXT_LG, LH_LG, TextArea::Interface)
+    }
+    /// font-headline text-title-lg (20 px / 26)
+    #[allow(dead_code)]
+    fn title_lg(self) -> Self {
+        self.scaled_fam(FONT_DISPLAY, TITLE_LG, LH_LG, TextArea::Interface)
+    }
+    /// font-headline text-headline-sm (24 px / 31)
+    #[allow(dead_code)]
+    fn headline_sm(self) -> Self {
+        self.scaled_fam(
+            FONT_DISPLAY,
+            HEADLINE_SM,
+            LH_HEADLINE_SM,
+            TextArea::Interface,
+        )
+    }
+    /// font-headline text-headline-md (28 px / 35)
+    #[allow(dead_code)]
+    fn headline_md(self) -> Self {
+        self.scaled_fam(
+            FONT_DISPLAY,
+            HEADLINE_MD,
+            LH_HEADLINE_MD,
+            TextArea::Interface,
+        )
+    }
+    /// font-headline text-headline-lg (32 px / 40)
+    #[allow(dead_code)]
+    fn headline_lg(self) -> Self {
+        self.scaled_fam(
+            FONT_DISPLAY,
+            HEADLINE_LG,
+            LH_HEADLINE_LG,
+            TextArea::Interface,
+        )
     }
     /// font-display text-sm
     fn display_sm(self) -> Self {

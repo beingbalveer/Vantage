@@ -10,9 +10,9 @@
 //! (or the one-word conflict/clean state), and moves the full sentence into the
 //! hover tooltip.
 
-use gpui::{div, prelude::*, px, Div, Rgba, SharedString, Styled};
+use gpui::{div, prelude::*, px, rgb, Div, Rgba, SharedString, Styled};
 
-use crate::theme::Theme;
+use crate::theme::{alpha, Theme, DESIGN_ERROR, DESIGN_SUCCESS};
 use crate::ui::icon::icon;
 use crate::ui::text::Txt;
 use crate::ui::tokens::IconSize;
@@ -79,12 +79,12 @@ impl StatusKind {
     }
 
     /// Redundant emphasis only: callers always render [`StatusKind::icon`] and
-    /// a word or count beside it.
+    /// a word or count beside it. The label and glyph take this text-safe step
+    /// of the hue; [`badge`] tints the design's own semantic colour behind it.
     pub fn color(self, theme: &Theme) -> Rgba {
         match self {
             Self::Conflict | Self::Behind(_) => theme.status_red,
-            Self::Changes(_) => theme.status_amber,
-            Self::Ahead(_) => theme.status_blue,
+            Self::Changes(_) | Self::Ahead(_) => theme.status_blue,
             Self::Clean => theme.status_green,
         }
     }
@@ -177,16 +177,18 @@ pub fn status_badges(
 }
 
 fn badge(theme: &Theme, kind: StatusKind, density: BadgeDensity) -> Div {
-    // A clean repository is the normal case. Keep the confirmation, but let
-    // exceptions carry the colour and words.
-    if kind == StatusKind::Clean {
-        return div().flex().items_center().flex_shrink_0().child(icon(
-            kind.icon(),
-            IconSize::Xxs,
-            theme.label_muted,
-        ));
-    }
     let color = kind.color(theme);
+    // Status pills: a 12% tint of the design's semantic hue for
+    // conflict/changes/clean, and a neutral surface-container pill for
+    // ahead/behind, matching `bg-error/10`, `bg-secondary/10`, `bg-success/10`
+    // and `bg-surface-container`. The tint uses the design colour while the
+    // icon and word use the text-safe step, so every label clears WCAG AA.
+    let background = match kind {
+        StatusKind::Ahead(_) | StatusKind::Behind(_) => theme.nav_active_bg,
+        StatusKind::Conflict => alpha(rgb(DESIGN_ERROR), 0.12),
+        StatusKind::Clean => alpha(rgb(DESIGN_SUCCESS), 0.12),
+        StatusKind::Changes(_) => alpha(theme.status_blue, 0.12),
+    };
     let label = match density {
         BadgeDensity::Full => kind.label(),
         BadgeDensity::Compact => kind.compact_label().unwrap_or_default(),
@@ -197,12 +199,16 @@ fn badge(theme: &Theme, kind: StatusKind, density: BadgeDensity) -> Div {
         .gap(px(4.0))
         .flex_shrink_0()
         .whitespace_nowrap()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_full()
+        .bg(background)
         .child(icon(kind.icon(), IconSize::Xxs, color));
     if !label.is_empty() {
         badge = badge.child(
             div()
                 .text_size(crate::theme::scaled_px(
-                    11.0,
+                    12.0,
                     crate::theme::TextArea::Interface,
                 ))
                 .medium()

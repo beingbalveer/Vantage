@@ -1,15 +1,16 @@
 //! Labeled button variants.
 
-use gpui::{div, prelude::*, px, Div, Styled};
+use gpui::{div, prelude::*, px, rgb, Div, Styled};
 
-use crate::theme::Theme;
+use crate::theme::{on_color, Theme, DESIGN_ON_PRIMARY, DESIGN_SECONDARY, DESIGN_SECONDARY_HOVER};
 
 use super::icon::icon;
 use super::text::Txt;
-use super::tokens::{primary_hit_target, IconSize, HIT_TARGET_MIN, RADIUS_MD, ROW_CONTROL_HEIGHT};
+use super::tokens::{IconSize, HIT_TARGET_MIN, RADIUS_MD, ROW_CONTROL_HEIGHT};
 
-/// Solid call-to-action. The label takes anything that is an element, so a
-/// caller can put a count in it (`Commit 3 files`).
+/// Solid call-to-action: near-black fill, white label, 8 px radius and the
+/// compact 36 px row height. The label takes anything that is an element, so
+/// a caller can put a count in it (`Commit 3 files`).
 pub fn primary_button(
     theme: &Theme,
     label: impl IntoElement,
@@ -20,7 +21,7 @@ pub fn primary_button(
         .items_center()
         .justify_center()
         .gap(px(6.0))
-        .h(px(primary_hit_target(HIT_TARGET_MIN)))
+        .h(px(ROW_CONTROL_HEIGHT))
         .px(px(16.0))
         .rounded(px(RADIUS_MD))
         .bg(theme.primary_bg)
@@ -52,6 +53,8 @@ pub fn secondary_button(
 ///
 /// Used where the glyph has to change with state rather than be a fixed icon —
 /// `Fetch Origin` swaps its static icon for a spinner while a fetch runs.
+/// White surface, 1 px border, 8 px radius, 32 px height — the header's
+/// `h-8 px-sm rounded-md border-border bg-surface` control.
 pub fn secondary_button_with(
     theme: &Theme,
     label: impl IntoElement,
@@ -82,11 +85,11 @@ pub fn secondary_button_with(
     button.child(label)
 }
 
-/// Accent-filled button sized to [`ROW_CONTROL_HEIGHT`].
+/// Secondary-teal filled button sized to [`ROW_CONTROL_HEIGHT`].
 ///
-/// The commit action uses the same blue the rest of the UI accents with (the
-/// active tab, links, focus rings) instead of the near-black `primary_bg`
-/// reserved for modal confirmations, so it sits quietly in a row of controls.
+/// The commit action uses the design's `secondary` teal (`#00668a`) with white
+/// text in both appearances, so the white spinner/label callers pass stays
+/// readable while the action sits beside the neutral controls.
 pub fn accent_button(theme: &Theme, label: impl IntoElement) -> Div {
     accent_button_with(theme, label, None)
 }
@@ -94,17 +97,12 @@ pub fn accent_button(theme: &Theme, label: impl IntoElement) -> Div {
 /// [`accent_button`] with a caller-supplied leading element, so the commit
 /// button can spin while git commits.
 pub fn accent_button_with(
-    theme: &Theme,
+    _theme: &Theme,
     label: impl IntoElement,
     leading: Option<gpui::AnyElement>,
 ) -> Div {
-    // Blue-600 with white text in both appearances: light mode takes the accent
-    // colour, dark mode the already-blue primary pair.
-    let (background, hover) = if theme.is_dark {
-        (theme.primary_bg, theme.primary_bg_hover)
-    } else {
-        (theme.accent, theme.accent_text)
-    };
+    let background = rgb(DESIGN_SECONDARY);
+    let hover = rgb(DESIGN_SECONDARY_HOVER);
 
     let mut button = div()
         .flex()
@@ -120,7 +118,7 @@ pub fn accent_button_with(
         .flex_shrink_0()
         .xs()
         .medium()
-        .fg(theme.primary_text)
+        .fg(rgb(DESIGN_ON_PRIMARY))
         .hover(move |s| s.bg(hover));
 
     if let Some(leading) = leading {
@@ -130,8 +128,9 @@ pub fn accent_button_with(
 }
 
 /// Destructive counterpart to [`accent_button`]: the same footprint, filled
-/// with the red used by discard/remove confirmations. Kept separate because a
-/// second `.hover` on an existing button is a debug assertion in GPUI.
+/// with the error red used by discard/remove confirmations. Kept separate
+/// because a second `.hover` on an existing button is a debug assertion in
+/// GPUI.
 pub fn destructive_button(theme: &Theme, label: impl IntoElement) -> Div {
     div()
         .flex()
@@ -147,15 +146,15 @@ pub fn destructive_button(theme: &Theme, label: impl IntoElement) -> Div {
         .flex_shrink_0()
         .xs()
         .medium()
-        .fg(theme.primary_text)
-        .hover(move |s| s.bg(theme.del_text))
+        .fg(on_color(theme))
+        .hover(move |s| s.bg(theme.error_text))
         .child(label)
 }
 
-/// The disabled face of [`accent_button`]: same footprint, flat and muted, so a
-/// button that cannot run looks unavailable instead of just faded. The label
-/// still clears WCAG AA on its own fill, so it can be read at a glance while the
-/// button is unavailable.
+/// The disabled face of [`accent_button`]: same footprint, flat muted
+/// surface-container face with quiet text, so a button that cannot run looks
+/// unavailable instead of just faded. The label still clears WCAG AA on its
+/// own fill, so it can be read at a glance while the button is unavailable.
 pub fn disabled_button(theme: &Theme, label: impl IntoElement) -> Div {
     div()
         .flex()

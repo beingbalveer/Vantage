@@ -1,13 +1,13 @@
 //! Settings modal — v2 preferences only.
 
-use gpui::{div, prelude::*, px, relative, Context, Div, IntoElement, Styled, Window};
+use gpui::{div, prelude::*, px, relative, Context, Div, IntoElement, Stateful, Styled, Window};
 
 use vantage_core::git::refs::PullStrategy;
 
 use crate::app::{FieldId, VantageApp};
 use crate::settings::{DefaultView, SettingsSection, SortOrder, ThemeChoice};
-use crate::theme::{Theme, FONT_MONO, LH_SM, TEXT_SM};
-use crate::ui::{primary_button, secondary_button, FieldVariant, Txt};
+use crate::theme::{scaled_px, TextArea, Theme, FONT_MONO, FONT_SANS, LH_SM, TEXT_SM};
+use crate::ui::{destructive_button, secondary_button, FieldVariant, Txt};
 
 impl VantageApp {
     pub fn render_settings_modal(
@@ -45,8 +45,9 @@ impl VantageApp {
             .bg(theme.panel)
             .border_1()
             .border_color(theme.divider)
-            .rounded(px(12.0))
+            .rounded(px(16.0))
             .shadow_xl()
+            .overflow_hidden()
             .track_focus(&self.modal_focus)
             .key_context(crate::app::MODAL_KEY_CONTEXT)
             .on_key_down(cx.listener(Self::handle_modal_key))
@@ -55,13 +56,13 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(20.0))
-                    .py(px(16.0))
+                    .px(px(24.0))
+                    .py(px(18.0))
                     .border_b_1()
                     .border_color(theme.divider)
                     .child(
                         div()
-                            .display_base()
+                            .display_lg()
                             .semibold()
                             .fg(theme.text_app)
                             .child("Settings"),
@@ -85,8 +86,8 @@ impl VantageApp {
                             .flex_1()
                             .min_w(px(0.0))
                             .overflow_y_scroll()
-                            .gap(px(14.0))
-                            .p(px(20.0))
+                            .gap(px(16.0))
+                            .p(px(24.0))
                             .children(self.render_settings_section(section, window, cx)),
                     ),
             );
@@ -113,12 +114,13 @@ impl VantageApp {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(168.0))
-            .p(px(12.0))
+            .w(px(176.0))
+            .px(px(12.0))
+            .py(px(16.0))
             .gap(px(4.0))
             .border_r_1()
             .border_color(theme.divider)
-            .bg(theme.subtle_bg);
+            .bg(theme.bg_app);
 
         for section in SettingsSection::ALL {
             let selected = section == current;
@@ -131,20 +133,24 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(gpui::rgba(0x00000000))
                     .cursor_pointer()
-                    .sm()
+                    .xs()
                     .medium()
                     .fg(if selected {
                         theme.nav_active_text
                     } else {
                         theme.nav_idle_text
                     })
-                    .when(selected, |d| d.bg(theme.nav_active_bg))
+                    .when(selected, |d| {
+                        d.bg(theme.panel).border_color(theme.divider).shadow_sm()
+                    })
                     .when(!selected, move |d| {
-                        d.hover(move |s| s.bg(theme.nav_hover_bg).fg(theme.nav_hover_text))
+                        d.hover(move |s| s.bg(theme.secondary_bg_hover).fg(theme.nav_hover_text))
                     })
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.settings_section = section;
@@ -178,7 +184,7 @@ impl VantageApp {
     ) -> Vec<gpui::AnyElement> {
         let theme = self.theme;
         let current_view = self.settings.default_view;
-        let mut view_choices = div().flex().gap(px(6.0));
+        let mut view_choices = div().flex().flex_wrap().gap(px(8.0));
         for (index, (view, label)) in [
             (DefaultView::Overview, "All Repositories"),
             (DefaultView::Attention, "Needs Attention"),
@@ -195,7 +201,7 @@ impl VantageApp {
         }
 
         let current_sort = self.settings.sort;
-        let mut sort_choices = div().flex().gap(px(6.0));
+        let mut sort_choices = div().flex().flex_wrap().gap(px(8.0));
         for (index, (sort, label)) in [
             (SortOrder::Recent, "Recent activity"),
             (SortOrder::Attention, "Attention first"),
@@ -217,11 +223,17 @@ impl VantageApp {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(div().xs().fg(theme.label_muted).child(if remember_window {
-                "Remember"
-            } else {
-                "Always center"
-            }))
+            .child(
+                div()
+                    .xs()
+                    .medium()
+                    .fg(theme.text_meta)
+                    .child(if remember_window {
+                        "Remember"
+                    } else {
+                        "Always center"
+                    }),
+            )
             .child(
                 crate::ui::switch(&theme, remember_window)
                     .id("settings-remember-window")
@@ -231,12 +243,16 @@ impl VantageApp {
                     })),
             );
 
-        let editor = self.text_field(
-            FieldId::SettingsEditor,
-            "Automatic (VISUAL / EDITOR / code)",
-            FieldVariant::Form,
-            window,
-            cx,
+        let editor = style_input(
+            &theme,
+            self.text_field(
+                FieldId::SettingsEditor,
+                "Automatic (VISUAL / EDITOR / code)",
+                FieldVariant::Form,
+                window,
+                cx,
+            ),
+            self.field_focus(FieldId::SettingsEditor).is_focused(window),
         );
 
         vec![
@@ -286,7 +302,7 @@ impl VantageApp {
                 "The sidebar remembers its last state automatically.",
                 div()
                     .xs()
-                    .fg(theme.label_muted)
+                    .fg(theme.text_meta)
                     .child("Use the header button or Mod+B to toggle it."),
             )
             .into_any_element(),
@@ -300,7 +316,7 @@ impl VantageApp {
     ) -> Vec<gpui::AnyElement> {
         let theme = self.theme;
         let current = self.settings.theme;
-        let mut choices = div().flex().gap(px(6.0));
+        let mut choices = div().flex().flex_wrap().gap(px(8.0));
         for (index, (choice, label)) in [
             (ThemeChoice::System, "System"),
             (ThemeChoice::Light, "Light"),
@@ -386,7 +402,7 @@ impl VantageApp {
     ) -> Vec<gpui::AnyElement> {
         let theme = self.theme;
         let current = self.settings.auto_fetch_minutes;
-        let mut intervals = div().flex().flex_wrap().gap(px(6.0));
+        let mut intervals = div().flex().flex_wrap().gap(px(8.0));
         for (index, (minutes, label)) in [
             (0, "Off"),
             (1, "1 min"),
@@ -416,11 +432,17 @@ impl VantageApp {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(div().xs().fg(theme.label_muted).child(if fetch_on_launch {
-                "Fetch on launch"
-            } else {
-                "Do not fetch"
-            }))
+            .child(
+                div()
+                    .xs()
+                    .medium()
+                    .fg(theme.text_meta)
+                    .child(if fetch_on_launch {
+                        "Fetch on launch"
+                    } else {
+                        "Do not fetch"
+                    }),
+            )
             .child(
                 crate::ui::switch(&theme, fetch_on_launch)
                     .id("settings-launch-fetch")
@@ -430,16 +452,20 @@ impl VantageApp {
                     })),
             );
 
-        let branch = self.text_field(
-            FieldId::SettingsBranch,
-            "main",
-            FieldVariant::Form,
-            window,
-            cx,
+        let branch = style_input(
+            &theme,
+            self.text_field(
+                FieldId::SettingsBranch,
+                "main",
+                FieldVariant::Form,
+                window,
+                cx,
+            ),
+            self.field_focus(FieldId::SettingsBranch).is_focused(window),
         );
 
         let current_pull = self.settings.pull_strategy;
-        let mut pull_choices = div().flex().flex_wrap().gap(px(6.0));
+        let mut pull_choices = div().flex().flex_wrap().gap(px(8.0));
         for (index, (strategy, label)) in [
             (PullStrategy::FastForward, "Fast-forward only"),
             (PullStrategy::Merge, "Merge"),
@@ -511,14 +537,15 @@ impl VantageApp {
         let path = self.state_path().display().to_string();
         let warning = self.state_warning.clone();
         let backups = self.state_backups.clone();
-        let mut reset = div().flex().flex_col().gap(px(6.0)).w_full();
+        let mut reset = div().flex().flex_col().gap(px(8.0)).w_full();
         if self.settings_reset_confirm {
             reset = reset
                 .child(
-                    div()
-                        .xs()
-                        .fg(theme.status_red)
-                        .child("Reset theme, view, sort, sidebar, fetch and window preferences?"),
+                    body_text(
+                        &theme,
+                        "Reset theme, view, sort, sidebar, fetch and window preferences?",
+                    )
+                    .fg(theme.error_text),
                 )
                 .child(
                     div()
@@ -534,7 +561,7 @@ impl VantageApp {
                                 })),
                         )
                         .child(
-                            primary_button(&theme, "Reset preferences", None)
+                            destructive_button(&theme, "Reset preferences")
                                 .id("settings-reset-confirm")
                                 .on_click(cx.listener(|this, _e, window, cx| {
                                     this.reset_settings(window.appearance(), cx)
@@ -552,13 +579,10 @@ impl VantageApp {
             );
         }
 
-        let mut backup_rows = div().flex().flex_col().gap(px(4.0)).w_full();
+        let mut backup_rows = div().flex().flex_col().gap(px(6.0)).w_full();
         if backups.is_empty() {
             backup_rows = backup_rows.child(
-                div()
-                    .xs()
-                    .fg(theme.label_muted)
-                    .child("No state backups in the data folder."),
+                body_text(&theme, "No state backups in the data folder.").fg(theme.text_meta),
             );
         } else {
             for (index, backup) in backups.iter().enumerate() {
@@ -575,6 +599,12 @@ impl VantageApp {
                         .gap(px(8.0))
                         .w_full()
                         .min_w(px(0.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(theme.divider)
+                        .bg(theme.subtle_bg)
                         .child(
                             div()
                                 .flex()
@@ -588,10 +618,10 @@ impl VantageApp {
                                         .medium()
                                         .truncate()
                                         .font_family(FONT_MONO)
-                                        .fg(theme.text_body)
+                                        .fg(theme.text_app)
                                         .child(file_name),
                                 )
-                                .child(div().xs().fg(theme.label_muted).child(backup.kind.label())),
+                                .child(div().xs().fg(theme.text_meta).child(backup.kind.label())),
                         )
                         .child(
                             secondary_button(&theme, "Reveal", Some("external-link"))
@@ -612,8 +642,8 @@ impl VantageApp {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .p(px(10.0))
-                    .rounded(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(theme.error_border)
                     .bg(theme.error_bg)
@@ -624,7 +654,7 @@ impl VantageApp {
                             .fg(theme.error_text)
                             .child("Saved state needed recovery"),
                     )
-                    .child(div().xs().fg(theme.text_body).child(warning))
+                    .child(body_text(&theme, warning).fg(theme.text_body))
                     .into_any_element(),
             );
         }
@@ -633,16 +663,17 @@ impl VantageApp {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(theme.divider)
-                .child(div().sm().medium().fg(theme.text_app).child("State file"))
+                .child(section_title(&theme, "State file"))
                 .child(
-                    div()
-                        .xs()
-                        .fg(theme.label_muted)
-                        .child("Repositories, groups, notes and preferences live here."),
+                    body_text(
+                        &theme,
+                        "Repositories, groups, notes and preferences live here.",
+                    )
+                    .fg(theme.text_meta),
                 )
                 .child(
                     div()
@@ -656,12 +687,16 @@ impl VantageApp {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(theme.divider)
+                                .bg(theme.subtle_bg)
                                 .font_family(FONT_MONO)
-                                .text_size(crate::theme::scaled_px(
-                                    TEXT_SM,
-                                    crate::theme::TextArea::Interface,
-                                ))
+                                .text_size(scaled_px(TEXT_SM, TextArea::Interface))
                                 .line_height(LH_SM)
+                                .fg(theme.text_body)
                                 .child(path),
                         )
                         .child(
@@ -678,16 +713,20 @@ impl VantageApp {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(theme.divider)
-                .child(div().sm().medium().fg(theme.text_app).child("Backups"))
-                .child(div().xs().fg(theme.label_muted).child(
-                    "Copies found next to the state file. To restore one, quit Vantage and \
-                             copy it over state.json; Vantage never replaces the live state \
-                             automatically.",
-                ))
+                .child(section_title(&theme, "Backups"))
+                .child(
+                    body_text(
+                        &theme,
+                        "Copies found next to the state file. To restore one, quit Vantage and \
+                         copy it over state.json; Vantage never replaces the live state \
+                         automatically.",
+                    )
+                    .fg(theme.text_meta),
+                )
                 .child(backup_rows)
                 .into_any_element(),
         );
@@ -695,16 +734,17 @@ impl VantageApp {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(theme.divider)
-                .child(div().sm().medium().fg(theme.text_app).child("Reset"))
+                .child(section_title(&theme, "Reset"))
                 .child(
-                    div()
-                        .xs()
-                        .fg(theme.label_muted)
-                        .child("This never removes repositories, groups or legacy v1 data."),
+                    body_text(
+                        &theme,
+                        "This never removes repositories, groups or legacy v1 data.",
+                    )
+                    .fg(theme.text_meta),
                 )
                 .child(reset)
                 .into_any_element(),
@@ -732,13 +772,7 @@ impl VantageApp {
                     .gap(px(12.0))
                     .w_full()
                     .min_w(px(0.0))
-                    .child(
-                        div()
-                            .xs()
-                            .flex_shrink_0()
-                            .fg(theme.label_muted)
-                            .child(label),
-                    )
+                    .child(div().xs().flex_shrink_0().fg(theme.text_meta).child(label))
                     .child(
                         div()
                             .xs()
@@ -751,7 +785,7 @@ impl VantageApp {
             );
         }
 
-        let mut links = div().flex().items_center().gap(px(8.0));
+        let mut links = div().flex().flex_wrap().items_center().gap(px(8.0));
         for (index, (label, url)) in [
             ("GitHub", "https://github.com/beingbalveer/Vantage"),
             (
@@ -777,24 +811,19 @@ impl VantageApp {
         vec![div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(8.0))
+            .gap(px(10.0))
+            .p(px(16.0))
+            .rounded(px(12.0))
             .border_1()
             .border_color(theme.divider)
             .bg(theme.subtle_bg)
-            .child(
-                div()
-                    .sm()
-                    .semibold()
-                    .fg(theme.text_app)
-                    .child("Diagnostics"),
-            )
+            .child(section_title(&theme, "Diagnostics"))
             .child(rows)
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap(px(8.0))
                     .pt(px(4.0))
                     .child(
@@ -804,10 +833,14 @@ impl VantageApp {
                     )
                     .child(links),
             )
-            .child(div().xs().pt(px(2.0)).fg(theme.label_muted).child(
-                "Bundled fonts: Public Sans, Plus Jakarta Sans and JetBrains Mono \
-                         (SIL Open Font License 1.1).",
-            ))
+            .child(
+                body_text(
+                    &theme,
+                    "Bundled fonts: Public Sans, Plus Jakarta Sans and JetBrains Mono \
+                     (SIL Open Font License 1.1).",
+                )
+                .fg(theme.text_meta),
+            )
             .into_any_element()]
     }
 }
@@ -821,7 +854,7 @@ fn font_size_choices(
     cx: &mut Context<VantageApp>,
     on_pick: impl Fn(&mut VantageApp, f32, &mut Context<VantageApp>) + Clone + 'static,
 ) -> Div {
-    let mut row = div().flex().gap(px(4.0));
+    let mut row = div().flex().flex_wrap().gap(px(6.0));
     for (index, size) in choices.iter().copied().enumerate() {
         let selected = (current - size).abs() < 0.01;
         let on_pick = on_pick.clone();
@@ -848,21 +881,55 @@ fn setting_row(
         .flex()
         .items_start()
         .justify_between()
-        .gap(px(20.0))
-        .py(px(10.0))
+        .gap(px(24.0))
+        .py(px(14.0))
         .border_b_1()
         .border_color(theme.divider)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(4.0))
                 .flex_1()
                 .min_w(px(0.0))
                 .child(div().sm().medium().fg(theme.text_app).child(title))
-                .child(div().xs().fg(theme.label_muted).child(description)),
+                .child(body_text(theme, description).fg(theme.label_muted)),
         )
         .child(div().flex_shrink_0().child(control))
+}
+
+/// Modal body copy at the design's 13 px secondary step.
+fn body_text(theme: &Theme, text: impl Into<String>) -> Div {
+    div()
+        .font_family(FONT_SANS)
+        .text_size(scaled_px(13.0, TextArea::Interface))
+        .line_height(px(19.0))
+        .fg(theme.text_body)
+        .child(text.into())
+}
+
+/// Section heading inside the scrollable settings pane.
+fn section_title(theme: &Theme, title: &'static str) -> Div {
+    div()
+        .font_family(FONT_SANS)
+        .text_size(scaled_px(15.0, TextArea::Interface))
+        .line_height(px(20.0))
+        .semibold()
+        .fg(theme.text_app)
+        .child(title)
+}
+
+/// Apply the design's 40 px, 10 px-radius input chrome to a text field.
+fn style_input(theme: &Theme, field: Stateful<Div>, focused: bool) -> Stateful<Div> {
+    field
+        .h(px(40.0))
+        .rounded(px(10.0))
+        .bg(theme.tiles.surface_muted)
+        .border_color(if focused {
+            theme.focus_ring
+        } else {
+            theme.tiles.control_border
+        })
 }
 
 #[cfg(test)]

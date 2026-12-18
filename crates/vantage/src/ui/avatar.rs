@@ -11,7 +11,7 @@ use gpui::{
     div, img, prelude::*, px, Div, Image, ImageSource, ObjectFit, Rgba, Styled, StyledImage,
 };
 
-use crate::theme::{Theme, FONT_SANS};
+use crate::theme::{alpha, Theme, FONT_SANS};
 use crate::ui::tokens::ROW_CONTROL_HEIGHT;
 use crate::ui::Txt;
 
@@ -42,14 +42,17 @@ pub fn avatar(theme: &Theme, name: &str, email: &str, photo: Option<Arc<Image>>,
                 .rounded(px(size / 2.0))
                 .object_fit(ObjectFit::Cover),
         ),
-        None => frame
-            .bg(palette_color(theme, palette_index(email)))
-            .font_family(FONT_SANS)
-            .text_size(px(size * 0.4))
-            .line_height(px(size * 0.4))
-            .semibold()
-            .fg(theme.primary_text)
-            .child(initials(name, email)),
+        None => {
+            let (background, foreground) = palette_style(theme, palette_index(email));
+            frame
+                .bg(background)
+                .font_family(FONT_SANS)
+                .text_size(px(size * 0.4))
+                .line_height(px(size * 0.4))
+                .semibold()
+                .fg(foreground)
+                .child(initials(name, email))
+        }
     }
 }
 
@@ -91,16 +94,18 @@ fn palette_index(email: &str) -> usize {
 
 const PALETTE_SIZE: usize = 5;
 
-/// Identity colours, drawn from the shared palette so the tile never clashes
-/// with the surrounding chrome in either appearance.
-fn palette_color(theme: &Theme, index: usize) -> Rgba {
-    match index {
+/// Soft tinted face plus text-safe initials colour, drawn from the shared
+/// palette so the avatar reads as a brand tint rather than a near-black disc
+/// and still clears AA in both appearances.
+fn palette_style(theme: &Theme, index: usize) -> (Rgba, Rgba) {
+    let hue = match index {
         0 => theme.status_blue,
         1 => theme.status_green,
         2 => theme.status_amber,
         3 => theme.status_red,
         _ => theme.accent_text,
-    }
+    };
+    (alpha(hue, 0.10), hue)
 }
 
 #[cfg(test)]

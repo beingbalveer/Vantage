@@ -3,7 +3,18 @@
 //! Views should reach for these instead of repeating raw radii and control
 //! heights, so the app keeps one geometry as it grows.
 
+/// Design radii: xs (Tailwind DEFAULT) 4, sm (md) 6, md (lg) 8, lg (xl) 12.
+pub const RADIUS_XS: f32 = 4.0;
+/// Compact radius for fields, kbd keys and small chips (design `rounded-md`).
+pub const RADIUS_SM: f32 = 6.0;
+/// Default control radius: buttons, tabs and segmented chips (design `rounded-lg`).
 pub const RADIUS_MD: f32 = 8.0;
+/// Cards, tiles and dialogs (design `rounded-xl`).
+#[allow(dead_code)]
+pub const RADIUS_LG: f32 = 12.0;
+/// Full pill radius for status badges.
+#[allow(dead_code)]
+pub const RADIUS_PILL: f32 = 9999.0;
 
 /// Minimum interactive target, independent of the painted glyph. A 16 px
 /// checkbox still gets a 32 × 32 hit area so it is comfortable to click.
@@ -30,6 +41,7 @@ pub const fn hit_target(visual_size: f32) -> f32 {
 }
 
 /// Same idea for a primary action, which gets the larger target.
+#[allow(dead_code)]
 pub const fn primary_hit_target(visual_size: f32) -> f32 {
     if visual_size > HIT_TARGET_PRIMARY {
         visual_size
@@ -77,6 +89,16 @@ mod tests {
     fn larger_visuals_keep_their_own_size() {
         assert_eq!(hit_target(48.0), 48.0);
         assert_eq!(primary_hit_target(52.0), 52.0);
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn radii_follow_the_design_scale() {
+        assert_eq!(RADIUS_XS, 4.0);
+        assert_eq!(RADIUS_SM, 6.0);
+        assert_eq!(RADIUS_MD, 8.0);
+        assert_eq!(RADIUS_LG, 12.0);
+        assert!(RADIUS_PILL >= 9999.0);
     }
 
     #[test]

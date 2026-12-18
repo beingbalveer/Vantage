@@ -22,7 +22,8 @@ pub fn icon(name: &'static str, size: IconSize, color: Rgba) -> impl IntoElement
     raw_icon(name, size.px(), color)
 }
 
-/// A square, borderless toolbar button.
+/// A square, bordered icon button: white surface, 1 px border, 8 px radius
+/// and a surface-container hover, matching the design's header icon buttons.
 ///
 /// The label is shown as a tooltip: it is the only name GPUI 0.2.2 can render
 /// for an icon-only control. Taking the id here makes it impossible to build an
@@ -33,7 +34,7 @@ pub fn icon_button(
     id: impl Into<ElementId>,
     label: &'static str,
 ) -> Stateful<Div> {
-    let hover = theme.nav_hover_bg;
+    let hover = theme.secondary_bg_hover;
     let theme = *theme;
 
     div()
@@ -44,6 +45,9 @@ pub fn icon_button(
         .w(px(CONTROL_MD))
         .h(px(CONTROL_MD))
         .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(theme.secondary_border)
+        .bg(theme.secondary_bg)
         .flex_shrink_0()
         .cursor_pointer()
         .hover(move |s| s.bg(hover))

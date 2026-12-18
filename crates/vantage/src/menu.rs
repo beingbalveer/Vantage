@@ -6,8 +6,7 @@
 
 use gpui::{actions, App, Entity, KeyBinding, Menu, MenuItem, SystemMenuType, Window};
 
-use crate::app::{VantageApp, MODAL_KEY_CONTEXT, REPO_LIST_KEY_CONTEXT};
-use crate::model::NavSection;
+use crate::app::{VantageApp, MODAL_KEY_CONTEXT, REPO_LIST_BINDING_CONTEXT};
 
 actions!(
     vantage_menu,
@@ -67,9 +66,9 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
         KeyBinding::new("cmd-w", CloseWindow, None),
         // Plain arrows walk the repository list; Enter opens the highlighted
         // one. The context keeps them out of every text field.
-        KeyBinding::new("up", SelectPrevRepo, Some(REPO_LIST_KEY_CONTEXT)),
-        KeyBinding::new("down", SelectNextRepo, Some(REPO_LIST_KEY_CONTEXT)),
-        KeyBinding::new("enter", OpenRepo, Some(REPO_LIST_KEY_CONTEXT)),
+        KeyBinding::new("up", SelectPrevRepo, Some(REPO_LIST_BINDING_CONTEXT)),
+        KeyBinding::new("down", SelectNextRepo, Some(REPO_LIST_BINDING_CONTEXT)),
+        KeyBinding::new("enter", OpenRepo, Some(REPO_LIST_BINDING_CONTEXT)),
         // ⌘K puts the caret in the inventory search without changing its text.
         KeyBinding::new("cmd-k", FocusRepoSearch, None),
         // Dialogs own Escape while they are open. The card carries the context,
@@ -162,19 +161,19 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
     cx.on_action({
         let app = app.clone();
         move |_: &SectionOverview, cx: &mut App| {
-            app.update(cx, |app, cx| app.select_section(NavSection::Overview, cx));
+            app.update(cx, |app, cx| app.show_overview(cx));
         }
     });
     cx.on_action({
         let app = app.clone();
         move |_: &SectionAttention, cx: &mut App| {
-            app.update(cx, |app, cx| app.select_section(NavSection::Attention, cx));
+            app.update(cx, |app, cx| app.show_attention(cx));
         }
     });
     cx.on_action({
         let app = app.clone();
         move |_: &SectionChanges, cx: &mut App| {
-            app.update(cx, |app, cx| app.select_section(NavSection::Changes, cx));
+            app.update(cx, |app, cx| app.show_changes(cx));
         }
     });
     cx.on_action({

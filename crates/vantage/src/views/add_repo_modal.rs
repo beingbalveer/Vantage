@@ -1,13 +1,15 @@
 //! Add Repository modal — 448px card built around a local repository path,
 //! with a native folder picker and the Vantage group selector.
 
-use gpui::{deferred, div, prelude::*, px, relative, Context, IntoElement, Styled, Window};
+use gpui::{
+    deferred, div, prelude::*, px, relative, Context, Div, IntoElement, Stateful, Styled, Window,
+};
 
 use crate::app::{FieldId, ScanPreview, VantageApp, MODAL_KEY_CONTEXT};
-use crate::theme::{Theme, FONT_SANS, LH_SM, TEXT_SM};
+use crate::theme::{scaled_px, TextArea, Theme, FONT_MONO, FONT_SANS, LH_SM, TEXT_SM};
 use crate::ui::{
-    checkbox, field_label, icon, keyboard_hint, secondary_button, spinner, FieldVariant, IconSize,
-    Txt, HIT_TARGET_PRIMARY,
+    checkbox, disabled_button, field_label, icon, keyboard_hint, primary_button, secondary_button,
+    spinner, FieldVariant, IconSize, Txt, HIT_TARGET_PRIMARY,
 };
 
 impl VantageApp {
@@ -53,7 +55,7 @@ impl VantageApp {
             .bg(theme.panel)
             .border_1()
             .border_color(theme.divider)
-            .rounded(px(12.0))
+            .rounded(px(16.0))
             .shadow_xl()
             .track_focus(&self.modal_focus)
             .key_context(MODAL_KEY_CONTEXT)
@@ -63,37 +65,29 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(20.0))
-                    .py(px(16.0))
+                    .px(px(24.0))
+                    .py(px(18.0))
                     .border_b_1()
                     .border_color(theme.divider)
-                    .child(
-                        div()
-                            .display_base()
-                            .semibold()
-                            .fg(theme.text_app)
-                            .child(title),
-                    )
+                    .child(modal_title(&theme, title))
                     .child(
                         crate::ui::icon_button(&theme, "x", "close-modal", "Close dialog")
                             .on_click(cx.listener(|this, _e, _w, cx| this.close_add_modal(cx))),
                     ),
             );
 
-        let mut form = div().flex().flex_col().gap(px(16.0)).p(px(20.0)).w_full();
+        let mut form = div().flex().flex_col().gap(px(16.0)).p(px(24.0)).w_full();
 
         if let Some(error) = self.modal_error.clone() {
             form = form.child(
-                div()
+                body_text(&theme, error)
                     .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(theme.error_border)
                     .bg(theme.error_bg)
-                    .xs()
-                    .fg(theme.error_text)
-                    .child(error),
+                    .fg(theme.error_text),
             );
         }
 
@@ -104,19 +98,22 @@ impl VantageApp {
         } else if let Some(scan) = self.modal_scan.clone() {
             form = form.child(self.render_scan_preview(&scan, cx));
         } else {
-            let path_field = self
-                .text_field(
+            let path_field = style_input(
+                &theme,
+                self.text_field(
                     FieldId::ModalPath,
                     "/Users/you/Documents/GitHub/project",
                     FieldVariant::Form,
                     window,
                     cx,
                 )
-                .debug_selector(|| "add-repo-path-field".to_string());
+                .debug_selector(|| "add-repo-path-field".to_string()),
+                self.field_focus(FieldId::ModalPath).is_focused(window),
+            );
             let browse = secondary_button(&theme, "Browse", Some("folder-git-2"))
                 .id("modal-browse")
                 .debug_selector(|| "modal-browse".to_string())
-                .py(px(10.0))
+                .h(px(HIT_TARGET_PRIMARY))
                 .when(busy, |button| button.opacity(0.5))
                 .when(!busy, |button| {
                     button.on_click(cx.listener(|this, _e, _w, cx| this.browse_for_repo(cx)))
@@ -128,16 +125,12 @@ impl VantageApp {
                     .items_center()
                     .gap(px(6.0))
                     .child(icon("check", IconSize::Xs, theme.status_green))
-                    .child(
-                        div()
-                            .xs()
-                            .fg(theme.text_body)
-                            .child(format!("Ready to add {name}")),
-                    ),
-                None => div()
-                    .xs()
-                    .fg(theme.text_meta)
-                    .child("Vantage reads the name and branch from this folder."),
+                    .child(body_text(&theme, format!("Ready to add {name}")).fg(theme.text_body)),
+                None => body_text(
+                    &theme,
+                    "Vantage reads the name and branch from this folder.",
+                )
+                .fg(theme.text_meta),
             };
 
             form = form.child(
@@ -167,7 +160,7 @@ impl VantageApp {
                                 div()
                                     .id("modal-scan-folder")
                                     .cursor_pointer()
-                                    .xs()
+                                    .sm()
                                     .medium()
                                     .fg(theme.accent)
                                     .hover(|style| style.underline())
@@ -196,12 +189,17 @@ impl VantageApp {
                     .flex_col()
                     .w_full()
                     .child(field_label(&theme, "New Group Name"))
-                    .child(self.text_field(
-                        FieldId::ModalCustomGroup,
-                        "",
-                        FieldVariant::Form,
-                        window,
-                        cx,
+                    .child(style_input(
+                        &theme,
+                        self.text_field(
+                            FieldId::ModalCustomGroup,
+                            "",
+                            FieldVariant::Form,
+                            window,
+                            cx,
+                        ),
+                        self.field_focus(FieldId::ModalCustomGroup)
+                            .is_focused(window),
                     )),
             );
         }
@@ -234,50 +232,39 @@ impl VantageApp {
         } else {
             "Add Repository".to_string()
         };
-        let mut submit = div()
-            .id("modal-submit")
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(HIT_TARGET_PRIMARY))
-            .px(px(16.0))
-            .rounded(px(8.0))
-            .bg(theme.primary_bg)
-            .xs()
-            .medium()
-            .fg(theme.primary_text)
-            .child(submit_label);
-        if can_submit {
-            submit = submit
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.primary_bg_hover))
-                .on_click(cx.listener(|this, _e, _w, cx| {
-                    if this.modal_scan.is_some() {
-                        this.submit_scan_add(cx);
-                    } else {
-                        this.submit_add_modal(cx);
-                    }
-                }));
-        } else {
-            submit = submit.opacity(0.5);
-        }
-
         let mut footer = div()
             .flex()
             .items_center()
             .gap(px(10.0))
-            .pt(px(8.0))
+            .pt(px(4.0))
             .w_full();
         if scan_mode {
             let choose = secondary_button(&theme, "Choose Folder…", Some("folder-git-2"))
                 .id("modal-scan-choose")
-                .py(px(8.0))
+                .h(px(HIT_TARGET_PRIMARY))
                 .when(busy || self.modal_is_scanning, |button| button.opacity(0.5))
                 .when(!busy && !self.modal_is_scanning, |button| {
                     button.on_click(cx.listener(|this, _e, _w, cx| this.pick_scan_folder(cx)))
                 });
             footer = footer.child(choose);
         }
+
+        let submit = if can_submit {
+            primary_button(&theme, submit_label, None)
+                .h(px(HIT_TARGET_PRIMARY))
+                .id("modal-submit")
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    if this.modal_scan.is_some() {
+                        this.submit_scan_add(cx);
+                    } else {
+                        this.submit_add_modal(cx);
+                    }
+                }))
+        } else {
+            disabled_button(&theme, submit_label)
+                .h(px(HIT_TARGET_PRIMARY))
+                .id("modal-submit")
+        };
 
         form = form.child(
             footer
@@ -290,23 +277,10 @@ impl VantageApp {
                         .justify_end()
                         .gap(px(10.0))
                         .child(
-                            div()
+                            secondary_button(&theme, "Cancel", None)
                                 .id("modal-cancel")
-                                .flex()
-                                .items_center()
-                                .justify_center()
                                 .h(px(HIT_TARGET_PRIMARY))
-                                .px(px(16.0))
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(theme.secondary_border)
-                                .cursor_pointer()
-                                .xs()
-                                .medium()
-                                .fg(theme.secondary_text)
-                                .hover(move |s| s.bg(theme.secondary_bg_hover))
-                                .on_click(cx.listener(|this, _e, _w, cx| this.close_add_modal(cx)))
-                                .child("Cancel"),
+                                .on_click(cx.listener(|this, _e, _w, cx| this.close_add_modal(cx))),
                         )
                         .child(submit),
                 ),
@@ -341,7 +315,7 @@ impl VantageApp {
                 IconSize::Sm,
                 theme.accent,
             ))
-            .child(div().xs().fg(theme.text_body).child("Scanning folder…"))
+            .child(body_text(&theme, "Scanning folder…").fg(theme.text_body))
     }
 
     fn render_scan_preview(&self, scan: &ScanPreview, cx: &mut Context<Self>) -> impl IntoElement {
@@ -356,13 +330,25 @@ impl VantageApp {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(theme.divider)
+                        .bg(theme.subtle_bg)
                         .child(icon("folder-git-2", IconSize::Xs, theme.icon_idle))
                         .child(
                             div()
-                                .xs()
-                                .fg(theme.text_body)
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .truncate()
+                                .font_family(FONT_MONO)
+                                .text_size(scaled_px(TEXT_SM, TextArea::Interface))
+                                .line_height(LH_SM)
+                                .fg(theme.text_body)
                                 .child(scan.folder.clone()),
                         ),
                 ),
@@ -385,10 +371,8 @@ impl VantageApp {
             let hidden = scan.scanned.saturating_sub(scan.candidates.len());
             if hidden > 0 {
                 section = section.child(
-                    div()
-                        .xs()
-                        .fg(theme.text_dim)
-                        .child(format!("{hidden} already in your workspace")),
+                    body_text(&theme, format!("{hidden} already in your workspace"))
+                        .fg(theme.text_meta),
                 );
             }
 
@@ -413,13 +397,19 @@ impl VantageApp {
                                 cx.notify();
                             })),
                     )
-                    .child(div().xs().fg(theme.text_body).child("Select all"))
+                    .child(body_text(&theme, "Select all").fg(theme.text_body))
                     .child(div().flex_1())
-                    .child(div().xs().fg(theme.text_dim).child(format!(
-                        "{} of {} selected",
-                        scan.selected_count(),
-                        scan.candidates.len()
-                    ))),
+                    .child(
+                        body_text(
+                            &theme,
+                            format!(
+                                "{} of {} selected",
+                                scan.selected_count(),
+                                scan.candidates.len()
+                            ),
+                        )
+                        .fg(theme.text_meta),
+                    ),
             );
 
             let mut list = div()
@@ -431,7 +421,8 @@ impl VantageApp {
                 .overflow_y_scroll()
                 .border_1()
                 .border_color(theme.divider)
-                .rounded(px(8.0));
+                .rounded(px(12.0))
+                .bg(theme.panel);
 
             for (index, repo) in scan.candidates.iter().enumerate() {
                 let path = repo.path.clone();
@@ -444,8 +435,8 @@ impl VantageApp {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .px(px(10.0))
-                        .py(px(7.0))
+                        .px(px(12.0))
+                        .py(px(9.0))
                         .when(index > 0, |row| {
                             row.border_t_1().border_color(theme.divider)
                         })
@@ -466,7 +457,9 @@ impl VantageApp {
                                 .min_w(px(0.0))
                                 .child(
                                     div()
-                                        .xs()
+                                        .font_family(FONT_SANS)
+                                        .text_size(scaled_px(13.0, TextArea::Interface))
+                                        .line_height(px(19.0))
                                         .medium()
                                         .fg(theme.text_app)
                                         .truncate()
@@ -475,7 +468,8 @@ impl VantageApp {
                                 .child(
                                     div()
                                         .xs()
-                                        .fg(theme.text_dim)
+                                        .font_family(FONT_MONO)
+                                        .fg(theme.text_meta)
                                         .truncate()
                                         .child(repo.path.clone()),
                                 ),
@@ -506,18 +500,19 @@ impl VantageApp {
                 .justify_between()
                 .w_full()
                 .gap(px(8.0))
+                .h(px(40.0))
                 .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
+                .rounded(px(10.0))
                 .border_1()
-                .border_color(theme.field_border)
-                .bg(theme.field_bg)
+                .border_color(if self.modal_group_menu_open {
+                    theme.focus_ring
+                } else {
+                    theme.tiles.control_border
+                })
+                .bg(theme.tiles.surface_muted)
                 .cursor_pointer()
                 .font_family(FONT_SANS)
-                .text_size(crate::theme::scaled_px(
-                    TEXT_SM,
-                    crate::theme::TextArea::Interface,
-                ))
+                .text_size(scaled_px(TEXT_SM, TextArea::Interface))
                 .line_height(LH_SM)
                 .fg(theme.field_text)
                 .on_click(cx.listener(|this, _e, _w, cx| {
@@ -537,16 +532,17 @@ impl VantageApp {
         if self.modal_group_menu_open {
             let mut menu = div()
                 .absolute()
-                .top(px(42.0))
+                .top(px(46.0))
                 .left(px(0.0))
                 .w_full()
                 .flex()
                 .flex_col()
-                .p(px(4.0))
+                .gap(px(2.0))
+                .p(px(6.0))
                 .bg(theme.panel)
                 .border_1()
                 .border_color(theme.divider)
-                .rounded(px(8.0))
+                .rounded(px(12.0))
                 .shadow_lg();
 
             for (index, option) in options.into_iter().enumerate() {
@@ -566,14 +562,18 @@ impl VantageApp {
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .px(px(8.0))
+                        .px(px(10.0))
                         .py(px(8.0))
-                        .rounded(px(4.0))
+                        .rounded(px(8.0))
                         .cursor_pointer()
-                        .xs()
+                        .sm()
                         .medium()
-                        .fg(theme.text_soft)
-                        .when(selected, |d| d.bg(theme.nav_active_bg))
+                        .fg(if selected {
+                            theme.text_app
+                        } else {
+                            theme.text_soft
+                        })
+                        .when(selected, |d| d.bg(theme.secondary_bg_hover))
                         .hover(move |s| s.bg(theme.row_hover_bg))
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.modal_group_choice = value.clone();
@@ -607,14 +607,48 @@ fn scan_note(theme: &Theme, text: impl Into<String>) -> impl IntoElement {
         .flex()
         .items_start()
         .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(9.0))
-        .rounded(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(theme.divider)
-        .bg(theme.field_bg)
-        .child(icon("alert-circle", IconSize::Xs, theme.text_dim))
-        .child(div().xs().fg(theme.text_dim).child(text.into()))
+        .bg(theme.subtle_bg)
+        .child(icon("alert-circle", IconSize::Xs, theme.text_meta))
+        .child(body_text(theme, text).fg(theme.text_meta))
+}
+
+/// Modal title at the design's 17 px semibold heading step.
+fn modal_title(theme: &Theme, title: &'static str) -> Div {
+    div()
+        .font_family(FONT_SANS)
+        .text_size(scaled_px(17.0, TextArea::Interface))
+        .line_height(px(22.0))
+        .semibold()
+        .fg(theme.text_app)
+        .child(title)
+}
+
+/// Modal body copy at the design's 13 px secondary step.
+fn body_text(theme: &Theme, text: impl Into<String>) -> Div {
+    div()
+        .font_family(FONT_SANS)
+        .text_size(scaled_px(13.0, TextArea::Interface))
+        .line_height(px(19.0))
+        .fg(theme.text_body)
+        .child(text.into())
+}
+
+/// Apply the design's 40 px, 10 px-radius input chrome to a text field.
+fn style_input(theme: &Theme, field: Stateful<Div>, focused: bool) -> Stateful<Div> {
+    field
+        .h(px(40.0))
+        .rounded(px(10.0))
+        .bg(theme.tiles.surface_muted)
+        .border_color(if focused {
+            theme.focus_ring
+        } else {
+            theme.tiles.control_border
+        })
 }
 
 #[cfg(test)]

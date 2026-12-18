@@ -20,9 +20,8 @@ use gpui::{
 use crate::theme::{Theme, FONT_SANS, LH_SM, LH_XS, TEXT_SM, TEXT_XS};
 
 use super::focus::focus_ring;
-use super::icon::icon;
 use super::text::Txt;
-use super::tokens::{IconSize, ROW_CONTROL_HEIGHT};
+use super::tokens::{RADIUS_SM, ROW_CONTROL_HEIGHT};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FieldVariant {
@@ -395,7 +394,9 @@ pub fn field(
     let (pad_x, pad_y, line_height, font_size) = match variant {
         FieldVariant::Form => (px(12.0), px(8.0), LH_SM, TEXT_SM),
         FieldVariant::Small => (px(10.0), px(8.0), LH_XS, TEXT_XS),
-        FieldVariant::Search => (px(12.0), px(8.0), LH_XS, TEXT_XS),
+        // Dashboard search: 40 px field with room for the magnifier and the
+        // ⌘K key cap inside its edges.
+        FieldVariant::Search => (px(12.0), px(0.0), px(20.0), TEXT_SM),
         // No vertical padding: the height comes from the token below, which
         // keeps the field and the button beside it on one baseline.
         FieldVariant::Row => (px(10.0), px(0.0), LH_SM, TEXT_SM),
@@ -404,9 +405,26 @@ pub fn field(
     let font_size = sizes.size(font_size, crate::theme::TextArea::Interface);
     let line_height = sizes.line(line_height, crate::theme::TextArea::Interface);
     let left_pad = if variant == FieldVariant::Search {
-        px(32.0)
+        px(40.0)
     } else {
         pad_x
+    };
+    let radius = if variant == FieldVariant::Search {
+        10.0
+    } else {
+        RADIUS_SM
+    };
+    let border_color = if focused {
+        theme.focus_ring
+    } else if variant == FieldVariant::Search {
+        theme.tiles.control_border
+    } else {
+        theme.field_border
+    };
+    let background = if variant == FieldVariant::Search {
+        theme.tiles.surface_muted
+    } else {
+        theme.field_bg
     };
 
     let mut root = div()
@@ -417,14 +435,10 @@ pub fn field(
         .pl(left_pad)
         .pr(pad_x)
         .py(pad_y)
-        .rounded(px(8.0))
+        .rounded(px(radius))
         .border_1()
-        .border_color(if focused {
-            theme.focus_ring
-        } else {
-            theme.field_border
-        })
-        .bg(theme.field_bg)
+        .border_color(border_color)
+        .bg(background)
         .cursor_text()
         .font_family(FONT_SANS)
         .text_size(px(font_size))
@@ -437,10 +451,13 @@ pub fn field(
         root = root.shadow(focus_ring(theme));
     }
 
-    // A fixed height is set explicitly, so neither focus nor content can grow
-    // the control and shift the row it lives in.
+    // Fixed heights keep controls aligned with their neighbours: the row
+    // field stays pinned to the compact control height and the dashboard
+    // search matches the 40 px header buttons.
     if variant.fixed_height() {
         root = root.h(px(ROW_CONTROL_HEIGHT));
+    } else if variant == FieldVariant::Search {
+        root = root.h(px(40.0));
     }
 
     // The text row is its own clipping scroller: `overflow_x_scroll` keeps
@@ -464,12 +481,17 @@ pub fn field(
     }
 
     if empty && !focused {
+        let placeholder_color = if variant == FieldVariant::Search {
+            theme.tiles.text_muted
+        } else {
+            theme.placeholder
+        };
         text_row = text_row.child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .fg(theme.placeholder)
+                .fg(placeholder_color)
                 .child(placeholder),
         );
         return finish(root.child(text_row), theme, variant);
@@ -516,7 +538,7 @@ pub fn field(
         text_row = text_row.child(span(head)).child(
             span(selected)
                 .rounded(px(2.0))
-                .bg(crate::theme::alpha(theme.accent, 0.25)),
+                .bg(crate::theme::alpha(theme.accent, 0.20)),
         );
         if state.caret != start {
             text_row = text_row.child(caret_bar());
@@ -535,13 +557,13 @@ pub fn field(
 
 fn finish(mut root: Div, theme: &Theme, variant: FieldVariant) -> Div {
     if variant == FieldVariant::Search {
-        root = root
-            .relative()
-            .child(div().absolute().left(px(12.0)).top(px(9.0)).child(icon(
-                "search",
-                IconSize::Sm,
-                theme.label_muted,
-            )));
+        root = root.relative().child(
+            div()
+                .absolute()
+                .left(px(14.0))
+                .top(px(12.0))
+                .child(crate::icons::icon("search", 16.0, theme.tiles.text_muted)),
+        );
     }
     root
 }

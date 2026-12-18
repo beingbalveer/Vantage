@@ -1,11 +1,15 @@
 //! Checkbox and switch controls.
+//!
+//! Both follow the design's neutral control styling: 4 px checkbox corners,
+//! the teal accent for the checked/on state, and a content glyph that adapts
+//! to the accent's brightness in each appearance.
 
 use gpui::{div, prelude::*, px, Div, Styled};
 
-use crate::theme::Theme;
+use crate::theme::{on_color, Theme};
 
 use super::icon::icon;
-use super::tokens::{hit_target, IconSize, HIT_TARGET_MIN};
+use super::tokens::{hit_target, IconSize, HIT_TARGET_MIN, RADIUS_SM, RADIUS_XS};
 
 /// Painted size of the checkbox square.
 pub const CHECKBOX_SIZE: f32 = 16.0;
@@ -24,14 +28,14 @@ pub fn checkbox(theme: &Theme, checked: bool) -> Div {
         .flex_shrink_0()
         .w(px(CHECKBOX_SIZE))
         .h(px(CHECKBOX_SIZE))
-        .rounded(px(4.0))
+        .rounded(px(RADIUS_XS))
         .border_1();
 
     let glyph = if checked {
         base.bg(theme.accent).border_color(theme.accent).child(icon(
             "check",
             IconSize::Xxs,
-            theme.primary_text,
+            on_color(theme),
         ))
     } else {
         base.border_color(theme.border_strong).bg(theme.panel)
@@ -44,7 +48,7 @@ pub fn checkbox(theme: &Theme, checked: bool) -> Div {
         .w(px(target))
         .h(px(target))
         .flex_shrink_0()
-        .rounded(px(6.0))
+        .rounded(px(RADIUS_SM))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .child(glyph)
@@ -69,13 +73,11 @@ pub fn switch(theme: &Theme, on: bool) -> Div {
         })
         .when(on, |d| d.justify_end())
         .when(!on, |d| d.justify_start())
-        .child(
-            div()
-                .w(px(16.0))
-                .h(px(16.0))
-                .rounded(px(8.0))
-                .bg(theme.primary_text),
-        );
+        .child(div().w(px(16.0)).h(px(16.0)).rounded(px(8.0)).bg(if on {
+            on_color(theme)
+        } else {
+            theme.panel
+        }));
 
     div()
         .flex()
