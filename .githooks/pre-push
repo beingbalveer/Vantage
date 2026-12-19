@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Block direct pushes to protected branches; optionally run local CI first.
+
+set -euo pipefail
+
+remote_name="${1:-origin}"
+remote_url="${2:-}"
+
+blocked=0
+line=""
+
+# pre-push receives lines: <local ref> <local sha> <remote ref> <remote sha>
+while IFS= read -r line || [ -n "${line:-}" ]; do
+    [ -n "$line" ] || continue
+
+    local_ref=""
+    remote_ref=""
+    read -r local_ref _ remote_ref _ <<<"$line"
+
+    protected=""
+    case "$remote_ref" in
+        refs/heads/main | main)
+            protected="main"
+            ;;
+        refs/heads/staging | staging)
+            protected="staging"
+            ;;
+        *)
+            continue
+            ;;
+    esac
+
+    if [ "${ALLOW_PROTECTED_PUSH:-}" != "1" ]; then
+        {
+            printf 'pre-push: refusing to push %s to protected branch '\''%s'\'' on remote '\''%s'\''.\n' \
+                "${local_ref:-HEAD}" "$protected" "$remote_name"
+            if [ -n "$remote_url" ]; then
+                printf 'pre-push: remote URL: %s\n' "$remote_url"
+            fi
+            printf 'pre-push: create a task branch with scripts/task-start.sh and open a PR with scripts/task-finish.sh.\n'
+            printf 'pre-push: emergency bypass: ALLOW_PROTECTED_PUSH=1 git push ...\n'
+        } >&2
+        blocked=1
+    fi
+done
+
+if [ "$blocked" -ne 0 ]; then
+    exit 1
+fi
+
+if [ "${ALLOW_PROTECTED_PUSH:-}" = "1" ]; then
+    printf 'pre-push: warning: protected-branch push guard bypassed (ALLOW_PROTECTED_PUSH=1)\n' >&2
+fi
+
+if [ "${RUN_CI_ON_PUSH:-}" = "1" ]; then
+    root="$(git rev-parse --show-toplevel)"
+    printf 'pre-push: RUN_CI_ON_PUSH=1 set; running scripts/ci-local.sh...\n' >&2
+    if [ ! -f "$root/scripts/ci-local.sh" ]; then
+        printf 'pre-push: error: scripts/ci-local.sh not found; cannot run CI on push\n' >&2
+        exit 1
+    fi
+    if ! (cd "$root" && scripts/ci-local.sh); then
+        printf 'pre-push: local CI failed; push aborted\n' >&2
+        exit 1
+    fi
+fi

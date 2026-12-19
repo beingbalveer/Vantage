@@ -1,0 +1,22 @@
+---
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "scripts/**"
+
+docs:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "**/*.md"
+
+app:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/vantage/**"
+
+engine:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/vantage-core/**"
