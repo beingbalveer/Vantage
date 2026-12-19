@@ -389,6 +389,45 @@ pub struct RepoglanceTokens {
     pub scrim: Rgba,
     pub on_accent: Rgba,
     pub live: Rgba,
+
+    // Workbench palette from the UI/contrast review: a crisp cool-slate
+    // elevation ladder where the diff canvas is the brightest surface, the
+    // sidebar steps down to frame it and the borders stay visible.
+    pub toolbar: Rgba,
+    pub canvas: Rgba,
+    pub sidebar: Rgba,
+    pub composer: Rgba,
+    pub input: Rgba,
+    pub surface_subtle: Rgba,
+    pub row_hover: Rgba,
+    pub row_selected: Rgba,
+    pub border_subtle: Rgba,
+    pub border_default: Rgba,
+    pub border_hover: Rgba,
+    pub border_control: Rgba,
+    pub border_focus: Rgba,
+    pub text_primary: Rgba,
+    pub text_secondary: Rgba,
+    pub text_muted: Rgba,
+    pub text_placeholder: Rgba,
+    pub text_accent: Rgba,
+    pub accent_primary: Rgba,
+    pub accent_hover: Rgba,
+    pub tab_active_bg: Rgba,
+    pub tab_active_fg: Rgba,
+    pub tab_active_badge: Rgba,
+    pub tab_active_badge_fg: Rgba,
+    pub chip_text: Rgba,
+    pub diff_add_fg: Rgba,
+    pub diff_add_bg: Rgba,
+    pub diff_del_fg: Rgba,
+    pub diff_del_bg: Rgba,
+    pub status_mod_fg: Rgba,
+    pub status_mod_bg: Rgba,
+    pub status_add_fg: Rgba,
+    pub status_add_bg: Rgba,
+    pub status_del_fg: Rgba,
+    pub status_del_bg: Rgba,
 }
 
 impl RepoglanceTokens {
@@ -435,6 +474,42 @@ impl RepoglanceTokens {
             scrim: alpha(rgb(0x000000), 0.18),
             on_accent: rgb(0xffffff),
             live: ci_pass,
+
+            toolbar: rgb(0xffffff),
+            canvas: rgb(0xffffff),
+            sidebar: rgb(0xf1f5f9),
+            composer: rgb(0xf8fafc),
+            input: rgb(0xffffff),
+            surface_subtle: rgb(0xe2e8f0),
+            row_hover: alpha(rgb(0xe2e8f0), 0.65),
+            row_selected: rgb(0xdbeafe),
+            border_subtle: rgb(0xe2e8f0),
+            border_default: rgb(0xcbd5e1),
+            border_hover: rgb(0x94a3b8),
+            border_control: rgb(0x7a899e),
+            border_focus: rgb(0x2563eb),
+            text_primary: rgb(0x0f172a),
+            text_secondary: rgb(0x475569),
+            text_muted: rgb(0x526071),
+            text_placeholder: rgb(0x64748b),
+            text_accent: rgb(0x1d4ed8),
+            accent_primary: rgb(0x2563eb),
+            accent_hover: rgb(0x1d4ed8),
+            tab_active_bg: rgb(0x1e293b),
+            tab_active_fg: rgb(0xffffff),
+            tab_active_badge: rgb(0x334155),
+            tab_active_badge_fg: rgb(0xf1f5f9),
+            chip_text: rgb(0x334155),
+            diff_add_fg: rgb(0x15803d),
+            diff_add_bg: rgb(0xdcfce7),
+            diff_del_fg: rgb(0xb91c1c),
+            diff_del_bg: rgb(0xfee2e2),
+            status_mod_fg: rgb(0x92400e),
+            status_mod_bg: rgb(0xfef3c7),
+            status_add_fg: rgb(0x166534),
+            status_add_bg: rgb(0xdcfce7),
+            status_del_fg: rgb(0x991b1b),
+            status_del_bg: rgb(0xfee2e2),
         }
     }
 
@@ -481,6 +556,42 @@ impl RepoglanceTokens {
             scrim: alpha(rgb(0x000000), 0.18),
             on_accent: rgb(0x101012),
             live: ci_pass,
+
+            toolbar: rgb(0x2a2a2c),
+            canvas: rgb(0x1c1c1e),
+            sidebar: rgb(0x232325),
+            composer: rgb(0x232325),
+            input: rgb(0x2c2c2e),
+            surface_subtle: rgb(0x2c2c2e),
+            row_hover: alpha(rgb(0xffffff), 0.07),
+            row_selected: rgb(0x1e3a5f),
+            border_subtle: alpha(rgb(0xffffff), 0.12),
+            border_default: alpha(rgb(0xffffff), 0.18),
+            border_hover: alpha(rgb(0xffffff), 0.28),
+            border_control: alpha(rgb(0xffffff), 0.35),
+            border_focus: rgb(0x4f93ff),
+            text_primary: rgb(0xf5f5f7),
+            text_secondary: rgb(0xd1d1d6),
+            text_muted: rgb(0xa1a1a6),
+            text_placeholder: rgb(0xa1a1a6),
+            text_accent: rgb(0x8ab4ff),
+            accent_primary: rgb(0x4f93ff),
+            accent_hover: rgb(0x8ab4ff),
+            tab_active_bg: rgb(0x3a3a3c),
+            tab_active_fg: rgb(0xf5f5f7),
+            tab_active_badge: rgb(0x52525b),
+            tab_active_badge_fg: rgb(0xf5f5f7),
+            chip_text: rgb(0xd1d1d6),
+            diff_add_fg: rgb(0x7be08f),
+            diff_add_bg: rgb(0x17301c),
+            diff_del_fg: rgb(0xff9a90),
+            diff_del_bg: rgb(0x3e201e),
+            status_mod_fg: rgb(0xffc766),
+            status_mod_bg: rgb(0x3a2f12),
+            status_add_fg: rgb(0x7be08f),
+            status_add_bg: rgb(0x17301c),
+            status_del_fg: rgb(0xff9a90),
+            status_del_bg: rgb(0x3e201e),
         }
     }
 }
@@ -1037,8 +1148,20 @@ mod tests {
         assert_eq!(light.accent, rgb(0x0a58c4));
         assert_eq!(light.line, alpha(rgb(0x000000), 0.09));
         assert_eq!(light.sel, alpha(rgb(0x000000), 0.08));
-        assert_eq!(light.ok, StatusPair { fg: rgb(0x1a6b2c), bg: rgb(0xe4f5e7) });
-        assert_eq!(light.behind, StatusPair { fg: rgb(0x0a58c4), bg: rgb(0xe6f0ff) });
+        assert_eq!(
+            light.ok,
+            StatusPair {
+                fg: rgb(0x1a6b2c),
+                bg: rgb(0xe4f5e7)
+            }
+        );
+        assert_eq!(
+            light.behind,
+            StatusPair {
+                fg: rgb(0x0a58c4),
+                bg: rgb(0xe6f0ff)
+            }
+        );
         assert_eq!(light.ci_pass, rgb(0x1a6b2c));
         assert_eq!(light.ci_fail, rgb(0xb3261e));
         assert_eq!(light.live, light.ci_pass);
@@ -1050,8 +1173,20 @@ mod tests {
         assert_eq!(dark.accent, rgb(0x4f93ff));
         assert_eq!(dark.line, alpha(rgb(0xffffff), 0.1));
         assert_eq!(dark.sel, alpha(rgb(0xffffff), 0.14));
-        assert_eq!(dark.diverged, StatusPair { fg: rgb(0xff9a90), bg: rgb(0x3e201e) });
-        assert_eq!(dark.review, StatusPair { fg: rgb(0xffc766), bg: rgb(0x3a2f12) });
+        assert_eq!(
+            dark.diverged,
+            StatusPair {
+                fg: rgb(0xff9a90),
+                bg: rgb(0x3e201e)
+            }
+        );
+        assert_eq!(
+            dark.review,
+            StatusPair {
+                fg: rgb(0xffc766),
+                bg: rgb(0x3a2f12)
+            }
+        );
         assert_eq!(dark.ci_none, rgb(0x8e8e93));
         assert_eq!(dark.on_accent, rgb(0x101012));
         assert_eq!(dark.window_ring, alpha(rgb(0xffffff), 0.12));

@@ -10,9 +10,9 @@
 //! (or the one-word conflict/clean state), and moves the full sentence into the
 //! hover tooltip.
 
-use gpui::{div, prelude::*, px, rgb, Div, Rgba, SharedString, Styled};
+use gpui::{div, prelude::*, px, Div, Rgba, SharedString, Styled};
 
-use crate::theme::{alpha, Theme, DESIGN_ERROR, DESIGN_SUCCESS};
+use crate::theme::{StatusPair, Theme};
 use crate::ui::icon::icon;
 use crate::ui::text::Txt;
 use crate::ui::tokens::IconSize;
@@ -79,14 +79,29 @@ impl StatusKind {
     }
 
     /// Redundant emphasis only: callers always render [`StatusKind::icon`] and
-    /// a word or count beside it. The label and glyph take this text-safe step
-    /// of the hue; [`badge`] tints the design's own semantic colour behind it.
+    /// a word or count beside it. The label and glyph take the foreground step
+    /// of the v2 status pair; [`badge`] paints the pair's own tint behind it.
     pub fn color(self, theme: &Theme) -> Rgba {
+        let g = theme.repoglance;
         match self {
-            Self::Conflict | Self::Behind(_) => theme.status_red,
-            Self::Changes(_) | Self::Ahead(_) => theme.status_blue,
-            Self::Clean => theme.status_green,
+            Self::Conflict => g.diverged.fg,
+            Self::Behind(_) => g.behind.fg,
+            Self::Changes(_) => g.dirty.fg,
+            Self::Ahead(_) => g.ahead.fg,
+            Self::Clean => g.clean.fg,
         }
+    }
+}
+
+/// The v2 status pair that carries this kind's foreground and tint.
+fn pair(theme: &Theme, kind: StatusKind) -> StatusPair {
+    let g = theme.repoglance;
+    match kind {
+        StatusKind::Conflict => g.diverged,
+        StatusKind::Changes(_) => g.dirty,
+        StatusKind::Ahead(_) => g.ahead,
+        StatusKind::Behind(_) => g.behind,
+        StatusKind::Clean => g.clean,
     }
 }
 
@@ -177,18 +192,7 @@ pub fn status_badges(
 }
 
 fn badge(theme: &Theme, kind: StatusKind, density: BadgeDensity) -> Div {
-    let color = kind.color(theme);
-    // Status pills: a 12% tint of the design's semantic hue for
-    // conflict/changes/clean, and a neutral surface-container pill for
-    // ahead/behind, matching `bg-error/10`, `bg-secondary/10`, `bg-success/10`
-    // and `bg-surface-container`. The tint uses the design colour while the
-    // icon and word use the text-safe step, so every label clears WCAG AA.
-    let background = match kind {
-        StatusKind::Ahead(_) | StatusKind::Behind(_) => theme.nav_active_bg,
-        StatusKind::Conflict => alpha(rgb(DESIGN_ERROR), 0.12),
-        StatusKind::Clean => alpha(rgb(DESIGN_SUCCESS), 0.12),
-        StatusKind::Changes(_) => alpha(theme.status_blue, 0.12),
-    };
+    let pair = pair(theme, kind);
     let label = match density {
         BadgeDensity::Full => kind.label(),
         BadgeDensity::Compact => kind.compact_label().unwrap_or_default(),
@@ -202,8 +206,8 @@ fn badge(theme: &Theme, kind: StatusKind, density: BadgeDensity) -> Div {
         .px(px(8.0))
         .py(px(2.0))
         .rounded_full()
-        .bg(background)
-        .child(icon(kind.icon(), IconSize::Xxs, color));
+        .bg(pair.bg)
+        .child(icon(kind.icon(), IconSize::Xxs, pair.fg));
     if !label.is_empty() {
         badge = badge.child(
             div()
@@ -211,8 +215,9 @@ fn badge(theme: &Theme, kind: StatusKind, density: BadgeDensity) -> Div {
                     12.0,
                     crate::theme::TextArea::Interface,
                 ))
-                .medium()
-                .fg(color)
+                .font_family(crate::theme::REPOGLANCE_FONT_SANS)
+                .font_weight(crate::theme::W_MEDIUM)
+                .fg(pair.fg)
                 .child(label),
         );
     }

@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    deferred, div, prelude::*, px, rgba, ClipboardItem, Context, FocusHandle, IntoElement,
-    KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, Window, WindowAppearance,
+    deferred, div, point, prelude::*, px, rgba, BoxShadow, ClipboardItem, Context, FocusHandle,
+    IntoElement, KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, Window,
+    WindowAppearance,
 };
 
 use crate::backend::details::RepoDetails;
@@ -19,7 +20,9 @@ use crate::model::{
 use crate::settings::{
     DefaultView, Diagnostics, SettingsSection, SortOrder, ThemeChoice, UiSettings,
 };
-use crate::theme::Theme;
+use crate::theme::{
+    alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
+};
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use vantage_core::persist::StateBackup;
 
@@ -363,42 +366,71 @@ fn toast_max_width(window_width: f32) -> f32 {
     (window_width - TOAST_EDGE_MARGIN * 2.0).clamp(0.0, TOAST_MAX_WIDTH)
 }
 
-/// A compact text action inside the toast, styled as a small secondary button.
+/// A compact text action inside the toast, styled as a ghost chip on the dark
+/// toast surface.
 fn toast_action(theme: &Theme, label: &'static str) -> gpui::Div {
-    crate::ui::secondary_button(theme, label, None)
+    let t = theme.repoglance;
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(12.0))
+        .font_weight(W_MEDIUM)
+        .text_color(t.toast_fg)
+        .hover(|s| s.bg(rgba(0xffffff14)))
+        .child(label)
 }
 
 // ---- overlay design tokens ----------------------------------------------
 
-/// Modal card corner radius (design `rounded-2xl`, 16 px).
-const OVERLAY_CARD_RADIUS: f32 = 16.0;
-/// Menus, popovers and the toast card radius (design `rounded-xl`, 12 px).
-const OVERLAY_PANEL_RADIUS: f32 = 12.0;
+/// Modal card corner radius, matching the RepoGlance v2 window chrome.
+const OVERLAY_CARD_RADIUS: f32 = 13.0;
+/// Menus, popovers and the toast card radius.
+const OVERLAY_PANEL_RADIUS: f32 = 10.0;
 /// Inline notices, progress boxes and detail surfaces inside overlays.
 const OVERLAY_BOX_RADIUS: f32 = 10.0;
 /// Hoverable menu/list row radius.
 const OVERLAY_ROW_RADIUS: f32 = 8.0;
-/// Context-menu row height (`min-h-9`).
-const OVERLAY_ROW_HEIGHT: f32 = 36.0;
-/// Modal card padding (`p-lg`, 24 px).
-const OVERLAY_CARD_PADDING: f32 = 24.0;
+/// Context-menu row height.
+const OVERLAY_ROW_HEIGHT: f32 = 30.0;
+/// Padding of a dialog's header, body and footer bands.
+const OVERLAY_CARD_PADDING: f32 = 18.0;
 /// Context-menu panel width.
 const CONTEXT_MENU_WIDTH: f32 = 220.0;
 
-/// The white (dark: elevated) surface every overlay card sits on: 1 px border,
-/// 16 px radius and an elevation shadow.
+/// macOS-style elevation shared by the floating surfaces.
+fn overlay_shadow(theme: &Theme) -> BoxShadow {
+    BoxShadow {
+        color: theme.repoglance.shadow.into(),
+        offset: point(px(0.0), px(18.0)),
+        blur_radius: px(48.0),
+        spread_radius: px(0.0),
+    }
+}
+
+/// The window surface every overlay card sits on: 1 px border, 13 px radius
+/// and an elevation shadow. Header, body and footer bands are added by the
+/// caller.
 fn overlay_card(theme: &Theme, width: f32) -> gpui::Div {
+    let t = theme.repoglance;
     div()
         .w(px(width))
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        .p(px(OVERLAY_CARD_PADDING))
-        .bg(theme.panel)
+        .bg(t.win)
+        .text_color(t.text)
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(13.0))
         .border_1()
-        .border_color(theme.divider)
+        .border_color(t.line)
         .rounded(px(OVERLAY_CARD_RADIUS))
-        .shadow_xl()
+        .shadow(vec![overlay_shadow(theme)])
+        .overflow_hidden()
 }
 
 /// Centred dimmed backdrop for a modal overlay. Callers attach their own
@@ -412,28 +444,66 @@ fn overlay_backdrop(theme: &Theme) -> gpui::Div {
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme.overlay)
+        .bg(theme.repoglance.scrim)
 }
 
-/// Modal/card heading: 18 px semibold on the display face.
-fn overlay_title(theme: &Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
+/// Dialog header band on the toolbar surface.
+fn overlay_header(theme: &Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
+    let t = theme.repoglance;
     div()
-        .scaled_fam(
-            crate::theme::FONT_DISPLAY,
-            18.0,
-            px(24.0),
-            crate::theme::TextArea::Interface,
-        )
-        .semibold()
-        .fg(theme.text_app)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(OVERLAY_CARD_PADDING))
+        .py(px(12.0))
+        .bg(t.tool)
+        .border_b_1()
+        .border_color(t.line)
+        .child(overlay_title(theme, text))
+}
+
+/// Padded body band of a dialog.
+fn overlay_content() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .p(px(OVERLAY_CARD_PADDING))
+}
+
+/// Dialog footer band holding its actions.
+fn overlay_footer(theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .px(px(OVERLAY_CARD_PADDING))
+        .py(px(10.0))
+        .border_t_1()
+        .border_color(theme.repoglance.line)
+}
+
+/// Modal/card heading: 15 px semibold on the interface face.
+fn overlay_title(theme: &Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
+    let t = theme.repoglance;
+    div()
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(15.0))
+        .line_height(px(20.0))
+        .font_weight(W_SEMIBOLD)
+        .text_color(t.text)
         .child(text.into())
 }
 
-/// Explanatory copy inside a dialog (body-sm, 14 px, secondary text).
+/// Explanatory copy inside a dialog (12.5 px, secondary text).
 fn overlay_body(theme: &Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
-        .sm()
-        .fg(theme.text_body)
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(12.5))
+        .line_height(px(17.0))
+        .text_color(theme.repoglance.muted)
         .whitespace_normal()
         .child(text.into())
 }
@@ -443,32 +513,30 @@ fn overlay_notice(background: gpui::Rgba, border: gpui::Rgba, text: gpui::Rgba) 
     div()
         .w_full()
         .px(px(12.0))
-        .py(px(10.0))
+        .py(px(9.0))
         .rounded(px(OVERLAY_BOX_RADIUS))
         .border_1()
         .border_color(border)
         .bg(background)
-        .scaled_fam(
-            crate::theme::FONT_SANS,
-            13.0,
-            px(19.0),
-            crate::theme::TextArea::Interface,
-        )
-        .fg(text)
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(12.5))
+        .line_height(px(17.0))
+        .text_color(text)
         .whitespace_normal()
 }
 
-/// Tinted status disc (green/red 10-12% tint) with its semantic glyph.
+/// Tinted status disc with its semantic glyph.
 fn overlay_status_disc(
     theme: &Theme,
     is_error: bool,
     diameter: f32,
     icon_size: crate::ui::IconSize,
 ) -> gpui::Div {
+    let t = theme.repoglance;
     let (icon_name, foreground, background) = if is_error {
-        ("alert-circle", theme.error_text, theme.error_bg)
+        ("alert-circle", t.diverged.fg, t.diverged.bg)
     } else {
-        ("circle-check-big", theme.status_green, theme.tiles.clean_bg)
+        ("circle-check-big", t.ok.fg, t.ok.bg)
     };
     div()
         .flex()
@@ -869,6 +937,9 @@ pub struct VantageApp {
     /// When the last fetch finished with at least one repository reached.
     /// Drives the "Last fetched: 4m ago" stamp in the status bar.
     pub last_fetch_at: Option<Instant>,
+    /// When each repository last reached its remote (fetch, pull or push).
+    /// The overview uses it for the per-card "Fetched 2 minutes ago" label.
+    pub last_fetch_by_repo: std::collections::HashMap<String, Instant>,
     pub did_initial_fetch: bool,
     pub repos: Vec<Repository>,
     pub groups: Vec<String>,
@@ -1122,6 +1193,7 @@ impl VantageApp {
             diagnostics: None,
             last_auto_fetch: None,
             last_fetch_at: None,
+            last_fetch_by_repo: std::collections::HashMap::new(),
             did_initial_fetch: false,
             // Repositories come exclusively from the engine scan; a fresh
             // install starts empty so the viewport can render its empty state.
@@ -2614,6 +2686,7 @@ impl VantageApp {
             return;
         }
         let attempted = ids.len();
+        let stamp_ids = ids.clone();
         cx.spawn(async move |this, cx| {
             let failures = cx
                 .background_executor()
@@ -2623,8 +2696,15 @@ impl VantageApp {
                 // Reaching at least one remote is a real fetch; stamping when
                 // every remote failed (offline, auth) would claim freshness
                 // the branches do not have.
+                let now = Instant::now();
                 if failures.len() < attempted {
-                    app.last_fetch_at = Some(Instant::now());
+                    app.last_fetch_at = Some(now);
+                }
+                // Only repositories the batch actually reached are fresh.
+                for id in &stamp_ids {
+                    if failures.iter().all(|(failed_id, _)| failed_id != id) {
+                        app.last_fetch_by_repo.insert(id.clone(), now);
+                    }
                 }
                 if !failures.is_empty() {
                     let failures: Vec<String> = failures
@@ -2652,6 +2732,7 @@ impl VantageApp {
     }
 
     pub fn start_auto_fetch(&mut self, cx: &mut Context<Self>) {
+        self.start_relative_clock(cx);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(60))
@@ -2680,6 +2761,22 @@ impl VantageApp {
             if due {
                 let _ = this.update(cx, |app, cx| app.fetch_all_quiet(cx));
             }
+        })
+        .detach();
+    }
+
+    /// Repaint every 30 s while the overview is on screen, so relative fetch
+    /// labels ("2 minutes ago") stay true without any other activity.
+    pub fn start_relative_clock(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(30))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.active_section == NavSection::Overview || app.repo_drawer_open {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -4484,6 +4581,7 @@ impl VantageApp {
     /// The stash list, with restore and drop per entry.
     fn render_stash_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
+        let t = theme.repoglance;
         let Some(modal) = self.stash_modal.clone() else {
             return div();
         };
@@ -4499,17 +4597,17 @@ impl VantageApp {
                     .items_center()
                     .justify_center()
                     .py(px(18.0))
-                    .rounded(px(OVERLAY_BOX_RADIUS))
+                    .rounded(px(9.0))
                     .border_1()
-                    .border_color(theme.divider)
-                    .bg(theme.subtle_bg)
-                    .xs()
-                    .fg(theme.text_meta)
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
                     .child("Loading stashes…"),
             );
         } else if let Some(error) = &modal.error {
             list = list.child(
-                overlay_notice(theme.error_bg, theme.error_border, theme.error_text)
+                overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
                     .child(format!("Could not load stashes: {error}")),
             );
         } else if modal.entries.is_empty() {
@@ -4519,12 +4617,12 @@ impl VantageApp {
                     .items_center()
                     .justify_center()
                     .py(px(18.0))
-                    .rounded(px(OVERLAY_BOX_RADIUS))
+                    .rounded(px(9.0))
                     .border_1()
-                    .border_color(theme.divider)
-                    .bg(theme.subtle_bg)
-                    .xs()
-                    .fg(theme.text_meta)
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
                     .child("No stashes in this repository."),
             );
         }
@@ -4537,11 +4635,11 @@ impl VantageApp {
                     .justify_between()
                     .gap(px(12.0))
                     .w_full()
-                    .min_h(px(44.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .min_h(px(40.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
                     .rounded(px(OVERLAY_ROW_RADIUS))
-                    .hover(move |s| s.bg(theme.secondary_bg_hover))
+                    .hover(move |s| s.bg(t.hover))
                     .child(
                         div()
                             .flex()
@@ -4551,16 +4649,17 @@ impl VantageApp {
                             .min_w(px(0.0))
                             .child(
                                 div()
-                                    .sm()
-                                    .medium()
-                                    .fg(theme.text_app)
+                                    .text_size(px(13.0))
+                                    .font_weight(W_MEDIUM)
+                                    .text_color(t.text)
                                     .truncate()
                                     .child(entry.subject.clone()),
                             )
                             .child(
                                 div()
-                                    .mono_xs()
-                                    .fg(theme.text_meta)
+                                    .font_family(REPOGLANCE_FONT_MONO)
+                                    .text_size(px(11.0))
+                                    .text_color(t.muted)
                                     .child(format!("stash@{{{index}}} \u{00b7} {}", entry.date)),
                             ),
                     )
@@ -4580,13 +4679,13 @@ impl VantageApp {
                                     .px(px(10.0))
                                     .rounded(px(OVERLAY_ROW_RADIUS))
                                     .border_1()
-                                    .border_color(theme.secondary_border)
-                                    .bg(theme.secondary_bg)
+                                    .border_color(t.line)
+                                    .bg(t.tile)
                                     .cursor_pointer()
-                                    .xs()
-                                    .medium()
-                                    .fg(theme.secondary_text)
-                                    .hover(move |s| s.bg(theme.secondary_bg_hover))
+                                    .text_size(px(12.0))
+                                    .font_weight(W_MEDIUM)
+                                    .text_color(t.text2)
+                                    .hover(move |s| s.bg(t.hover))
                                     .child("Restore")
                                     .on_click(cx.listener(move |this, _e, _w, cx| {
                                         this.pop_stash_entry(index, cx);
@@ -4602,10 +4701,10 @@ impl VantageApp {
                                     .px(px(10.0))
                                     .rounded(px(OVERLAY_ROW_RADIUS))
                                     .cursor_pointer()
-                                    .xs()
-                                    .medium()
-                                    .fg(theme.status_red)
-                                    .hover(move |s| s.bg(theme.error_bg))
+                                    .text_size(px(12.0))
+                                    .font_weight(W_MEDIUM)
+                                    .text_color(t.diverged.fg)
+                                    .hover(move |s| s.bg(t.diverged.bg))
                                     .child("Drop")
                                     .on_click(cx.listener(move |this, _e, _w, cx| {
                                         this.drop_stash_entry(index, cx);
@@ -4615,35 +4714,38 @@ impl VantageApp {
             );
         }
 
-        let card = overlay_card(&theme, 460.0)
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(overlay_title(&theme, "Stashes"))
-            .child(list)
-            .child(
-                div().flex().items_center().justify_end().child(
-                    crate::ui::secondary_button(&theme, "Close", None)
-                        .id("stash-close")
-                        .on_click(cx.listener(|this, _e, _w, cx| this.close_stash_modal(cx))),
-                ),
-            );
-
         overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_stash_modal(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 460.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "Stashes"))
+                    .child(overlay_content().child(list))
+                    .child(
+                        overlay_footer(&theme).child(
+                            crate::ui::secondary_button(&theme, "Close", None)
+                                .id("stash-close")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.close_stash_modal(cx)),
+                                ),
+                        ),
+                    ),
+            )
     }
 
     /// Dialog for starting a repository: name, folder, and a starter ignore file.
     fn render_new_repo_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
+        let t = theme.repoglance;
         if !self.modal_focus.contains_focused(window, cx) {
             window.focus(&self.new_repo_name_focus);
         }
@@ -4654,7 +4756,6 @@ impl VantageApp {
             "Create repository"
         };
         let mut confirm = crate::ui::primary_button(&theme, label, None)
-            .h(px(crate::ui::HIT_TARGET_PRIMARY))
             .id("new-repo-confirm")
             .on_click(cx.listener(|this, _e, _w, cx| this.submit_new_repo(cx)));
         if self.is_creating_repo {
@@ -4677,73 +4778,9 @@ impl VantageApp {
             )
             .child(
                 div()
-                    .sm()
-                    .fg(theme.text_body)
+                    .text_size(px(13.0))
+                    .text_color(t.text2)
                     .child("Add a starter .gitignore"),
-            );
-
-        let card = overlay_card(&theme, 460.0)
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(overlay_title(&theme, "New repository"))
-            .child(overlay_body(
-                &theme,
-                "A folder is created inside the destination, initialised as a Git repository and \
-                 added to the list.",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .child(crate::ui::field_label(&theme, "Repository name"))
-                    .child(self.text_field(
-                        FieldId::NewRepoName,
-                        "Repository name",
-                        crate::ui::FieldVariant::Form,
-                        window,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .child(crate::ui::field_label(&theme, "Destination folder"))
-                    .child(self.text_field(
-                        FieldId::NewRepoParent,
-                        "Destination folder",
-                        crate::ui::FieldVariant::Form,
-                        window,
-                        cx,
-                    )),
-            )
-            .child(toggle)
-            .child(crate::ui::keyboard_hint(
-                &theme,
-                "Enter creates · Esc cancels",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        crate::ui::secondary_button(&theme, "Cancel", None)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
-                            .id("new-repo-cancel")
-                            .on_click(
-                                cx.listener(|this, _e, _w, cx| this.close_new_repo_modal(cx)),
-                            ),
-                    )
-                    .child(confirm),
             );
 
         overlay_backdrop(&theme)
@@ -4751,12 +4788,75 @@ impl VantageApp {
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_new_repo_modal(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 460.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "New repository"))
+                    .child(
+                        overlay_content()
+                            .child(overlay_body(
+                                &theme,
+                                "A folder is created inside the destination, initialised as a Git \
+                                 repository and added to the list.",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .child(crate::ui::field_label(&theme, "Repository name"))
+                                    .child(self.text_field(
+                                        FieldId::NewRepoName,
+                                        "Repository name",
+                                        crate::ui::FieldVariant::Form,
+                                        window,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .child(crate::ui::field_label(&theme, "Destination folder"))
+                                    .child(self.text_field(
+                                        FieldId::NewRepoParent,
+                                        "Destination folder",
+                                        crate::ui::FieldVariant::Form,
+                                        window,
+                                        cx,
+                                    )),
+                            )
+                            .child(toggle)
+                            .child(crate::ui::keyboard_hint(
+                                &theme,
+                                "Enter creates · Esc cancels",
+                            )),
+                    )
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("new-repo-cancel")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.close_new_repo_modal(cx)
+                                    })),
+                            )
+                            .child(confirm),
+                    ),
+            )
     }
 
     /// Dialog for cloning a repository: where from, and into which folder.
     fn render_clone_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
+        let t = theme.repoglance;
         let cancelling = self
             .clone_cancel
             .as_ref()
@@ -4773,7 +4873,6 @@ impl VantageApp {
             "Clone"
         };
         let mut confirm = crate::ui::primary_button(&theme, label, None)
-            .h(px(crate::ui::HIT_TARGET_PRIMARY))
             .id("clone-confirm")
             .on_click(cx.listener(|this, _e, _w, cx| this.submit_clone(cx)));
         if self.is_cloning {
@@ -4789,7 +4888,6 @@ impl VantageApp {
             "Cancel"
         };
         let cancel = crate::ui::secondary_button(&theme, cancel_label, None)
-            .h(px(crate::ui::HIT_TARGET_PRIMARY))
             .id("clone-cancel")
             .debug_selector(|| "clone-cancel".to_string())
             .when(cancelling, |button| button.opacity(0.6))
@@ -4801,16 +4899,7 @@ impl VantageApp {
                 }
             }));
 
-        let card = overlay_card(&theme, 460.0)
-            .debug_selector(|| "clone-card".to_string())
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(overlay_title(&theme, "Clone a repository"))
+        let mut body = overlay_content()
             .child(overlay_body(
                 &theme,
                 "A URL, or a GitHub shorthand like owner/repo. The folder is created inside the \
@@ -4847,66 +4936,71 @@ impl VantageApp {
             .child(crate::ui::keyboard_hint(
                 &theme,
                 "Enter clones · Esc cancels",
-            ))
-            .when_some(self.clone_failure.as_ref(), |card, failure| {
-                let (background, border, text) = match failure {
-                    CloneFailure::Cancelled => (theme.subtle_bg, theme.divider, theme.text_body),
-                    CloneFailure::Failed(_) => {
-                        (theme.error_bg, theme.error_border, theme.error_text)
-                    }
-                };
-                card.child(
-                    overlay_notice(background, border, text)
-                        .debug_selector(|| "clone-error".to_string())
-                        .child(failure.message().to_string()),
-                )
-            })
-            .when(self.is_cloning, |card| {
-                card.child(
-                    div()
-                        .debug_selector(|| "clone-progress".to_string())
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .rounded(px(OVERLAY_BOX_RADIUS))
-                        .border_1()
-                        .border_color(theme.divider)
-                        .bg(theme.subtle_bg)
-                        .child(crate::ui::spinner(
-                            "clone",
-                            "refresh-cw",
-                            crate::ui::IconSize::Xs,
-                            theme.accent,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .xs()
-                                .fg(theme.text_body)
-                                .truncate()
-                                .child(progress.to_string()),
-                        ),
-                )
-            })
-            .child(
+            ));
+
+        if let Some(failure) = self.clone_failure.as_ref() {
+            let (background, border, text) = match failure {
+                CloneFailure::Cancelled => (t.tile, t.line, t.text2),
+                CloneFailure::Failed(_) => {
+                    (t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
+                }
+            };
+            body = body.child(
+                overlay_notice(background, border, text)
+                    .debug_selector(|| "clone-error".to_string())
+                    .child(failure.message().to_string()),
+            );
+        }
+        if self.is_cloning {
+            body = body.child(
                 div()
+                    .debug_selector(|| "clone-progress".to_string())
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(cancel)
-                    .child(confirm),
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .child(crate::ui::spinner(
+                        "clone",
+                        "refresh-cw",
+                        crate::ui::IconSize::Xs,
+                        t.accent,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .text_color(t.text2)
+                            .truncate()
+                            .child(progress.to_string()),
+                    ),
             );
+        }
 
         overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_clone_modal(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 460.0)
+                    .debug_selector(|| "clone-card".to_string())
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "Clone a repository"))
+                    .child(body)
+                    .child(overlay_footer(&theme).child(cancel).child(confirm)),
+            )
     }
 
     /// Small dialog for a destructive action: what will happen, and one way out.
@@ -4919,47 +5013,46 @@ impl VantageApp {
             window.focus(&self.modal_focus);
         }
 
-        let card = overlay_card(&theme, 420.0)
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(overlay_title(&theme, prompt.title))
-            .child(overlay_body(&theme, prompt.body))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        crate::ui::secondary_button(&theme, "Cancel", None)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
-                            .id("confirm-cancel")
-                            .on_click(cx.listener(|this, _e, _w, cx| this.cancel_confirm(cx))),
-                    )
-                    .child(
-                        crate::ui::destructive_button(&theme, prompt.label)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
-                            .id("confirm-ok")
-                            .on_click(cx.listener(|this, _e, _w, cx| this.submit_confirm(cx))),
-                    ),
-            );
-
         overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.cancel_confirm(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 420.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, prompt.title))
+                    .child(overlay_content().child(overlay_body(&theme, prompt.body)))
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("confirm-cancel")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| this.cancel_confirm(cx)),
+                                    ),
+                            )
+                            .child(
+                                crate::ui::destructive_button(&theme, prompt.label)
+                                    .id("confirm-ok")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| this.submit_confirm(cx)),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     /// Small dialog for a branch action: a name to type, or a delete to confirm.
     fn render_branch_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
+        let t = theme.repoglance;
         let Some(prompt) = self.branch_prompt.clone() else {
             return div().into_any_element();
         };
@@ -4994,18 +5087,18 @@ impl VantageApp {
             .map(|repo| repo.name.clone())
             .unwrap_or_else(|| prompt.repo_id.clone());
 
-        let mut body = div().flex().flex_col().gap(px(12.0)).w_full();
+        let mut body = overlay_content();
         body = body.child(
             div()
-                .xs()
-                .medium()
-                .fg(theme.text_meta)
+                .text_size(px(12.0))
+                .font_weight(W_MEDIUM)
+                .text_color(t.muted)
                 .child(format!("Repository: {repo_label}")),
         );
         match &prompt.kind {
             BranchPromptKind::Delete { name } => {
                 body = body.child(
-                    overlay_notice(theme.error_bg, theme.error_border, theme.error_text).child(
+                    overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg).child(
                         format!(
                             "{name} is removed only when every commit is merged into the current \
                              branch or its upstream. If Git refuses because it has unmerged work, \
@@ -5016,7 +5109,7 @@ impl VantageApp {
             }
             BranchPromptKind::ForceDelete { name } => {
                 body = body.child(
-                    overlay_notice(theme.error_bg, theme.error_border, theme.error_text).child(
+                    overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg).child(
                         format!(
                             "{name} has commits that are not merged into the current branch or its \
                              upstream, so Git refused the normal delete. Force-deleting removes the \
@@ -5049,37 +5142,8 @@ impl VantageApp {
             crate::ui::primary_button(&theme, action_label, None)
         };
         let confirm = confirm_button
-            .h(px(crate::ui::HIT_TARGET_PRIMARY))
             .id("branch-modal-confirm")
             .on_click(cx.listener(|this, _e, _w, cx| this.submit_branch_prompt(cx)));
-
-        let card = overlay_card(&theme, 420.0)
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            // A click inside the dialog is not a click on the backdrop.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(overlay_title(&theme, title))
-            .child(body)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        crate::ui::secondary_button(&theme, "Cancel", None)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
-                            .id("branch-modal-cancel")
-                            .on_click(
-                                cx.listener(|this, _e, _w, cx| this.cancel_branch_prompt(cx)),
-                            ),
-                    )
-                    .child(confirm),
-            );
 
         // One absolute layer covers the window: dim it, centre the card in it,
         // and dismiss on any press that the card itself did not take.
@@ -5088,7 +5152,30 @@ impl VantageApp {
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.cancel_branch_prompt(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 420.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    // A click inside the dialog is not a click on the backdrop.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, title))
+                    .child(body)
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("branch-modal-cancel")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.cancel_branch_prompt(cx)
+                                    })),
+                            )
+                            .child(confirm),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -5208,8 +5295,12 @@ impl VantageApp {
                 app.busy_repos.remove(&id);
                 match result {
                     Ok(value) => {
-                        if op_kind == RepoOp::Fetch {
-                            app.last_fetch_at = Some(Instant::now());
+                        if matches!(op_kind, RepoOp::Fetch | RepoOp::Pull | RepoOp::Push) {
+                            let now = Instant::now();
+                            app.last_fetch_by_repo.insert(id.clone(), now);
+                            if op_kind == RepoOp::Fetch {
+                                app.last_fetch_at = Some(now);
+                            }
                         }
                         if matches!(
                             op_kind,
@@ -5244,6 +5335,14 @@ impl VantageApp {
     /// Which git operation, if any, is still running for this repository.
     pub fn repo_op(&self, repo_id: &str) -> Option<RepoOp> {
         self.busy_repos.get(repo_id).copied()
+    }
+
+    /// Relative age of this repository's last successful fetch, pull or push,
+    /// if it reached its remote in this session.
+    pub fn repo_fetch_age(&self, repo_id: &str) -> Option<String> {
+        self.last_fetch_by_repo
+            .get(repo_id)
+            .map(|at| relative_fetch_age(at.elapsed()))
     }
 
     pub fn reset_filters(&mut self, cx: &mut Context<Self>) {
@@ -5688,11 +5787,18 @@ impl VantageApp {
     ) -> Option<gpui::AnyElement> {
         let toast = self.toast.as_ref()?;
         let theme = self.theme;
+        let t = theme.repoglance;
         let is_error = toast.kind == ToastKind::Error;
         let detailed = toast.is_detailed();
         let sticky = toast.auto_hide_after().is_none();
         let preview = toast.preview();
         let max_width = toast_max_width(f32::from(window.bounds().size.width));
+        let shadow = BoxShadow {
+            color: t.shadow.into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(0.0),
+        };
 
         let mut card = div()
             .absolute()
@@ -5701,14 +5807,15 @@ impl VantageApp {
             .max_w(px(max_width))
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .py(px(12.0))
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(10.0))
             .rounded(px(OVERLAY_PANEL_RADIUS))
-            .border_1()
-            .border_color(theme.divider)
-            .bg(theme.panel)
-            .shadow_lg()
+            .bg(t.toast_bg)
+            .text_color(t.toast_fg)
+            .font_family(REPOGLANCE_FONT_SANS)
+            .text_size(px(13.0))
+            .shadow(vec![shadow])
             // Wrap long lines instead of letting them run off the window.
             .whitespace_normal()
             .child(
@@ -5716,24 +5823,23 @@ impl VantageApp {
                     .flex()
                     .items_start()
                     .gap(px(10.0))
-                    .child(overlay_status_disc(
-                        &theme,
-                        is_error,
-                        24.0,
+                    .child(crate::ui::icon(
+                        if is_error {
+                            "alert-circle"
+                        } else {
+                            "circle-check-big"
+                        },
                         crate::ui::IconSize::Xs,
+                        t.toast_fg,
                     ))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .scaled_fam(
-                                crate::theme::FONT_SANS,
-                                13.0,
-                                px(19.0),
-                                crate::theme::TextArea::Interface,
-                            )
-                            .medium()
-                            .fg(theme.text_app)
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
+                            .font_weight(W_MEDIUM)
+                            .text_color(t.toast_fg)
                             .child(preview),
                     ),
             );
@@ -5781,6 +5887,7 @@ impl VantageApp {
         }
         let toast = self.toast.as_ref()?;
         let theme = self.theme;
+        let t = theme.repoglance;
         let title = if toast.kind == ToastKind::Error {
             "Error details"
         } else {
@@ -5801,6 +5908,11 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
+                    .px(px(OVERLAY_CARD_PADDING))
+                    .py(px(12.0))
+                    .bg(t.tool)
+                    .border_b_1()
+                    .border_color(t.line)
                     .child(overlay_status_disc(
                         &theme,
                         toast.kind == ToastKind::Error,
@@ -5810,41 +5922,37 @@ impl VantageApp {
                     .child(overlay_title(&theme, title)),
             )
             .child(
-                div()
-                    .id("toast-details-text")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .max_h(px(360.0))
-                    .overflow_y_scroll()
-                    .p(px(14.0))
-                    .rounded(px(OVERLAY_BOX_RADIUS))
-                    .bg(theme.field_bg)
-                    .border_1()
-                    .border_color(theme.divider)
-                    .mono_xs()
-                    .whitespace_normal()
-                    .fg(theme.text_body)
-                    .child(text),
+                overlay_content().child(
+                    div()
+                        .id("toast-details-text")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .p(px(14.0))
+                        .rounded(px(9.0))
+                        .bg(t.field)
+                        .border_1()
+                        .border_color(t.line)
+                        .mono_xs()
+                        .whitespace_normal()
+                        .text_color(t.text2)
+                        .child(text),
+                ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
+                overlay_footer(&theme)
                     .child(
                         crate::ui::secondary_button(
                             &theme,
                             if self.toast_copied { "Copied" } else { "Copy" },
                             Some("copy"),
                         )
-                        .h(px(crate::ui::HIT_TARGET_PRIMARY))
                         .id("toast-details-copy")
                         .on_click(cx.listener(|this, _e, _w, cx| this.copy_toast(cx))),
                     )
                     .child(
                         crate::ui::primary_button(&theme, "Close", None)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
                             .id("toast-details-close")
                             .on_click(cx.listener(|this, _e, _w, cx| this.close_toast_details(cx))),
                     ),
@@ -5870,18 +5978,22 @@ impl VantageApp {
         }
         let warning = self.state_warning.clone()?;
         let theme = self.theme;
+        let t = theme.repoglance;
         Some(
             div()
                 .debug_selector(|| "state-recovery-banner".to_string())
                 .flex()
                 .items_start()
                 .gap(px(12.0))
-                .px(px(20.0))
-                .py(px(12.0))
+                .m(px(10.0))
+                .px(px(14.0))
+                .py(px(11.0))
                 .flex_shrink_0()
-                .border_b_1()
-                .border_color(theme.error_border)
-                .bg(theme.error_bg)
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(alpha(t.diverged.fg, 0.35))
+                .bg(t.diverged.bg)
+                .text_color(t.diverged.fg)
                 .child(
                     div()
                         .flex()
@@ -5892,12 +6004,12 @@ impl VantageApp {
                         .h(px(28.0))
                         .rounded_full()
                         .border_1()
-                        .border_color(theme.error_border)
-                        .bg(theme.panel)
+                        .border_color(alpha(t.diverged.fg, 0.35))
+                        .bg(t.win)
                         .child(crate::ui::icon(
                             "alert-triangle",
                             crate::ui::IconSize::Sm,
-                            theme.error_text,
+                            t.diverged.fg,
                         )),
                 )
                 .child(
@@ -5909,12 +6021,18 @@ impl VantageApp {
                         .min_w(px(0.0))
                         .child(
                             div()
-                                .sm()
-                                .semibold()
-                                .fg(theme.error_text)
+                                .text_size(px(13.0))
+                                .font_weight(W_SEMIBOLD)
+                                .text_color(t.diverged.fg)
                                 .child("Saved state needed recovery"),
                         )
-                        .child(div().xs().fg(theme.text_body).child(warning)),
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(17.0))
+                                .text_color(t.text2)
+                                .child(warning),
+                        ),
                 )
                 .child(
                     div()
@@ -6527,6 +6645,7 @@ impl Render for VantageApp {
         // A right-click menu: a press anywhere else dismisses it, and the panel
         // paints above everything in the deferred layer.
         if let Some(menu) = self.context_menu.clone() {
+            let t = theme.repoglance;
             let bounds = window.bounds();
             let (anchor_x, anchor_y, title) = match &menu {
                 ContextMenu::File { path, x, y, .. } => {
@@ -6564,23 +6683,26 @@ impl Render for VantageApp {
                 .flex()
                 .flex_col()
                 .p(px(6.0))
-                .bg(theme.panel)
+                .bg(t.win)
+                .text_color(t.text)
+                .font_family(REPOGLANCE_FONT_SANS)
+                .text_size(px(13.0))
                 .border_1()
-                .border_color(theme.divider)
+                .border_color(t.line)
                 .rounded(px(OVERLAY_PANEL_RADIUS))
-                .shadow_lg()
+                .shadow(vec![overlay_shadow(&theme)])
                 .child(
                     div()
                         .px(px(10.0))
                         .pt(px(4.0))
                         .pb(px(6.0))
-                        .xs()
-                        .medium()
-                        .fg(theme.text_meta)
+                        .text_size(px(11.5))
+                        .font_weight(W_SEMIBOLD)
+                        .text_color(t.muted)
                         .truncate()
                         .child(title),
                 )
-                .child(div().h(px(1.0)).mx(px(2.0)).my(px(4.0)).bg(theme.divider));
+                .child(div().h(px(1.0)).mx(px(2.0)).my(px(4.0)).bg(t.line));
 
             for (label, action, destructive) in items {
                 let row = div()
@@ -6590,24 +6712,19 @@ impl Render for VantageApp {
                     .w_full()
                     .min_h(px(OVERLAY_ROW_HEIGHT))
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .rounded(px(OVERLAY_ROW_RADIUS))
                     .cursor_pointer()
-                    .xs()
-                    .medium()
-                    .fg(if destructive {
-                        theme.status_red
-                    } else {
-                        theme.text_soft
-                    })
+                    .text_size(px(13.0))
+                    .text_color(if destructive { t.diverged.fg } else { t.text })
                     .child(label)
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.run_context_action(&action, cx);
                     }));
                 let row = if destructive {
-                    row.hover(move |s| s.bg(theme.error_bg))
+                    row.hover(move |s| s.bg(t.diverged.bg))
                 } else {
-                    row.hover(move |s| s.bg(theme.secondary_bg_hover))
+                    row.hover(move |s| s.bg(t.hover))
                 };
                 panel = panel.child(row);
             }
@@ -7550,6 +7667,26 @@ fn undo_offer(record: Option<&LastCommit>, repo: &Repository) -> Option<UndoOffe
         just_now: false,
         unpushed: repo.ahead_count as u32,
     })
+}
+
+/// Relative fetch age in the overview's words: "just now", "1 minute ago",
+/// "3 hours ago", "2 days ago".
+pub(crate) fn relative_fetch_age(elapsed: Duration) -> String {
+    let minutes = elapsed.as_secs() / 60;
+    match minutes {
+        0 => "just now".to_string(),
+        1..=59 => ago(minutes, "minute"),
+        60..=1_439 => ago(minutes / 60, "hour"),
+        _ => ago(minutes / 1_440, "day"),
+    }
+}
+
+fn ago(count: u64, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun} ago")
+    } else {
+        format!("{count} {noun}s ago")
+    }
 }
 
 /// Run a platform launch command and flatten both detection and spawn errors
@@ -8509,7 +8646,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn clicking_a_tile_opens_its_details_drawer(cx: &mut TestAppContext) {
+    fn clicking_a_tile_opens_the_workbench(cx: &mut TestAppContext) {
         let (app, window) = open_test_window(
             cx,
             vec![
@@ -8520,15 +8657,84 @@ mod tests {
         );
         draw(window);
 
-        let tile = window
-            .debug_bounds("repo-tile-repo-2")
-            .expect("the second tile is drawn");
-        window.simulate_click(tile.center(), Modifiers::none());
+        let name = window
+            .debug_bounds("repo-tile-name-repo-2")
+            .expect("the second tile's name is drawn");
+        window.simulate_click(name.center(), Modifiers::none());
         draw(window);
 
         assert_eq!(selected(window, &app), Some("repo-2".to_string()));
-        let drawer_open = window.update(|_window, cx| app.read(cx).repo_drawer_open);
-        assert!(drawer_open, "clicking a tile opens the details drawer");
+        assert!(
+            window.update(|_window, cx| app.read(cx).workbench_open()),
+            "clicking a tile's identity header opens the full-screen workbench"
+        );
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the tile click must not open the details drawer"
+        );
+        assert!(
+            window.debug_bounds("workbench").is_some(),
+            "the workbench replaces the dashboard"
+        );
+        assert!(
+            window.debug_bounds("repo-drawer-overlay").is_none(),
+            "no drawer shell paints over the workbench"
+        );
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).workbench_open()),
+            "Escape leaves the workbench"
+        );
+        assert!(
+            window.debug_bounds("repo-tiles-dashboard").is_some(),
+            "Escape returns to the overview"
+        );
+        assert_eq!(selected(window, &app), None);
+
+        let detail = window
+            .debug_bounds("repo-tile-detail-repo-2")
+            .expect("the second tile's detail row is drawn");
+        window.simulate_click(detail.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).workbench_open()),
+            "clicking the lower part of a tile must not open the workbench"
+        );
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "clicking the lower part of a tile must not open the drawer"
+        );
+        assert_eq!(
+            selected(window, &app),
+            None,
+            "the card body around the controls no longer selects or opens the repository"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_a_tile_footer_icon_opens_the_details_drawer(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(
+            cx,
+            vec![
+                list_repo("repo-1", "alpha", 0),
+                list_repo("repo-2", "beta", 1),
+            ],
+        );
+        draw(window);
+
+        let icon = window
+            .debug_bounds("repo-tile-workspace-repo-2")
+            .expect("the second tile's panel icon is drawn");
+        window.simulate_click(icon.center(), Modifiers::none());
+        draw(window);
+
+        assert_eq!(selected(window, &app), Some("repo-2".to_string()));
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the footer panel icon opens the details drawer"
+        );
         assert!(
             !window.update(|_window, cx| app.read(cx).workbench_open()),
             "the drawer must not switch the dashboard to the Changes workbench"
@@ -8552,6 +8758,117 @@ mod tests {
             selected(window, &app),
             None,
             "the selection ring is cleared with the drawer"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_the_scrim_outside_the_drawer_dismisses_it(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(
+            cx,
+            vec![
+                list_repo("repo-1", "alpha", 0),
+                list_repo("repo-2", "beta", 1),
+            ],
+        );
+        draw(window);
+
+        let icon = window
+            .debug_bounds("repo-tile-workspace-repo-2")
+            .expect("the second tile's panel icon is drawn");
+        window.simulate_click(icon.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the footer panel icon opens the drawer"
+        );
+
+        // The first tile sits under the scrim, left of the drawer: the scrim
+        // must dismiss the drawer instead of letting the press reach the
+        // dashboard underneath.
+        let outside = window
+            .debug_bounds("repo-tile-repo-1")
+            .expect("the first tile is drawn")
+            .center();
+        let drawer = window
+            .debug_bounds("repo-drawer")
+            .expect("the drawer card is drawn");
+        let window_bounds = window.update(|window, _cx| window.bounds());
+        assert_eq!(
+            drawer.origin.y, window_bounds.origin.y,
+            "the drawer is flush with the window top"
+        );
+        assert_eq!(
+            drawer.origin.x + drawer.size.width,
+            window_bounds.origin.x + window_bounds.size.width,
+            "the drawer is flush with the window right"
+        );
+        assert_eq!(
+            drawer.origin.y + drawer.size.height,
+            window_bounds.origin.y + window_bounds.size.height,
+            "the drawer is flush with the window bottom"
+        );
+        assert!(
+            !drawer.contains(&outside),
+            "the click point must be clearly outside the drawer"
+        );
+
+        window.simulate_click(outside, Modifiers::none());
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "clicking the scrim outside the drawer dismisses it"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_inside_the_drawer_keeps_it_open(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        draw(window);
+
+        let icon = window
+            .debug_bounds("repo-tile-workspace-repo-1")
+            .expect("the tile's panel icon is drawn");
+        window.simulate_click(icon.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the footer panel icon opens the drawer"
+        );
+
+        // Header padding: inside the card but not on any control.
+        let drawer = window
+            .debug_bounds("repo-drawer")
+            .expect("the drawer card is drawn");
+        let header_padding = drawer.origin + point(px(6.0), px(6.0));
+        assert!(drawer.contains(&header_padding));
+        window.simulate_click(header_padding, Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "a click on the drawer's own background must not dismiss it"
+        );
+
+        // The body (a scroll area over non-interactive rows) is inside the
+        // card too, and must not fall through to the scrim either.
+        window.simulate_click(drawer.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "a click on the drawer body keeps the drawer open"
+        );
+
+        // Close is the one in-drawer control that dismisses it. It is a 30x30
+        // button in the header's top-right corner (16px padding), and the
+        // drawer has no debug selector of its own on that button.
+        let close = point(
+            drawer.origin.x + drawer.size.width - px(31.0),
+            drawer.origin.y + px(31.0),
+        );
+        window.simulate_click(close, Modifiers::none());
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the close button dismisses the drawer"
         );
     }
 
@@ -9728,6 +10045,37 @@ mod tests {
         let partial = scan_failure_message(2, &failures[..1]);
         assert!(partial.starts_with("Added 2 of 3 repositories."));
         assert!(partial.contains("a: not a repository"));
+    }
+
+    #[test]
+    fn fetch_ages_read_in_words() {
+        assert_eq!(relative_fetch_age(Duration::from_secs(0)), "just now");
+        assert_eq!(relative_fetch_age(Duration::from_secs(59)), "just now");
+        assert_eq!(relative_fetch_age(Duration::from_secs(60)), "1 minute ago");
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(2 * 60)),
+            "2 minutes ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(59 * 60)),
+            "59 minutes ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(60 * 60)),
+            "1 hour ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(3 * 3_600)),
+            "3 hours ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(24 * 3_600)),
+            "1 day ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(2 * 24 * 3_600)),
+            "2 days ago"
+        );
     }
 
     #[test]

@@ -4,15 +4,16 @@
 //! onto the real macOS window (real traffic lights, no fake inset), so the
 //! header is a full-bleed 52 px tool bar and the body is one scrolling column.
 //!
-//! - Header: brand square + wordmark, the inventory search (same
+//! - Header: the inventory search (same
 //!   `repo_search` state and ⌘K focus target as before), a live indicator,
-//!   refresh, theme toggle, add repository, settings and account.
+//!   refresh, add repository, settings and account.
 //! - Body: the design's pill filter row (backed by real repository state),
 //!   a live summary with a batch pull action, and the responsive tile grid.
 //! - Tile: identity + branch, a sync strip with real pull/push actions, real
 //!   signal chips (changes, clean, stashes), a detail line and the action
-//!   footer. Clicking a tile opens the repository drawer; the drawer shell
-//!   (scrim + card) is painted by this view around `render_repo_drawer`.
+//!   footer. Clicking a tile opens the full-screen workbench; the footer's
+//!   panel icon opens the repository drawer, whose shell (scrim + card) is
+//!   painted by this view around `render_repo_drawer`.
 //!
 //! Everything is driven by [`Repository`] data; PR, CI and review slots from
 //! the mockup are omitted because Vantage has no hosting-provider connection.
@@ -20,7 +21,7 @@
 use std::cmp::Ordering;
 
 use gpui::{
-    div, point, prelude::*, px, rgb, AnyElement, BoxShadow, ClickEvent, Context, Div, ElementId,
+    div, point, prelude::*, px, AnyElement, BoxShadow, ClickEvent, Context, Div, ElementId,
     FontWeight, IntoElement, MouseButton, Rgba, SharedString, Stateful, Styled, Window,
 };
 
@@ -28,10 +29,10 @@ use crate::app::{FieldId, RepoOp, SummaryFilter, VantageApp, TEXT_FIELD_KEY_CONT
 use crate::icons::icon as glyph;
 use crate::model::{FileChangeStatus, RepoSyncState, Repository};
 use crate::theme::{
-    alpha, RepoglanceTokens, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM,
+    alpha, RepoglanceTokens, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM,
     W_REGULAR, W_SEMIBOLD,
 };
-use crate::ui::{label_tooltip, FieldState, Txt};
+use crate::ui::{label_tooltip, spinner_at, FieldState, Txt};
 
 /// Window left inset that keeps the header clear of the macOS traffic lights.
 const MACOS_TRAFFIC_LIGHT_CLEARANCE: f32 = 84.0;
@@ -39,22 +40,54 @@ const HEADER_PAD_X: f32 = 16.0;
 const HEADER_GAP: f32 = 14.0;
 const HEADER_MIN_HEIGHT: f32 = 52.0;
 const BODY_PAD_X: f32 = 24.0;
-const BODY_PAD_TOP: f32 = 16.0;
-const BODY_PAD_BOTTOM: f32 = 32.0;
-const BODY_GAP: f32 = 18.0;
-const GRID_GAP: f32 = 16.0;
+const BODY_PAD_TOP: f32 = 12.0;
+const BODY_PAD_BOTTOM: f32 = 16.0;
+const BODY_GAP: f32 = 14.0;
+const GRID_GAP: f32 = 12.0;
 const MIN_TILE_WIDTH: f32 = 290.0;
 const TILE_RADIUS: f32 = 14.0;
-const TILE_PADDING: f32 = 14.0;
+const TILE_PADDING: f32 = 12.0;
 const TILE_BORDER: f32 = 1.0;
 const TILE_HEADER_GAP: f32 = 10.0;
+const TILE_GAP: f32 = 8.0;
 const TILE_STATUS_SIZE: f32 = 18.0;
 const TILE_NAME_SIZE: f32 = 15.0;
+const TILE_HEADER_MIN_HEIGHT: f32 = 39.0;
 const SYNC_STRIP_RADIUS: f32 = 10.0;
-const ACTION_HEIGHT: f32 = 30.0;
+const SYNC_STRIP_MIN_HEIGHT: f32 = 40.0;
+const SIGNAL_CHIP_HEIGHT: f32 = 24.0;
+const DETAIL_MIN_HEIGHT: f32 = 16.0;
+const FOOTER_PAD_TOP: f32 = 6.0;
+const ACTION_HEIGHT: f32 = 28.0;
 const ACTION_RADIUS: f32 = 8.0;
+
+/// Height of the pill filter row (the tallest chip, `h(px(32.0))`).
+const FILTER_ROW_HEIGHT: f32 = 32.0;
+
+/// A stretched row never grows past this, so a lone card on a tall window
+/// stays a card instead of becoming a column.
+const MAX_TILE_ROW_HEIGHT: f32 = 340.0;
+
+/// The bottom rule of the header shell, outside its 52 px row.
+const HEADER_BORDER: f32 = 1.0;
+
+/// One pixel kept out of the height budget so float rounding in layout can
+/// never turn an exactly-fitting grid into a one-pixel scrollbar.
+const FIT_SLACK: f32 = 1.0;
+
+/// The compact tile at its natural height: five stacked sections, four gaps,
+/// vertical padding and the footer's top rule. Rows below this fall back to
+/// natural content height inside the scroll container.
+const TILE_COMPACT_MIN_HEIGHT: f32 = 2.0 * TILE_PADDING
+    + 4.0 * TILE_GAP
+    + TILE_HEADER_MIN_HEIGHT
+    + SYNC_STRIP_MIN_HEIGHT
+    + SIGNAL_CHIP_HEIGHT
+    + DETAIL_MIN_HEIGHT
+    + FOOTER_PAD_TOP
+    + TILE_BORDER
+    + ACTION_HEIGHT;
 const DRAWER_MAX_WIDTH: f32 = 440.0;
-const DRAWER_INSET: f32 = 20.0;
 
 impl VantageApp {
     /// Render the repository overview: header, scrolling body and, when open,
@@ -117,27 +150,6 @@ impl VantageApp {
                 }
             }));
 
-        let brand = div()
-            .flex()
-            .items_center()
-            .gap(px(9.0))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(7.0))
-                    .bg(g.accent)
-                    // The brand glyph is white on the accent square in both
-                    // appearances, exactly like the mockup.
-                    .child(glyph("app-grid", 15.0, rgb(0xffffff))),
-            )
-            .child(sans(15.0, W_BOLD, g.text).child("Vantage"));
-
         let search = self.render_overview_search(theme, window, cx);
         let spacer = div().flex_1().min_w(px(0.0));
 
@@ -162,27 +174,6 @@ impl VantageApp {
             )
             .child(
                 icon_action(
-                    "overview-theme",
-                    if theme.is_dark { "sun" } else { "moon" },
-                    17.0,
-                    g.text2,
-                    32.0,
-                    30.0,
-                    g.hover,
-                    cx,
-                    |this, _e, _w, cx| this.toggle_theme(cx),
-                )
-                .tooltip(label_tooltip(
-                    theme,
-                    if theme.is_dark {
-                        "Switch to light appearance"
-                    } else {
-                        "Switch to dark appearance"
-                    },
-                )),
-            )
-            .child(
-                icon_action(
                     "overview-add-repo",
                     "plus",
                     17.0,
@@ -201,7 +192,7 @@ impl VantageApp {
             .child(
                 icon_action(
                     "overview-settings",
-                    "sliders-horizontal",
+                    "settings",
                     17.0,
                     g.text2,
                     32.0,
@@ -211,22 +202,6 @@ impl VantageApp {
                     |this, _e, _w, cx| this.open_settings(cx),
                 )
                 .tooltip(label_tooltip(theme, "Settings (⌘,)")),
-            )
-            .child(
-                div()
-                    .id("overview-account")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded(px(13.0))
-                    .bg(g.accent)
-                    .cursor_pointer()
-                    .tooltip(label_tooltip(theme, "Account"))
-                    .on_click(cx.listener(|this, _e, _w, cx| this.open_settings(cx)))
-                    .child(sans(12.0, W_SEMIBOLD, g.on_accent).child("V")),
             );
 
         div()
@@ -249,7 +224,6 @@ impl VantageApp {
                     .pl(px(left_pad))
                     .pr(px(HEADER_PAD_X))
                     .py(px(8.0))
-                    .child(brand)
                     .child(search)
                     .child(spacer)
                     .child(actions),
@@ -355,14 +329,6 @@ impl VantageApp {
             .fg(g.muted)
             .font_family(REPOGLANCE_FONT_SANS)
             .text_size(px(13.5))
-            .when(focused, move |field| {
-                field.shadow(vec![BoxShadow {
-                    color: g.accent.into(),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(0.0),
-                    spread_radius: px(2.0),
-                }])
-            })
             .child(glyph("search", 16.0, g.muted))
             .child(text_row)
             .child(
@@ -419,6 +385,7 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let window_width = f32::from(window.bounds().size.width);
+        let window_height = f32::from(window.bounds().size.height);
         let cols = grid_cols_for(window_width);
         let query = self.repo_search.value.trim().to_lowercase();
         let counts = overview_counts(&self.repos);
@@ -437,6 +404,7 @@ impl VantageApp {
             render_overview_no_matches(theme, &self.repo_search.value)
         } else {
             let selected_id = self.selected_repo_id.clone();
+            let row_height = overview_row_height(window_height, visible.len(), cols);
             let mut grid = div()
                 .debug_selector(|| "repo-tile-grid".to_string())
                 .grid()
@@ -449,7 +417,9 @@ impl VantageApp {
                     / f32::from(cols.max(1));
             for repo in visible {
                 let selected = selected_id.as_deref() == Some(repo.id.as_str());
-                grid = grid.child(self.render_repo_tile(theme, repo, selected, tile_width, cx));
+                grid = grid.child(
+                    self.render_repo_tile(theme, repo, selected, tile_width, row_height, cx),
+                );
             }
             grid
         };
@@ -685,10 +655,10 @@ impl VantageApp {
         repo: &Repository,
         selected: bool,
         tile_width: f32,
+        row_height: Option<f32>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let g = theme.repoglance;
-        let repo_id = repo.id.clone();
         let op = self.repo_op(&repo.id);
 
         let menu_repo = repo.id.clone();
@@ -708,7 +678,7 @@ impl VantageApp {
             .fg(g.text)
             .hover(move |style| style.text_color(g.accent))
             .on_click(cx.listener(move |this, _e, _w, cx| {
-                this.open_repo_drawer(name_repo_id.clone(), cx);
+                this.open_workspace(name_repo_id.clone(), cx);
                 cx.stop_propagation();
             }))
             .child(
@@ -729,6 +699,10 @@ impl VantageApp {
             repo.current_branch.clone()
         };
 
+        // Only the identity header (name and branch) opens the workbench; the
+        // rest of the card keeps its own controls.
+        let identity_repo_id = repo.id.clone();
+        let identity_debug = format!("repo-tile-identity-{}", repo.id);
         let header_row = div()
             .flex()
             .items_start()
@@ -736,11 +710,21 @@ impl VantageApp {
             .min_w(px(0.0))
             .child(
                 div()
+                    .debug_selector(move || identity_debug)
+                    .id(SharedString::from(format!(
+                        "repo-tile-identity-{}",
+                        repo.id
+                    )))
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
                     .flex_1()
                     .min_w(px(0.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_workspace(identity_repo_id.clone(), cx);
+                        cx.stop_propagation();
+                    }))
                     .child(name_button)
                     .child(
                         div()
@@ -748,9 +732,9 @@ impl VantageApp {
                             .items_center()
                             .gap(px(6.0))
                             .min_w(px(0.0))
-                            .child(glyph("git-branch", 13.0, g.muted))
+                            .child(glyph("git-branch", 13.0, g.text2))
                             .child(
-                                mono(11.5, W_REGULAR, g.muted)
+                                mono(12.5, W_MEDIUM, g.text2)
                                     .min_w(px(0.0))
                                     .truncate()
                                     .child(branch),
@@ -759,12 +743,6 @@ impl VantageApp {
             )
             .child(self.render_tile_status(theme, repo, op));
 
-        let hover_shadow = BoxShadow {
-            color: g.tile_hover_shadow.into(),
-            offset: point(px(0.0), px(6.0)),
-            blur_radius: px(20.0),
-            spread_radius: px(0.0),
-        };
         let selection_ring = BoxShadow {
             color: g.accent.into(),
             offset: point(px(0.0), px(0.0)),
@@ -780,7 +758,7 @@ impl VantageApp {
             .id(SharedString::from(format!("repo-tile-{}", repo.id)))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(TILE_GAP))
             .w_full()
             .min_w(px(0.0))
             .p(px(TILE_PADDING))
@@ -788,14 +766,8 @@ impl VantageApp {
             .border_1()
             .border_color(g.line)
             .bg(g.tile)
-            .cursor_pointer()
+            .when_some(row_height, |tile, height| tile.min_h(px(height)))
             .when(selected, move |tile| tile.shadow(vec![selection_ring]))
-            .when(!selected, move |tile| {
-                tile.hover(move |style| style.shadow(vec![hover_shadow]))
-            })
-            .on_click(cx.listener(move |this, _e, _w, cx| {
-                this.open_repo_drawer(repo_id.clone(), cx);
-            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
@@ -813,10 +785,10 @@ impl VantageApp {
                 }),
             )
             .child(header_row)
-            .child(self.render_sync_strip(theme, repo, cx))
+            .child(self.render_sync_strip(theme, repo, op, cx))
             .child(self.render_signal_row(theme, repo, cx))
             .child(self.render_detail_row(theme, repo))
-            .child(self.render_tile_footer(theme, repo, cx))
+            .child(self.render_tile_footer(theme, repo, op, cx))
     }
 
     /// The 18 px status slot from the mockup's CI icon, filled with a real
@@ -864,13 +836,21 @@ impl VantageApp {
             .child(glyph(icon, TILE_STATUS_SIZE, color))
     }
 
-    fn render_sync_strip(&self, theme: Theme, repo: &Repository, cx: &mut Context<Self>) -> Div {
+    fn render_sync_strip(
+        &self,
+        theme: Theme,
+        repo: &Repository,
+        op: Option<RepoOp>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let g = theme.repoglance;
         let kind = sync_kind(repo);
         let pair = sync_pair(g, kind);
         let (icon, word) = sync_icon_word(kind);
         let behind = repo.behind_count.max(0);
         let ahead = repo.ahead_count.max(0);
+        let pulling = op == Some(RepoOp::Pull);
+        let pushing = op == Some(RepoOp::Push);
         let pull_repo = repo.clone();
         let push_repo = repo.clone();
         let pull_id = format!("repo-tile-pull-{}", repo.id);
@@ -896,10 +876,23 @@ impl VantageApp {
                     .cursor_pointer()
                     .tooltip(label_tooltip(theme, "Pull from remote"))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.pull_repo(&pull_repo, cx);
                         cx.stop_propagation();
+                        if this.repo_op(&pull_repo.id).is_some() {
+                            return;
+                        }
+                        this.pull_repo(&pull_repo, cx);
                     }))
-                    .child(glyph("arrow-down", 15.0, g.on_accent))
+                    .child(if pulling {
+                        spinner_at(
+                            format!("repo-tile-pull-{}", repo.id),
+                            "refresh-cw",
+                            15.0,
+                            g.on_accent,
+                        )
+                        .into_any_element()
+                    } else {
+                        glyph("arrow-down", 15.0, g.on_accent).into_any_element()
+                    })
                     .child(behind.to_string()),
             );
         }
@@ -922,10 +915,23 @@ impl VantageApp {
                     .cursor_pointer()
                     .tooltip(label_tooltip(theme, "Push to remote"))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.push_repo(&push_repo, cx);
                         cx.stop_propagation();
+                        if this.repo_op(&push_repo.id).is_some() {
+                            return;
+                        }
+                        this.push_repo(&push_repo, cx);
                     }))
-                    .child(glyph("arrow-up", 15.0, g.on_accent))
+                    .child(if pushing {
+                        spinner_at(
+                            format!("repo-tile-push-{}", repo.id),
+                            "refresh-cw",
+                            15.0,
+                            g.on_accent,
+                        )
+                        .into_any_element()
+                    } else {
+                        glyph("arrow-up", 15.0, g.on_accent).into_any_element()
+                    })
                     .child(ahead.to_string()),
             );
         }
@@ -935,10 +941,10 @@ impl VantageApp {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .min_h(px(46.0))
+            .min_h(px(SYNC_STRIP_MIN_HEIGHT))
             .pl(px(12.0))
             .pr(px(8.0))
-            .py(px(8.0))
+            .py(px(6.0))
             .rounded(px(SYNC_STRIP_RADIUS))
             .bg(pair.bg)
             .fg(pair.fg)
@@ -965,7 +971,7 @@ impl VantageApp {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .min_h(px(26.0));
+            .min_h(px(SIGNAL_CHIP_HEIGHT));
 
         let files = repo.uncommitted_files.len();
         if files > 0 {
@@ -976,7 +982,7 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .h(px(26.0))
+                    .h(px(SIGNAL_CHIP_HEIGHT))
                     .pl(px(7.0))
                     .pr(px(9.0))
                     .rounded(px(7.0))
@@ -1000,7 +1006,7 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .h(px(26.0))
+                    .h(px(SIGNAL_CHIP_HEIGHT))
                     .pl(px(7.0))
                     .pr(px(9.0))
                     .rounded(px(7.0))
@@ -1020,7 +1026,7 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .h(px(26.0))
+                    .h(px(SIGNAL_CHIP_HEIGHT))
                     .pl(px(7.0))
                     .pr(px(9.0))
                     .rounded(px(7.0))
@@ -1040,10 +1046,14 @@ impl VantageApp {
     fn render_detail_row(&self, theme: Theme, repo: &Repository) -> Div {
         let g = theme.repoglance;
         div()
+            .debug_selector({
+                let id = format!("repo-tile-detail-{}", repo.id);
+                move || id.clone()
+            })
             .flex()
             .items_baseline()
             .gap(px(8.0))
-            .min_h(px(18.0))
+            .min_h(px(DETAIL_MIN_HEIGHT))
             .flex_1()
             .child(
                 sans(12.5, W_REGULAR, g.text2)
@@ -1059,27 +1069,47 @@ impl VantageApp {
             )
     }
 
-    fn render_tile_footer(&self, theme: Theme, repo: &Repository, cx: &mut Context<Self>) -> Div {
+    fn render_tile_footer(
+        &self,
+        theme: Theme,
+        repo: &Repository,
+        op: Option<RepoOp>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let g = theme.repoglance;
         let fetch_repo = repo.clone();
         let terminal_id = repo.id.clone();
         let remote_id = repo.id.clone();
-        let workspace_id = repo.id.clone();
-
-        let mut actions = div().flex().items_center().gap(px(2.0));
-        actions = actions.child(
-            icon_action(
-                SharedString::from(format!("repo-tile-fetch-{}", repo.id)),
+        let drawer_id = repo.id.clone();
+        let drawer_debug = format!("repo-tile-workspace-{}", repo.id);
+        let fetching = op == Some(RepoOp::Fetch);
+        let fetch_leading: AnyElement = if fetching {
+            spinner_at(
+                format!("repo-tile-fetch-{}", repo.id),
                 "refresh-cw",
                 16.0,
                 g.muted,
-                30.0,
-                30.0,
+            )
+            .into_any_element()
+        } else {
+            glyph("refresh-cw", 16.0, g.muted).into_any_element()
+        };
+
+        let mut actions = div().flex().items_center().gap(px(2.0));
+        actions = actions.child(
+            icon_action_with(
+                SharedString::from(format!("repo-tile-fetch-{}", repo.id)),
+                fetch_leading,
+                ACTION_HEIGHT,
+                ACTION_HEIGHT,
                 g.hover,
                 cx,
                 move |this, _e, _w, cx| {
-                    this.fetch_repo(&fetch_repo, cx);
                     cx.stop_propagation();
+                    if this.repo_op(&fetch_repo.id).is_some() {
+                        return;
+                    }
+                    this.fetch_repo(&fetch_repo, cx);
                 },
             )
             .tooltip(label_tooltip(theme, "Fetch from remote")),
@@ -1090,8 +1120,8 @@ impl VantageApp {
                 "terminal",
                 16.0,
                 g.muted,
-                30.0,
-                30.0,
+                ACTION_HEIGHT,
+                ACTION_HEIGHT,
                 g.hover,
                 cx,
                 move |this, _e, _w, cx| {
@@ -1108,8 +1138,8 @@ impl VantageApp {
                     "external-link",
                     16.0,
                     g.muted,
-                    30.0,
-                    30.0,
+                    ACTION_HEIGHT,
+                    ACTION_HEIGHT,
                     g.hover,
                     cx,
                     move |this, _e, _w, cx| {
@@ -1126,16 +1156,17 @@ impl VantageApp {
                 "panel-right",
                 16.0,
                 g.muted,
-                30.0,
-                30.0,
+                ACTION_HEIGHT,
+                ACTION_HEIGHT,
                 g.hover,
                 cx,
                 move |this, _e, _w, cx| {
-                    this.open_workspace(workspace_id.clone(), cx);
+                    this.open_repo_drawer(drawer_id.clone(), cx);
                     cx.stop_propagation();
                 },
             )
-            .tooltip(label_tooltip(theme, "Open workspace")),
+            .debug_selector(move || drawer_debug)
+            .tooltip(label_tooltip(theme, "Open details")),
         );
 
         div()
@@ -1143,7 +1174,8 @@ impl VantageApp {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .pt(px(8.0))
+            .mt_auto()
+            .pt(px(FOOTER_PAD_TOP))
             .border_t_1()
             .border_color(g.line)
             .child(
@@ -1157,7 +1189,11 @@ impl VantageApp {
                         sans(12.0, W_REGULAR, g.muted)
                             .min_w(px(0.0))
                             .truncate()
-                            .child(activity_label(repo)),
+                            .child(
+                                self.repo_fetch_age(&repo.id)
+                                    .map(|age| format!("Fetched {age}"))
+                                    .unwrap_or_else(|| activity_label(repo)),
+                            ),
                     ),
             )
             .child(actions)
@@ -1165,9 +1201,14 @@ impl VantageApp {
 
     // ---- Drawer shell ----------------------------------------------------
 
-    /// Scrim plus the floating drawer card, anchored to the right edge. The
+    /// Scrim plus the drawer card, flush against the window's right edge. The
     /// card's contents come from `render_repo_drawer`; this only provides the
     /// overlay, placement and dismissal surface.
+    ///
+    /// Both layers are interactive on purpose. The scrim dismisses on mouse
+    /// down, which also stops the press from reaching the tile grid painted
+    /// underneath it. The card catches presses so that no click inside it can
+    /// fall through to the scrim, and only its own controls can dismiss it.
     fn render_repo_drawer_overlay(
         &mut self,
         theme: Theme,
@@ -1179,12 +1220,12 @@ impl VantageApp {
         }
         let repo_id = self.selected_repo_id.clone()?;
         let g = theme.repoglance;
-        let width = DRAWER_MAX_WIDTH.min((window_width - DRAWER_INSET * 2.0).max(0.0));
+        let width = DRAWER_MAX_WIDTH.min(window_width.max(0.0));
         let content = self.render_repo_drawer(&repo_id, cx);
         let shadow = BoxShadow {
             color: g.drawer_shadow.into(),
-            offset: point(px(-12.0), px(0.0)),
-            blur_radius: px(40.0),
+            offset: point(px(-8.0), px(0.0)),
+            blur_radius: px(32.0),
             spread_radius: px(0.0),
         };
 
@@ -1203,24 +1244,34 @@ impl VantageApp {
                         .left(px(0.0))
                         .size_full()
                         .bg(g.scrim)
-                        .on_click(cx.listener(|this, _e, _w, cx| this.close_repo_drawer(cx))),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.close_repo_drawer(cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
                 )
                 .child(
                     div()
                         .id("repo-drawer")
                         .absolute()
-                        .top(px(DRAWER_INSET))
-                        .right(px(DRAWER_INSET))
-                        .bottom(px(DRAWER_INSET))
+                        .top(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
                         .w(px(width))
                         .flex()
                         .flex_col()
                         .bg(g.win)
                         .border_l_1()
                         .border_color(g.line)
-                        .rounded(px(12.0))
+                        .rounded_l(px(12.0))
                         .shadow(vec![shadow])
                         .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                        )
                         .child(content),
                 )
                 .into_any_element(),
@@ -1261,6 +1312,29 @@ fn icon_action(
     cx: &mut Context<VantageApp>,
     on_click: impl Fn(&mut VantageApp, &ClickEvent, &mut Window, &mut Context<VantageApp>) + 'static,
 ) -> Stateful<Div> {
+    icon_action_with(
+        id,
+        glyph(icon_name, icon_size, icon_color).into_any_element(),
+        width,
+        height,
+        hover_bg,
+        cx,
+        on_click,
+    )
+}
+
+/// [`icon_action`] with a caller-supplied leading element, so an action can
+/// swap its glyph for the in-flight spinner without changing the button box.
+#[allow(clippy::too_many_arguments)]
+fn icon_action_with(
+    id: impl Into<ElementId>,
+    leading: AnyElement,
+    width: f32,
+    height: f32,
+    hover_bg: Rgba,
+    cx: &mut Context<VantageApp>,
+    on_click: impl Fn(&mut VantageApp, &ClickEvent, &mut Window, &mut Context<VantageApp>) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -1273,7 +1347,7 @@ fn icon_action(
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
         .on_click(cx.listener(on_click))
-        .child(glyph(icon_name, icon_size, icon_color))
+        .child(leading)
 }
 
 fn live_indicator(app: &VantageApp, g: RepoglanceTokens) -> Option<Div> {
@@ -1309,6 +1383,34 @@ fn grid_cols_for(window_width: f32) -> u16 {
     let inner = (window_width - 2.0 * BODY_PAD_X).max(0.0);
     let fit = ((inner + GRID_GAP) / (MIN_TILE_WIDTH + GRID_GAP)).floor();
     fit.clamp(1.0, 6.0) as u16
+}
+
+/// Height one grid row should take so every visible tile fits the window
+/// without scrolling, or `None` when the rows would have to shrink below the
+/// compact tile: then the tiles keep their natural height and the scroll
+/// container handles the overflow.
+///
+/// The budget is the window minus the header, the body padding, the filter row,
+/// the gap under it, the gaps between grid rows and one pixel of float slack;
+/// the rest is split evenly across `ceil(visible / cols)` rows. A row is capped
+/// so one or two cards never stretch across a tall window.
+fn overview_row_height(window_height: f32, visible_count: usize, cols: u16) -> Option<f32> {
+    if visible_count == 0 || cols == 0 {
+        return None;
+    }
+    let cols = usize::from(cols);
+    let rows = (visible_count + cols - 1) / cols;
+    let row_height = (window_height
+        - HEADER_MIN_HEIGHT
+        - HEADER_BORDER
+        - BODY_PAD_TOP
+        - BODY_PAD_BOTTOM
+        - FILTER_ROW_HEIGHT
+        - BODY_GAP
+        - FIT_SLACK
+        - (rows - 1) as f32 * GRID_GAP)
+        / rows as f32;
+    (row_height >= TILE_COMPACT_MIN_HEIGHT).then(|| row_height.min(MAX_TILE_ROW_HEIGHT))
 }
 
 /// Fit the repository name into the tile's name column.
@@ -1736,6 +1838,82 @@ mod tests {
         assert_eq!(grid_cols_for(1000.0), 3);
         assert_eq!(grid_cols_for(700.0), 2);
         assert_eq!(grid_cols_for(400.0), 1);
+    }
+
+    #[test]
+    fn rows_share_the_window_height_until_the_tiles_would_shrink() {
+        // 10 repos in 4 columns is 3 rows; the budget is split evenly.
+        let row = overview_row_height(900.0, 10, 4).expect("three rows fit");
+        let budget = 900.0
+            - HEADER_MIN_HEIGHT
+            - HEADER_BORDER
+            - BODY_PAD_TOP
+            - BODY_PAD_BOTTOM
+            - FILTER_ROW_HEIGHT
+            - BODY_GAP
+            - FIT_SLACK
+            - 2.0 * GRID_GAP;
+        assert!((row - budget / 3.0).abs() < 0.01);
+
+        // A single card is capped instead of stretching across a tall window.
+        assert_eq!(overview_row_height(1400.0, 1, 1), Some(MAX_TILE_ROW_HEIGHT));
+
+        // Too many rows to fit at the compact height: keep natural height and
+        // let the scroll container take over.
+        assert_eq!(overview_row_height(500.0, 40, 2), None);
+        assert_eq!(overview_row_height(900.0, 0, 4), None);
+    }
+
+    #[gpui::test]
+    fn tiles_fill_the_window_height_when_they_fit(cx: &mut gpui::TestAppContext) {
+        use crate::root::RootView;
+
+        let app = cx.new(VantageApp::new);
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        window.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos = (0..6)
+                    .map(|i| repo(&format!("repo-{i}"), &format!("/work/repo-{i}")))
+                    .collect();
+                app.selected_repo_id = None;
+                cx.notify();
+            });
+        });
+        window.update(|window, cx| {
+            window.draw(cx).clear();
+        });
+
+        let scroll = window
+            .debug_bounds("repo-tiles-scroll")
+            .expect("the body is drawn");
+        let grid = window
+            .debug_bounds("repo-tile-grid")
+            .expect("the grid is drawn");
+        let first = window
+            .debug_bounds("repo-tile-repo-0")
+            .expect("the first tile is drawn");
+        let second_row = window
+            .debug_bounds("repo-tile-repo-4")
+            .expect("the second row is drawn");
+
+        assert!(
+            second_row.origin.y > first.origin.y,
+            "six repos in four columns make two rows"
+        );
+        let row_height = overview_row_height(800.0, 6, 4).expect("two rows fit");
+        assert!(
+            (first.size.height - px(row_height)).abs() < px(0.5),
+            "the tile takes the shared row height instead of its content height"
+        );
+        assert!(
+            (second_row.size.height - first.size.height).abs() < px(0.5),
+            "every row shares the same height"
+        );
+        assert!(
+            grid.origin.y + grid.size.height <= scroll.origin.y + scroll.size.height + px(0.5),
+            "the grid fits inside the window instead of scrolling"
+        );
     }
 
     #[gpui::test]

@@ -1,29 +1,25 @@
 //! Tabs and segmented choice chips.
 
-use gpui::{div, prelude::*, px, ElementId, IntoElement, SharedString, Stateful, Styled};
+use gpui::{div, prelude::*, px, rgba, ElementId, IntoElement, SharedString, Stateful, Styled};
 
-use crate::theme::Theme;
+use crate::theme::{scaled_px, TextArea, Theme, REPOGLANCE_FONT_SANS, W_MEDIUM};
 
 use super::text::Txt;
-use super::tokens::{HIT_TARGET_MIN, RADIUS_MD};
+use super::tokens::{HIT_TARGET_MIN, RADIUS_CHIP};
 
 /// Underline tab used inside detail panels.
 ///
-/// Active tabs take the primary text colour with a matching underline;
-/// inactive tabs sit at secondary text weight and darken on hover.
+/// Active tabs take the primary text colour with an accent underline; inactive
+/// tabs sit at muted weight and lift to the primary text colour on hover.
 pub fn tab(
     theme: &Theme,
     label: impl IntoElement,
     active: bool,
     id: impl Into<ElementId>,
 ) -> Stateful<gpui::Div> {
-    let active_color = theme.text_app;
-    let text = if active {
-        theme.text_app
-    } else {
-        theme.text_body
-    };
-    let hover_text = theme.text_app;
+    let g = theme.repoglance;
+    let text = if active { g.text } else { g.muted };
+    let underline = if active { g.accent } else { rgba(0x00000000) };
 
     div()
         .id(id)
@@ -33,44 +29,36 @@ pub fn tab(
         .pt(px(6.0))
         .pb(px(10.0))
         .border_b_2()
-        .border_color(if active { active_color } else { theme.divider })
+        .border_color(underline)
         .cursor_pointer()
         .whitespace_nowrap()
         .flex_shrink_0()
-        .xs()
-        .medium()
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(scaled_px(13.0, TextArea::Interface))
+        .font_weight(W_MEDIUM)
         .fg(text)
-        .when(!active, move |d| d.hover(move |s| s.fg(hover_text)))
+        .when(!active, move |d| d.hover(move |s| s.fg(g.text)))
         .child(label)
 }
 
 /// Segmented option chip used for filters and settings choices.
 ///
-/// Selected: solid near-black fill with white text, 8 px radius. Unselected:
-/// white surface, 1 px border, secondary text and a surface-container hover —
-/// the design's filter pills.
+/// Selected: solid text-colour pill with tile-coloured label. Unselected:
+/// tile surface, 1 px line border, secondary text and a hover wash — the
+/// design's filter pills.
 pub fn choice_button(
     theme: &Theme,
     label: impl Into<gpui::SharedString>,
     selected: bool,
     id: String,
 ) -> Stateful<gpui::Div> {
-    let border = if selected {
-        theme.primary_bg
+    let g = theme.repoglance;
+    let (bg, fg, border) = if selected {
+        (g.text, g.tile, g.text)
     } else {
-        theme.secondary_border
+        (g.tile, g.text2, g.line)
     };
-    let bg = if selected {
-        theme.primary_bg
-    } else {
-        theme.panel
-    };
-    let fg = if selected {
-        theme.primary_text
-    } else {
-        theme.secondary_text
-    };
-    let hover = theme.secondary_bg_hover;
+    let hover = if selected { g.text } else { g.hover };
     let label = label.into();
 
     div()
@@ -79,8 +67,8 @@ pub fn choice_button(
         .items_center()
         .justify_center()
         .h(px(HIT_TARGET_MIN))
-        .px(px(10.0))
-        .rounded(px(RADIUS_MD))
+        .px(px(12.0))
+        .rounded(px(RADIUS_CHIP))
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -88,8 +76,9 @@ pub fn choice_button(
         .cursor_pointer()
         .whitespace_nowrap()
         .flex_shrink_0()
-        .xs()
-        .medium()
-        .when(!selected, move |d| d.hover(move |s| s.bg(hover)))
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(scaled_px(13.0, TextArea::Interface))
+        .font_weight(W_MEDIUM)
+        .hover(move |s| s.bg(hover))
         .child(label)
 }

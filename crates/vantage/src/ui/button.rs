@@ -1,42 +1,48 @@
-//! Labeled button variants.
+//! Labeled button variants, styled to the RepoGlance v2 palette.
 
-use gpui::{div, prelude::*, px, rgb, Div, Styled};
+use gpui::{div, prelude::*, px, Div, FontWeight, Rgba, Styled};
 
-use crate::theme::{on_color, Theme, DESIGN_ON_PRIMARY, DESIGN_SECONDARY, DESIGN_SECONDARY_HOVER};
+use crate::theme::{scaled_px, TextArea, Theme, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD};
 
 use super::icon::icon;
-use super::text::Txt;
-use super::tokens::{IconSize, HIT_TARGET_MIN, RADIUS_MD, ROW_CONTROL_HEIGHT};
+use super::tokens::{brighten, IconSize, HIT_TARGET_MIN, RADIUS_MD, ROW_CONTROL_HEIGHT};
 
-/// Solid call-to-action: near-black fill, white label, 8 px radius and the
-/// compact 36 px row height. The label takes anything that is an element, so
+/// The design's control label: system sans at 13 px (scaled by the interface
+/// text-size setting) with the given weight and colour.
+fn label_style(div: Div, weight: FontWeight, color: Rgba) -> Div {
+    div.font_family(REPOGLANCE_FONT_SANS)
+        .text_size(scaled_px(13.0, TextArea::Interface))
+        .font_weight(weight)
+        .text_color(color)
+}
+
+/// Solid call-to-action: accent fill, on-accent label, 8 px radius and the
+/// compact 32 px target. The label takes anything that is an element, so
 /// a caller can put a count in it (`Commit 3 files`).
 pub fn primary_button(
     theme: &Theme,
     label: impl IntoElement,
     icon_name: Option<&'static str>,
 ) -> Div {
+    let g = theme.repoglance;
     let mut button = div()
         .flex()
         .items_center()
         .justify_center()
         .gap(px(6.0))
-        .h(px(ROW_CONTROL_HEIGHT))
-        .px(px(16.0))
+        .h(px(HIT_TARGET_MIN))
+        .px(px(14.0))
         .rounded(px(RADIUS_MD))
-        .bg(theme.primary_bg)
+        .bg(g.accent)
         .cursor_pointer()
         .whitespace_nowrap()
         .flex_shrink_0()
-        .xs()
-        .medium()
-        .fg(theme.primary_text)
-        .hover(move |s| s.bg(theme.primary_bg_hover));
+        .hover(move |s| s.bg(brighten(g.accent, 1.08)));
 
     if let Some(name) = icon_name {
-        button = button.child(icon(name, IconSize::Sm, theme.primary_text));
+        button = button.child(icon(name, IconSize::Sm, g.on_accent));
     }
-    button.child(label)
+    label_style(button, W_SEMIBOLD, g.on_accent).child(label)
 }
 
 pub fn secondary_button(
@@ -44,8 +50,8 @@ pub fn secondary_button(
     label: impl IntoElement,
     icon_name: Option<&'static str>,
 ) -> Div {
-    let leading =
-        icon_name.map(|name| icon(name, IconSize::Sm, theme.secondary_text).into_any_element());
+    let g = theme.repoglance;
+    let leading = icon_name.map(|name| icon(name, IconSize::Sm, g.text2).into_any_element());
     secondary_button_with(theme, label, leading)
 }
 
@@ -53,13 +59,13 @@ pub fn secondary_button(
 ///
 /// Used where the glyph has to change with state rather than be a fixed icon —
 /// `Fetch Origin` swaps its static icon for a spinner while a fetch runs.
-/// White surface, 1 px border, 8 px radius, 32 px height — the header's
-/// `h-8 px-sm rounded-md border-border bg-surface` control.
+/// Raised tile surface, 1 px line border, 8 px radius, 32 px height.
 pub fn secondary_button_with(
     theme: &Theme,
     label: impl IntoElement,
     leading: Option<gpui::AnyElement>,
 ) -> Div {
+    let g = theme.repoglance;
     let mut button = div()
         .flex()
         .items_center()
@@ -69,27 +75,23 @@ pub fn secondary_button_with(
         .px(px(12.0))
         .rounded(px(RADIUS_MD))
         .border_1()
-        .border_color(theme.secondary_border)
-        .bg(theme.secondary_bg)
+        .border_color(g.line)
+        .bg(g.tile)
         .cursor_pointer()
         .whitespace_nowrap()
         .flex_shrink_0()
-        .xs()
-        .medium()
-        .fg(theme.secondary_text)
-        .hover(move |s| s.bg(theme.secondary_bg_hover));
+        .hover(move |s| s.bg(g.hover));
 
     if let Some(leading) = leading {
         button = button.child(leading);
     }
-    button.child(label)
+    label_style(button, W_MEDIUM, g.text2).child(label)
 }
 
-/// Secondary-teal filled button sized to [`ROW_CONTROL_HEIGHT`].
+/// Accent-filled button sized to [`ROW_CONTROL_HEIGHT`].
 ///
-/// The commit action uses the design's `secondary` teal (`#00668a`) with white
-/// text in both appearances, so the white spinner/label callers pass stays
-/// readable while the action sits beside the neutral controls.
+/// The commit action uses the RepoGlance accent in both appearances, paired
+/// with the matching on-accent label colour.
 pub fn accent_button(theme: &Theme, label: impl IntoElement) -> Div {
     accent_button_with(theme, label, None)
 }
@@ -97,12 +99,11 @@ pub fn accent_button(theme: &Theme, label: impl IntoElement) -> Div {
 /// [`accent_button`] with a caller-supplied leading element, so the commit
 /// button can spin while git commits.
 pub fn accent_button_with(
-    _theme: &Theme,
+    theme: &Theme,
     label: impl IntoElement,
     leading: Option<gpui::AnyElement>,
 ) -> Div {
-    let background = rgb(DESIGN_SECONDARY);
-    let hover = rgb(DESIGN_SECONDARY_HOVER);
+    let g = theme.repoglance;
 
     let mut button = div()
         .flex()
@@ -112,27 +113,25 @@ pub fn accent_button_with(
         .h(px(ROW_CONTROL_HEIGHT))
         .px(px(14.0))
         .rounded(px(RADIUS_MD))
-        .bg(background)
+        .bg(g.accent)
         .cursor_pointer()
         .whitespace_nowrap()
         .flex_shrink_0()
-        .xs()
-        .medium()
-        .fg(rgb(DESIGN_ON_PRIMARY))
-        .hover(move |s| s.bg(hover));
+        .hover(move |s| s.bg(brighten(g.accent, 1.08)));
 
     if let Some(leading) = leading {
         button = button.child(leading);
     }
-    button.child(label)
+    label_style(button, W_SEMIBOLD, g.on_accent).child(label)
 }
 
 /// Destructive counterpart to [`accent_button`]: the same footprint, filled
-/// with the error red used by discard/remove confirmations. Kept separate
-/// because a second `.hover` on an existing button is a debug assertion in
-/// GPUI.
+/// with the diverged status colour for discard/remove confirmations. Kept
+/// separate because a second `.hover` on an existing button is a debug
+/// assertion in GPUI.
 pub fn destructive_button(theme: &Theme, label: impl IntoElement) -> Div {
-    div()
+    let g = theme.repoglance;
+    let base = div()
         .flex()
         .items_center()
         .justify_center()
@@ -140,23 +139,21 @@ pub fn destructive_button(theme: &Theme, label: impl IntoElement) -> Div {
         .h(px(ROW_CONTROL_HEIGHT))
         .px(px(14.0))
         .rounded(px(RADIUS_MD))
-        .bg(theme.status_red)
+        .bg(g.diverged.fg)
         .cursor_pointer()
         .whitespace_nowrap()
         .flex_shrink_0()
-        .xs()
-        .medium()
-        .fg(on_color(theme))
-        .hover(move |s| s.bg(theme.error_text))
-        .child(label)
+        .hover(move |s| s.bg(brighten(g.diverged.fg, 0.92)));
+
+    label_style(base, W_SEMIBOLD, g.on_accent).child(label)
 }
 
 /// The disabled face of [`accent_button`]: same footprint, flat muted
-/// surface-container face with quiet text, so a button that cannot run looks
-/// unavailable instead of just faded. The label still clears WCAG AA on its
-/// own fill, so it can be read at a glance while the button is unavailable.
+/// field surface with quiet text, so a button that cannot run looks
+/// unavailable instead of just faded.
 pub fn disabled_button(theme: &Theme, label: impl IntoElement) -> Div {
-    div()
+    let g = theme.repoglance;
+    let base = div()
         .flex()
         .items_center()
         .justify_center()
@@ -164,11 +161,9 @@ pub fn disabled_button(theme: &Theme, label: impl IntoElement) -> Div {
         .h(px(ROW_CONTROL_HEIGHT))
         .px(px(14.0))
         .rounded(px(RADIUS_MD))
-        .bg(theme.disabled_bg)
+        .bg(g.field)
         .whitespace_nowrap()
-        .flex_shrink_0()
-        .xs()
-        .medium()
-        .fg(theme.disabled_text)
-        .child(label)
+        .flex_shrink_0();
+
+    label_style(base, W_MEDIUM, g.muted).child(label)
 }

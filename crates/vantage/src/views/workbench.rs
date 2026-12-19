@@ -1,8 +1,8 @@
-//! Repository workbench — the full-screen repository dialog.
+//! Repository workbench: the full-screen repository view.
 //!
-//! Opening a workspace swaps the viewport for this dialog: a single-line
+//! Opening a workspace swaps the viewport for this view: a single-line
 //! toolbar (back to All Repos, the repo/branch crumb, the section tabs and the
-//! git actions), then the selected tab's body. `Changes` pairs a 288px file
+//! git actions), then the selected tab's body. `Changes` pairs a 340px file
 //! index and commit composer with the unified diff canvas; `Commits`,
 //! `Branches` and `Pull Requests` fill the body directly.
 //!
@@ -10,47 +10,64 @@
 //! surfaces always agree about staging, previews and details.
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, IntoElement, MouseButton, Rgba,
-    SharedString, Stateful, Styled, Window,
+    div, point, prelude::*, px, AnyElement, BoxShadow, ClipboardItem, Context, Div, IntoElement,
+    MouseButton, Rgba, SharedString, Stateful, Styled, Window,
 };
 
 use crate::app::{DetailsState, FieldId, InspectorTab, RepoOp, VantageApp};
 use crate::model::{
-    file_status_code, BranchInfo, ChangedFile, FileChangeStatus, NavSection, PreviewKind,
-    PreviewLine, Repository,
+    file_status_code, BranchInfo, ChangedFile, CommitEntry, FileChangeStatus, NavSection,
+    PreviewKind, PreviewLine, Repository,
 };
 use crate::theme::{
-    alpha, scaled_px, TextArea, Theme, DESIGN_HEADER_HEIGHT, FONT_MONO, FONT_SANS, TEXT_BASE,
-    TEXT_LG, TEXT_SM, TEXT_XS,
+    alpha, scaled_px, RepoglanceTokens, StatusPair, TextArea, Theme, REPOGLANCE_FONT_MONO,
+    REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM, W_SEMIBOLD,
 };
-use crate::ui::{checkbox, icon, label_tooltip, spinner, FieldVariant, IconSize, Txt};
+use crate::ui::{icon, label_tooltip, spinner, FieldVariant, IconSize, Txt};
 use crate::views::inspector::is_image_path;
 
 // ---- design tokens -------------------------------------------------------
 
-/// Width of the Changes tab's file index column (`w-72`).
-const CHANGES_COLUMN_WIDTH: f32 = 288.0;
-/// Height of the diff panel's file toolbar (`h-10`).
-const DIFF_TOOLBAR_HEIGHT: f32 = 40.0;
-/// Control radius (`rounded-md`): inputs, buttons and compact chips.
-const CONTROL_RADIUS: f32 = 6.0;
-/// Dialog panel radius (`rounded-xl`): 16 px in the app's visual language.
-const CARD_RADIUS: f32 = 16.0;
-/// Segmented tab track and raised active pill radii.
-const SEGMENT_TRACK_RADIUS: f32 = 10.0;
-const SEGMENT_PILL_RADIUS: f32 = 8.0;
+/// Width of the Changes tab's file index column. The review asks for 320px;
+/// the column still gives way on narrow windows so the diff keeps usable
+/// width. The review's 260-440px resizable range is omitted because this view
+/// has no splitter.
+const CHANGES_COLUMN_WIDTH: f32 = 320.0;
+/// Height of the diff panel's file toolbar.
+const DIFF_TOOLBAR_HEIGHT: f32 = 48.0;
+/// Control radius: rows, buttons and compact chips.
+const CONTROL_RADIUS: f32 = 8.0;
+/// Dialog panel radius: the RepoGlance v3 card corner.
+const CARD_RADIUS: f32 = 14.0;
 /// Bordered list container radius.
-const LIST_RADIUS: f32 = 12.0;
-/// Gap between the full-screen page edge and the dialog card (`p-md`).
-const PAGE_PADDING: f32 = 16.0;
+const LIST_RADIUS: f32 = 10.0;
+/// Height of the workbench toolbar (the design's 52px detail header).
+const TOOLBAR_HEIGHT: f32 = 52.0;
 /// Below this viewport width the toolbar drops its word labels so every
 /// control still fits on one line.
 const COMPACT_TOOLBAR_WIDTH: f32 = 1100.0;
-/// Width of each line-number gutter in the diff view.
-const GUTTER_WIDTH: f32 = 40.0;
+/// Width of each line-number gutter in the diff view (design `48px`).
+const GUTTER_WIDTH: f32 = 48.0;
+/// Width of the diff sign column (design `24px`).
+const SIGN_WIDTH: f32 = 24.0;
+/// Radius of the toolbar's grouped buttons (review: `8px`).
+const TOOL_RADIUS: f32 = 8.0;
+/// Radius of the active tab chip inside the segmented control (review: `6px`).
+const SEGMENT_RADIUS: f32 = 6.0;
+/// Height of the toolbar controls and the fetch/pull/push pill.
+const TOOLBAR_CONTROL_HEIGHT: f32 = 30.0;
+/// Height of one file row in the changes index.
+const FILE_ROW_HEIGHT: f32 = 32.0;
+/// Painted size of the file-row checkbox.
+const FILE_CHECKBOX_SIZE: f32 = 14.0;
+/// Painted size of the file-status badge.
+const FILE_BADGE_SIZE: f32 = 18.0;
 /// Type steps between the shared 12/14/16/20 scale.
 const TEXT_13: f32 = 13.0;
-const TEXT_17: f32 = 17.0;
+const TEXT_12_5: f32 = 12.5;
+const TEXT_11_5: f32 = 11.5;
+const TEXT_11: f32 = 11.0;
+const TEXT_10_5: f32 = 10.5;
 
 /// The four sections of the repository dialog.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,80 +84,43 @@ impl VantageApp {
             return div().into_any_element();
         };
         let theme = self.theme;
+        let t = theme.repoglance;
         let tab = self.active_workbench_tab();
         let compact = f32::from(window.viewport_size().width) < COMPACT_TOOLBAR_WIDTH;
-        // macOS traffic lights sit at (20, 14) inside the 48px header; keep
+        // macOS traffic lights sit at (20, 14) inside the 52px header; keep
         // the toolbar's first control clear of them just like the dashboard.
+        // The workbench is full-bleed now, so this is the whole clearance.
         let toolbar_left_pad = if cfg!(target_os = "macos") && !window.is_fullscreen() {
-            px(84.0 - PAGE_PADDING)
+            px(84.0)
         } else {
-            px(PAGE_PADDING)
+            px(16.0)
         };
 
         div()
             .debug_selector(|| "workbench".to_string())
-            .relative()
             .flex()
             .flex_col()
             .size_full()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .p(px(PAGE_PADDING))
-            .bg(theme.bg_app)
-            // Painted first: the empty page padding around the card still
-            // drags the window; the card above owns its own toolbar drag strip.
-            .child(
-                div()
-                    .id("workbench-page-drag")
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .size_full()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, e: &gpui::MouseDownEvent, window, _| {
-                            if e.click_count == 2 {
-                                window.titlebar_double_click();
-                            }
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|_, e: &gpui::MouseMoveEvent, window, _cx| {
-                        if e.dragging() && !window.is_fullscreen() {
-                            crate::chrome::start_window_drag();
-                        }
-                    })),
-            )
+            .overflow_hidden()
+            .bg(t.win)
+            .child(self.render_workbench_toolbar(&repo, tab, compact, toolbar_left_pad, cx))
             .child(
                 div()
                     .flex()
-                    .flex_col()
                     .flex_1()
-                    .w_full()
-                    .min_w(px(0.0))
                     .min_h(px(0.0))
+                    .min_w(px(0.0))
                     .overflow_hidden()
-                    .rounded(px(CARD_RADIUS))
-                    .border_1()
-                    .border_color(theme.divider)
-                    .bg(theme.panel)
-                    .shadow_lg()
-                    .child(self.render_workbench_toolbar(&repo, tab, compact, toolbar_left_pad, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .child(match tab {
-                                WorkbenchTab::Changes => self
-                                    .render_changes_workbench(&repo, window, cx)
-                                    .into_any_element(),
-                                WorkbenchTab::Commits => self.render_commits_panel(&repo, cx),
-                                WorkbenchTab::Branches => self.render_branches_panel(&repo, cx),
-                                WorkbenchTab::PullRequests => self.render_pull_requests_panel(),
-                            }),
-                    ),
+                    .child(match tab {
+                        WorkbenchTab::Changes => self
+                            .render_changes_workbench(&repo, window, cx)
+                            .into_any_element(),
+                        WorkbenchTab::Commits => self.render_commits_panel(&repo, cx),
+                        WorkbenchTab::Branches => self.render_branches_panel(&repo, cx),
+                        WorkbenchTab::PullRequests => self.render_pull_requests_panel(),
+                    }),
             )
             .into_any_element()
     }
@@ -177,42 +157,54 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
+        let t = theme.repoglance;
 
-        // Left: back to the dashboard.
+        // Left: back to the dashboard, in the review's toolbar button style.
         let back = div()
             .id("workbench-back")
             .flex()
+            .flex_shrink_0()
             .items_center()
-            .gap(px(6.0))
-            .h(px(28.0))
-            .px(px(8.0))
-            .rounded(px(CONTROL_RADIUS))
+            .gap(px(7.0))
+            .h(px(TOOLBAR_CONTROL_HEIGHT))
+            .px(px(10.0))
+            .rounded(px(TOOL_RADIUS))
             .border_1()
-            .border_color(theme.divider)
-            .bg(theme.panel)
+            .border_color(t.border_default)
+            .bg(t.tile)
             .cursor_pointer()
-            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
+            .scaled_fam(
+                REPOGLANCE_FONT_SANS,
+                TEXT_12_5,
+                px(18.0),
+                TextArea::Interface,
+            )
             .medium()
-            .fg(theme.text_app)
-            .hover(move |s| s.bg(theme.nav_active_bg))
+            .fg(t.text_primary)
+            .hover(move |s| s.bg(t.hover))
             .tooltip(label_tooltip(theme, "Back to all repositories (Esc)"))
             .on_click(cx.listener(|this, _e, _w, cx| {
                 this.workbench_prs_tab = false;
                 this.select_section(NavSection::Overview, cx);
             }))
-            .child(icon("arrow-left", IconSize::Xs, theme.text_meta))
-            .child("All Repos")
+            .child(icon("arrow-left", IconSize::Sm, t.text_secondary))
+            .when(!compact, |d| d.child("All Repos"))
             .child(
                 div()
-                    .ml(px(2.0))
                     .px(px(5.0))
                     .py(px(1.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(theme.divider)
-                    .bg(theme.bg_app)
-                    .scaled_fam(FONT_MONO, 11.0, px(14.0), TextArea::Interface)
-                    .fg(theme.text_meta)
+                    .border_color(t.border_default)
+                    .bg(t.surface_subtle)
+                    .scaled_fam(
+                        REPOGLANCE_FONT_MONO,
+                        TEXT_10_5,
+                        px(14.0),
+                        TextArea::Interface,
+                    )
+                    .medium()
+                    .fg(t.text_secondary)
                     .child("Esc"),
             );
 
@@ -237,16 +229,17 @@ impl VantageApp {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .h(px(28.0))
-            .px(px(8.0))
-            .rounded(px(CONTROL_RADIUS))
+            .h(px(TOOLBAR_CONTROL_HEIGHT))
+            .px(px(10.0))
+            .rounded(px(TOOL_RADIUS))
             .border_1()
-            .border_color(theme.divider)
-            .bg(theme.panel)
+            .border_color(t.border_default)
+            .bg(t.tile)
             .min_w(px(0.0))
+            .max_w(px(340.0))
             .when(!crumb_is_detached, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| s.bg(theme.nav_active_bg))
+                    .hover(move |s| s.bg(t.hover))
                     .tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, crumb_tooltip.clone()))
                             .into()
@@ -266,33 +259,44 @@ impl VantageApp {
                         }),
                     )
             })
-            .child(icon("folder-git-2", IconSize::Sm, theme.text_meta))
+            .child(icon("folder-git-2", IconSize::Sm, t.text_secondary))
             .child(
                 div()
                     .min_w(px(0.0))
                     .truncate()
-                    .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
+                    .scaled_fam(
+                        REPOGLANCE_FONT_SANS,
+                        TEXT_12_5,
+                        px(18.0),
+                        TextArea::Interface,
+                    )
                     .semibold()
-                    .fg(theme.text_app)
+                    .fg(t.text_primary)
                     .child(repo.name.clone()),
             )
             .child(
                 div()
-                    .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-                    .fg(theme.text_meta)
+                    .flex_shrink_0()
+                    .scaled_fam(REPOGLANCE_FONT_SANS, 12.0, px(18.0), TextArea::Interface)
+                    .fg(t.text_placeholder)
                     .child("/"),
             )
-            .child(icon("git-branch", IconSize::Xs, theme.text_meta))
+            .child(icon("git-branch", IconSize::Sm, t.text_secondary))
             .child(
                 div()
                     .min_w(px(0.0))
                     .truncate()
-                    .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
+                    .scaled_fam(
+                        REPOGLANCE_FONT_MONO,
+                        TEXT_11_5,
+                        px(18.0),
+                        TextArea::Interface,
+                    )
                     .medium()
-                    .fg(theme.text_body)
+                    .fg(t.text_secondary)
                     .child(repo.current_branch.clone()),
             )
-            .child(icon("chevron-down", IconSize::Xs, theme.text_meta));
+            .child(icon("chevron-down", IconSize::Xs, t.text_secondary));
 
         // Center: section tabs with their live counts.
         let details = self.details_state(&repo.id);
@@ -311,15 +315,15 @@ impl VantageApp {
             .flex()
             .items_center()
             .gap(px(2.0))
-            .p(px(3.0))
-            .rounded(px(SEGMENT_TRACK_RADIUS))
-            .border_1()
-            .border_color(theme.divider)
-            .bg(theme.nav_active_bg)
             .flex_shrink_0()
+            .p(px(3.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(t.border_subtle)
+            .bg(t.sidebar)
             .child(self.render_workbench_tab(
                 WorkbenchTab::Changes,
-                "file-diff",
+                "file-text",
                 "Changes",
                 repo.uncommitted_files.len().to_string(),
                 tab == WorkbenchTab::Changes,
@@ -328,7 +332,7 @@ impl VantageApp {
             ))
             .child(self.render_workbench_tab(
                 WorkbenchTab::Commits,
-                "git-commit-horizontal",
+                "git-commit",
                 "Commits",
                 commits_count,
                 tab == WorkbenchTab::Commits,
@@ -354,7 +358,7 @@ impl VantageApp {
                 cx,
             ));
 
-        // Right: fetch / pull / push, terminal, overflow.
+        // Right: fetch / pull / push, terminal, github and the overflow menu.
         let running = self.repo_op(&repo.id);
         let busy = running.is_some();
         let can_fetch = !busy && repo.has_remote;
@@ -376,30 +380,35 @@ impl VantageApp {
             .id("workbench-fetch")
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .h(px(26.0))
-            .px(px(8.0))
-            .rounded(px(4.0))
-            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(px(9.0))
+            .rounded(px(SEGMENT_RADIUS))
+            .scaled_fam(
+                REPOGLANCE_FONT_SANS,
+                TEXT_12_5,
+                px(18.0),
+                TextArea::Interface,
+            )
             .medium()
-            .fg(theme.text_app)
+            .fg(t.text_primary)
             .when(running == Some(RepoOp::Fetch), |d| {
                 d.child(spinner(
                     format!("workbench-fetch-{}", repo.id),
                     "refresh-cw",
                     IconSize::Xs,
-                    theme.text_meta,
+                    t.text_secondary,
                 ))
                 .when(!compact, |d| d.child("Fetching…"))
             })
             .when(running != Some(RepoOp::Fetch), |d| {
-                d.child(icon("refresh-cw", IconSize::Xs, theme.text_meta))
+                d.child(icon("refresh-cw", IconSize::Xs, t.text_secondary))
                     .when(!compact, |d| d.child("Fetch"))
             });
         if can_fetch {
             fetch = fetch
                 .cursor_pointer()
-                .hover(move |s| s.bg(theme.nav_active_bg))
+                .hover(move |s| s.bg(t.hover))
                 .tooltip(label_tooltip(theme, "Fetch origin"))
                 .on_click(cx.listener(|this, _e, _w, cx| this.fetch_selected(cx)));
         } else {
@@ -412,10 +421,10 @@ impl VantageApp {
                 .tooltip(label_tooltip(theme, "Fetch origin"));
         }
 
-        let pull_color = if can_pull {
-            theme.accent_text
+        let pull_color = if behind > 0 {
+            t.accent_primary
         } else {
-            theme.text_dim
+            t.text_secondary
         };
         let pull_tip = if can_pull {
             format!("Pull {behind} commits from {upstream_label}")
@@ -433,32 +442,38 @@ impl VantageApp {
             .id("workbench-pull")
             .flex()
             .items_center()
-            .gap(px(3.0))
-            .h(px(26.0))
-            .px(px(6.0))
-            .rounded(px(4.0))
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(px(9.0))
+            .rounded(px(SEGMENT_RADIUS))
             .fg(pull_color)
+            .when(can_pull, |d| d.semibold())
             .when(running == Some(RepoOp::Pull), |d| {
                 d.child(spinner(
                     format!("workbench-pull-{}", repo.id),
                     "refresh-cw",
                     IconSize::Xs,
-                    theme.text_meta,
+                    t.text_secondary,
                 ))
             })
             .when(running != Some(RepoOp::Pull), |d| {
-                d.child(icon("arrow-down", IconSize::Xs, pull_color))
+                d.child(icon("arrow-down", IconSize::Sm, pull_color))
             })
             .child(
                 div()
-                    .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
+                    .scaled_fam(
+                        REPOGLANCE_FONT_MONO,
+                        TEXT_11_5,
+                        px(18.0),
+                        TextArea::Interface,
+                    )
                     .medium()
                     .child(behind.to_string()),
             );
         if can_pull {
             pull = pull
                 .cursor_pointer()
-                .hover(move |s| s.bg(theme.nav_active_bg))
+                .hover(move |s| s.bg(t.hover))
                 .tooltip(move |_window, cx| {
                     cx.new(|_| crate::ui::TextTooltip::new(theme, pull_tip.clone()))
                         .into()
@@ -471,10 +486,10 @@ impl VantageApp {
             });
         }
 
-        let push_color = if can_push {
-            theme.text_app
+        let push_color = if ahead > 0 {
+            t.diff_add_fg
         } else {
-            theme.text_dim
+            t.text_secondary
         };
         let push_tip = if can_push {
             format!("Push {ahead} commits to {upstream_label}")
@@ -489,32 +504,38 @@ impl VantageApp {
             .id("workbench-push")
             .flex()
             .items_center()
-            .gap(px(3.0))
-            .h(px(26.0))
-            .px(px(6.0))
-            .rounded(px(4.0))
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(px(9.0))
+            .rounded(px(SEGMENT_RADIUS))
             .fg(push_color)
+            .when(can_push, |d| d.semibold())
             .when(running == Some(RepoOp::Push), |d| {
                 d.child(spinner(
                     format!("workbench-push-{}", repo.id),
                     "refresh-cw",
                     IconSize::Xs,
-                    theme.text_meta,
+                    t.text_secondary,
                 ))
             })
             .when(running != Some(RepoOp::Push), |d| {
-                d.child(icon("arrow-up", IconSize::Xs, push_color))
+                d.child(icon("arrow-up", IconSize::Sm, push_color))
             })
             .child(
                 div()
-                    .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
+                    .scaled_fam(
+                        REPOGLANCE_FONT_MONO,
+                        TEXT_11_5,
+                        px(18.0),
+                        TextArea::Interface,
+                    )
                     .medium()
                     .child(ahead.to_string()),
             );
         if can_push {
             push = push
                 .cursor_pointer()
-                .hover(move |s| s.bg(theme.nav_active_bg))
+                .hover(move |s| s.bg(t.hover))
                 .tooltip(move |_window, cx| {
                     cx.new(|_| crate::ui::TextTooltip::new(theme, push_tip.clone()))
                         .into()
@@ -527,6 +548,22 @@ impl VantageApp {
             });
         }
 
+        let seg = div()
+            .flex()
+            .items_center()
+            .h(px(TOOLBAR_CONTROL_HEIGHT))
+            .px(px(2.0))
+            .flex_shrink_0()
+            .rounded(px(TOOL_RADIUS))
+            .border_1()
+            .border_color(t.border_default)
+            .bg(t.tile)
+            .child(fetch)
+            .child(segment_separator(t))
+            .child(pull)
+            .child(segment_separator(t))
+            .child(push);
+
         let terminal_path = repo.local_path.clone();
         let terminal =
             topbar_icon_button(&theme, "terminal", "workbench-terminal", "Open Terminal").on_click(
@@ -534,6 +571,17 @@ impl VantageApp {
                     this.open_in_terminal(terminal_path.clone(), cx)
                 }),
             );
+
+        let github_id = repo.id.clone();
+        let github = topbar_icon_button(
+            &theme,
+            "external-link",
+            "workbench-github",
+            "Open remote in browser",
+        )
+        .on_click(cx.listener(move |this, _e, _w, cx| {
+            this.open_repo_remote(&github_id, cx);
+        }));
 
         let menu_repo = repo.id.clone();
         let menu_name = repo.name.clone();
@@ -566,15 +614,14 @@ impl VantageApp {
             .relative()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .h(DESIGN_HEADER_HEIGHT)
+            .gap(px(10.0))
+            .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
             .pl(left_pad)
-            .pr(px(PAGE_PADDING))
-            .bg(theme.bg_app)
+            .pr(px(14.0))
+            .bg(t.toolbar)
             .border_b_1()
-            .border_color(theme.divider)
+            .border_color(t.border_default)
             // Painted first so every control above wins the pointer; empty
             // stretches of the toolbar drag the window like the app header.
             .child(
@@ -599,49 +646,15 @@ impl VantageApp {
                         }
                     })),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(back)
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h(px(16.0))
-                            .flex_shrink_0()
-                            .bg(theme.divider),
-                    )
-                    .child(crumb),
-            )
+            .child(back)
+            .child(crumb)
+            .child(div().flex_1().min_w(px(8.0)))
             .child(nav)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .p(px(2.0))
-                            .rounded(px(CONTROL_RADIUS))
-                            .border_1()
-                            .border_color(theme.divider)
-                            .bg(theme.panel)
-                            .child(fetch)
-                            .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.divider))
-                            .child(pull)
-                            .child(push),
-                    )
-                    .child(terminal)
-                    .child(more),
-            )
+            .child(div().flex_1().min_w(px(8.0)))
+            .child(seg)
+            .child(terminal)
+            .child(github)
+            .child(more)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -655,56 +668,63 @@ impl VantageApp {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let theme = self.theme;
-        div()
+        let t = self.theme.repoglance;
+        let chip = div()
             .id(SharedString::from(format!("workbench-tab-{}", label)))
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .h(px(26.0))
-            .px(px(9.0))
-            .rounded(px(SEGMENT_PILL_RADIUS))
-            .border_1()
-            .border_color(if active {
-                theme.divider
-            } else {
-                alpha(theme.divider, 0.0)
-            })
-            .when(active, move |d| d.bg(theme.panel).shadow_sm())
-            .when(!active, move |d| d.bg(alpha(theme.panel, 0.0)))
+            .px(px(10.0))
+            .rounded(px(SEGMENT_RADIUS))
             .cursor_pointer()
             .whitespace_nowrap()
-            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
+            .scaled_fam(
+                REPOGLANCE_FONT_SANS,
+                TEXT_12_5,
+                px(18.0),
+                TextArea::Interface,
+            )
             .medium()
             .fg(if active {
-                theme.text_app
+                t.tab_active_fg
             } else {
-                theme.text_body
+                t.text_secondary
             })
+            .when(active, |d| d.bg(t.tab_active_bg))
             .when(!active, move |d| {
-                d.hover(move |s| s.bg(alpha(theme.panel, 0.65)).fg(theme.text_app))
+                d.hover(move |s| s.bg(t.surface_subtle).fg(t.text_primary))
             })
             .on_click(cx.listener(move |this, _e, _w, cx| this.select_workbench_tab(tab, cx)))
             .child(icon(
                 icon_name,
                 IconSize::Xs,
                 if active {
-                    theme.text_app
+                    t.tab_active_fg
                 } else {
-                    theme.text_meta
+                    t.text_secondary
                 },
             ))
-            .when(!compact, |d| d.child(label))
-            .child(
+            .when(!compact, |d| d.child(label));
+        if active {
+            chip.child(
                 div()
-                    .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
-                    .fg(if active {
-                        theme.text_body
-                    } else {
-                        theme.text_meta
-                    })
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .bg(t.tab_active_badge)
+                    .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_11, px(16.0), TextArea::Interface)
+                    .fg(t.tab_active_badge_fg)
                     .child(count),
             )
+        } else {
+            chip.child(
+                div()
+                    .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_11, px(16.0), TextArea::Interface)
+                    .fg(t.text_placeholder)
+                    .child(count),
+            )
+        }
     }
 
     // ---- Changes tab -----------------------------------------------------
@@ -731,19 +751,31 @@ impl VantageApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = self.theme;
+        let t = self.theme.repoglance;
         let total = repo.uncommitted_files.len();
+        // The design is desktop-only: keep the 340px index on a roomy window
+        // and let it give way on narrow ones so the diff keeps usable width.
+        let viewport = f32::from(window.viewport_size().width);
+        let column_width = (viewport * 0.4).clamp(260.0, CHANGES_COLUMN_WIDTH);
 
-        let mut list = div().flex().flex_col().gap(px(16.0)).w_full().p(px(16.0));
+        let mut list = div().flex().flex_col().w_full();
         if total == 0 {
             list = list.child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
+                    .justify_center()
                     .gap(px(6.0))
-                    .py(px(32.0))
-                    .px(px(8.0))
+                    .mx(px(12.0))
+                    .mb(px(12.0))
+                    .px(px(12.0))
+                    .py(px(14.0))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(t.border_default)
+                    .rounded(px(8.0))
+                    .bg(t.composer)
                     .child(
                         div()
                             .flex()
@@ -752,20 +784,25 @@ impl VantageApp {
                             .w(px(36.0))
                             .h(px(36.0))
                             .rounded(px(10.0))
-                            .bg(alpha(theme.add_text, 0.10))
-                            .child(icon("circle-check-big", IconSize::Md, theme.status_green)),
+                            .bg(t.ok.bg)
+                            .child(icon("circle-check-big", IconSize::Md, t.ok.fg)),
                     )
                     .child(
                         div()
-                            .scaled_fam(FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
+                            .scaled_fam(
+                                REPOGLANCE_FONT_SANS,
+                                TEXT_12_5,
+                                px(20.0),
+                                TextArea::Interface,
+                            )
                             .medium()
-                            .fg(theme.text_app)
+                            .fg(t.text_primary)
                             .child("Working tree is clean"),
                     )
                     .child(
                         div()
-                            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-                            .fg(theme.text_meta)
+                            .scaled_fam(REPOGLANCE_FONT_SANS, 12.0, px(18.0), TextArea::Interface)
+                            .fg(t.text_placeholder)
                             .child(format!("on {}", repo.current_branch)),
                     ),
             );
@@ -779,17 +816,20 @@ impl VantageApp {
             .debug_selector(|| "workbench-changes".to_string())
             .flex()
             .flex_col()
-            .w(px(CHANGES_COLUMN_WIDTH))
+            .w(px(column_width))
             .flex_shrink_0()
-            .bg(theme.bg_app)
+            .bg(t.sidebar)
             .border_r_1()
-            .border_color(theme.divider)
+            .border_color(t.border_default)
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.0))
                     .id("workbench-file-list")
                     .overflow_y_scroll()
+                    .px(px(8.0))
+                    .pt(px(12.0))
+                    .pb(px(8.0))
                     .child(list),
             )
             .child(self.render_commit_composer(repo, window, cx))
@@ -801,7 +841,7 @@ impl VantageApp {
         staged: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = self.theme;
+        let t = self.theme.repoglance;
         let files: Vec<ChangedFile> = repo
             .uncommitted_files
             .iter()
@@ -811,16 +851,12 @@ impl VantageApp {
         let count = files.len();
         let all_staged = !repo.uncommitted_files.is_empty()
             && repo.uncommitted_files.iter().all(|file| file.staged);
-        let title = if staged {
-            format!("Staged ({count})")
-        } else {
-            format!("Unstaged ({count})")
-        };
+        let title = if staged { "Staged" } else { "Unstaged" };
         // One control moves every file; it is shown on the group it would act on.
         let action = if staged {
-            all_staged.then_some("unstage all")
+            all_staged.then_some("Unstage all")
         } else {
-            (!all_staged).then_some("stage all")
+            (!all_staged).then_some("Stage all")
         };
         let repo_id = repo.id.clone();
 
@@ -829,20 +865,41 @@ impl VantageApp {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .px(px(2.0))
-            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-            .semibold()
-            .fg(theme.text_body)
-            .child(title.to_uppercase());
+            .px(px(4.0))
+            .pb(px(6.0))
+            .text_size(px(TEXT_11))
+            .font_weight(W_SEMIBOLD)
+            .text_color(t.text_secondary)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(title.to_uppercase())
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .bg(t.surface_subtle)
+                            .text_size(px(TEXT_10_5))
+                            .font_weight(W_MEDIUM)
+                            .text_color(t.chip_text)
+                            .child(count.to_string()),
+                    ),
+            );
         if let Some(label) = action {
             header = header.child(
                 div()
                     .id(SharedString::from(format!("workbench-stage-all-{staged}")))
                     .cursor_pointer()
-                    .font_weight(crate::theme::W_REGULAR)
-                    .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-                    .fg(theme.text_body)
-                    .hover(move |s| s.fg(theme.text_app).underline())
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .fg(t.text_accent)
+                    .hover(move |s| s.bg(t.row_selected))
                     .child(label)
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.toggle_all_staged(&repo_id, cx);
@@ -850,14 +907,28 @@ impl VantageApp {
             );
         }
 
-        let mut section = div().flex().flex_col().gap(px(4.0)).w_full().child(header);
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .w_full()
+            .mb(px(14.0))
+            .child(header);
         if count == 0 {
             section = section.child(
                 div()
-                    .px(px(2.0))
-                    .py(px(2.0))
-                    .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-                    .fg(theme.text_meta)
+                    .mx(px(12.0))
+                    .mb(px(12.0))
+                    .px(px(12.0))
+                    .py(px(14.0))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(t.border_default)
+                    .rounded(px(8.0))
+                    .bg(t.composer)
+                    .text_size(px(TEXT_12_5))
+                    .font_weight(W_MEDIUM)
+                    .text_color(t.text_placeholder)
                     .child(if staged {
                         "Nothing staged yet"
                     } else {
@@ -878,15 +949,11 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
+        let t = theme.repoglance;
         let selected = self.expanded_file.as_deref() == Some(file.path.as_str());
-        let status_color = match file.status {
-            FileChangeStatus::Modified => theme.accent,
-            FileChangeStatus::Added => theme.status_green,
-            FileChangeStatus::Deleted => theme.status_red,
-            FileChangeStatus::Untracked => theme.text_body,
-            FileChangeStatus::Conflicted => theme.status_amber,
-        };
-        let (_, name) = split_path(&file.path);
+        let pair = file_pair(&t, file.status);
+        let (directory, name) = split_path(&file.path);
+        let tail_dir = tail_directory(&directory);
 
         let repo_id = repo.id.clone();
         let file_path = file.path.clone();
@@ -900,29 +967,22 @@ impl VantageApp {
         div()
             .id(SharedString::from(format!("workbench-file-row-{}", row_id)))
             .debug_selector(move || format!("workbench-file-{debug_path}"))
+            .relative()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .w_full()
-            .min_h(px(34.0))
-            .pl(px(2.0))
-            .pr(px(8.0))
-            .py(px(1.0))
-            .rounded(px(CONTROL_RADIUS))
-            .border_1()
-            .border_color(if selected {
-                theme.primary_bg
-            } else {
-                alpha(theme.divider, 0.0)
-            })
+            .gap(px(8.0))
+            .h(px(FILE_ROW_HEIGHT))
+            .mx(px(4.0))
+            .pl(px(12.0))
+            .pr(px(12.0))
+            .rounded(px(6.0))
+            .overflow_hidden()
             .bg(if selected {
-                theme.panel
+                t.row_selected
             } else {
-                alpha(theme.panel, 0.0)
+                alpha(t.tile, 0.0)
             })
-            .when(!selected, move |d| {
-                d.hover(move |s| s.bg(theme.panel).border_color(theme.divider))
-            })
+            .when(!selected, move |d| d.hover(move |s| s.bg(t.row_hover)))
             .cursor_pointer()
             .tooltip(move |_window, cx| {
                 cx.new(|_| crate::ui::TextTooltip::new(theme, tooltip_path.clone()))
@@ -935,8 +995,25 @@ impl VantageApp {
                 }
                 cx.notify();
             }))
+            .when(selected, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(px(2.0))
+                        .bg(t.accent_primary),
+                )
+            })
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(FILE_CHECKBOX_SIZE))
+                    .h(px(FILE_ROW_HEIGHT))
+                    .flex_shrink_0()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, _w, cx| {
@@ -944,52 +1021,78 @@ impl VantageApp {
                             this.toggle_file_stage(&repo_id, &file_path, cx);
                         }),
                     )
-                    .child(
-                        checkbox(&theme, file.staged)
-                            .id(SharedString::from(format!("wb-stage-{}", file.path))),
-                    ),
+                    .child(workbench_checkbox(&theme, file.staged)),
             )
+            .child(status_badge(pair, file.status))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .flex_shrink_0()
-                    .rounded(px(4.0))
-                    .bg(alpha(status_color, 0.12))
-                    .scaled_fam(FONT_MONO, TEXT_XS, px(16.0), TextArea::Interface)
-                    .medium()
-                    .fg(status_color)
-                    .child(file_status_code(file.status)),
-            )
-            .child(
-                div()
+                    .gap(px(6.0))
                     .flex_1()
                     .min_w(px(0.0))
-                    .truncate()
-                    .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
-                    .when(selected, |d| d.medium())
-                    .fg(theme.text_app)
-                    .child(name),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .scaled_fam(
+                                REPOGLANCE_FONT_SANS,
+                                TEXT_12_5,
+                                px(18.0),
+                                TextArea::Interface,
+                            )
+                            .medium()
+                            .fg(t.text_primary)
+                            .child(name),
+                    )
+                    .when(!tail_dir.is_empty(), move |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .truncate()
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_MONO,
+                                    TEXT_11_5,
+                                    px(16.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child(tail_dir.clone()),
+                        )
+                    }),
             )
             .child(
                 div()
+                    .ml(px(2.0))
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .flex_shrink_0()
-                    .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
+                    .scaled_fam(
+                        REPOGLANCE_FONT_MONO,
+                        TEXT_11_5,
+                        px(16.0),
+                        TextArea::Interface,
+                    )
+                    .medium()
                     .child(
                         div()
-                            .fg(theme.add_text)
+                            .fg(if file.additions == 0 {
+                                theme.text_dim
+                            } else {
+                                t.diff_add_fg
+                            })
                             .child(format!("+{}", file.additions)),
                     )
                     .child(
                         div()
-                            .fg(theme.del_text)
-                            .child(format!("-{}", file.deletions)),
+                            .fg(if file.deletions == 0 {
+                                theme.text_dim
+                            } else {
+                                t.diff_del_fg
+                            })
+                            .child(format!("−{}", file.deletions)),
                     ),
             )
     }
@@ -1002,6 +1105,7 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
+        let t = theme.repoglance;
         let staged = self.ticked_count(repo);
         let running = self.repo_op(&repo.id);
         let busy = running.is_some();
@@ -1009,6 +1113,7 @@ impl VantageApp {
         let message_ready = !self.composer().message.value.trim().is_empty();
         let amending = self.composer().amending;
         let can_commit = !busy && message_ready && (amending || staged > 0);
+        let dirty = !repo.uncommitted_files.is_empty();
 
         let label = if committing {
             if amending {
@@ -1033,65 +1138,144 @@ impl VantageApp {
             format!("Commit {staged} staged files")
         };
 
+        let commit_shadow = BoxShadow {
+            color: alpha(t.accent_primary, 0.28).into(),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        };
         let mut button = div()
             .id("workbench-commit")
             .flex()
             .items_center()
             .justify_center()
             .gap(px(6.0))
-            .w_full()
-            .h(px(36.0))
-            .rounded(px(CONTROL_RADIUS))
+            .h(px(32.0))
+            .px(px(16.0))
+            .rounded(px(7.0))
+            .border_1()
             .flex_shrink_0()
-            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-            .medium();
+            .scaled_fam(
+                REPOGLANCE_FONT_SANS,
+                TEXT_12_5,
+                px(18.0),
+                TextArea::Interface,
+            )
+            .semibold();
         if committing {
             button = button
-                .bg(theme.primary_bg)
-                .fg(theme.primary_text)
+                .bg(t.accent_primary)
+                .border_color(t.accent_primary)
+                .text_color(t.on_accent)
                 .child(spinner(
                     format!("workbench-commit-{}", repo.id),
                     "refresh-cw",
                     IconSize::Xs,
-                    theme.primary_text,
-                ))
-                .child(label);
+                    t.on_accent,
+                ));
         } else if can_commit {
             button = button
-                .bg(theme.primary_bg)
-                .fg(theme.primary_text)
+                .bg(t.accent_primary)
+                .border_color(t.accent_primary)
+                .text_color(t.on_accent)
+                .shadow(vec![commit_shadow])
                 .cursor_pointer()
-                .hover(move |s| s.bg(theme.primary_bg_hover))
-                .on_click(cx.listener(|this, _e, _w, cx| this.commit_selected(cx)))
-                .child(label);
+                .hover(move |s| s.bg(t.accent_hover).border_color(t.accent_hover))
+                .on_click(cx.listener(|this, _e, _w, cx| this.commit_selected(cx)));
         } else {
             button = button
-                .bg(theme.disabled_bg)
-                .fg(theme.disabled_text)
-                .child(label);
+                .bg(t.surface_subtle)
+                .border_color(t.border_default)
+                .text_color(t.text_placeholder);
         }
+        button = button.child(label);
 
         let cancel_amend = div()
             .id("workbench-cancel-amend")
             .flex()
             .items_center()
-            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
+            .scaled_fam(REPOGLANCE_FONT_SANS, 12.0, px(18.0), TextArea::Interface)
             .medium()
-            .fg(theme.text_meta)
+            .fg(t.text_muted)
             .cursor_pointer()
-            .hover(move |s| s.fg(theme.status_red).underline())
+            .hover(move |s| s.fg(t.diverged.fg).underline())
             .child("Cancel")
             .on_click(cx.listener(|this, _e, _w, cx| this.cancel_amend(cx)));
+
+        let hint: AnyElement = if !dirty && !amending {
+            div()
+                .scaled_fam(
+                    REPOGLANCE_FONT_SANS,
+                    TEXT_11_5,
+                    px(18.0),
+                    TextArea::Interface,
+                )
+                .fg(t.text_secondary)
+                .child("Working tree clean")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(keycap("⌘", t))
+                .child(keycap("↩", t))
+                .child(
+                    div()
+                        .ml(px(2.0))
+                        .scaled_fam(
+                            REPOGLANCE_FONT_SANS,
+                            TEXT_11_5,
+                            px(18.0),
+                            TextArea::Interface,
+                        )
+                        .fg(t.text_placeholder)
+                        .child("to commit"),
+                )
+                .into_any_element()
+        };
+        let summary_placeholder = if dirty {
+            "Commit summary"
+        } else {
+            "Nothing to commit"
+        };
+
+        let summary_focused = self.field_focus(FieldId::CommitMessage).is_focused(window);
+        let body_focused = self.field_focus(FieldId::CommitBody).is_focused(window);
+        let summary_field = composer_field_style(
+            self.text_field(
+                FieldId::CommitMessage,
+                summary_placeholder,
+                FieldVariant::Row,
+                window,
+                cx,
+            )
+            .h(px(34.0)),
+            summary_focused,
+            t,
+        );
+        let body_field = composer_field_style(
+            self.text_field(
+                FieldId::CommitBody,
+                "Optional description",
+                FieldVariant::Row,
+                window,
+                cx,
+            )
+            .h(px(58.0)),
+            body_focused,
+            t,
+        );
 
         div()
             .flex()
             .flex_col()
             .gap(px(8.0))
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(12.0))
             .border_t_1()
-            .border_color(theme.divider)
-            .bg(theme.panel)
+            .border_color(t.border_default)
+            .bg(t.composer)
             .when(amending, |d| {
                 d.child(
                     div()
@@ -1101,35 +1285,37 @@ impl VantageApp {
                         .gap(px(8.0))
                         .child(
                             div()
-                                .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    12.0,
+                                    px(18.0),
+                                    TextArea::Interface,
+                                )
                                 .medium()
-                                .fg(theme.accent_text)
+                                .fg(t.text_accent)
                                 .child("Amending the last commit"),
                         )
                         .child(cancel_amend),
                 )
             })
-            .child(div().w_full().child(self.text_field(
-                FieldId::CommitMessage,
-                "Commit summary",
-                FieldVariant::Row,
-                window,
-                cx,
-            )))
-            .child(div().w_full().child(self.text_field(
-                FieldId::CommitBody,
-                "Optional description",
-                FieldVariant::Row,
-                window,
-                cx,
-            )))
-            .child(button)
+            .child(div().w_full().child(summary_field))
+            .child(div().w_full().child(body_field))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(hint)
+                    .child(button),
+            )
     }
 
     // ---- diff canvas -----------------------------------------------------
 
     fn render_diff_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
+        let t = theme.repoglance;
         let selected = self.expanded_file.as_deref().and_then(|path| {
             repo.uncommitted_files
                 .iter()
@@ -1138,52 +1324,16 @@ impl VantageApp {
         });
 
         let Some(file) = selected else {
-            return div()
-                .debug_selector(|| "workbench-empty-canvas".to_string())
-                .flex()
-                .flex_col()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .gap(px(10.0))
-                .bg(theme.panel)
-                .p(px(24.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(56.0))
-                        .h(px(56.0))
-                        .rounded(px(16.0))
-                        .border_1()
-                        .border_color(theme.divider)
-                        .bg(theme.bg_app)
-                        .child(icon("file-diff", IconSize::Xl, theme.text_dim)),
-                )
-                .child(
-                    div()
-                        .scaled_fam(FONT_SANS, TEXT_17, px(24.0), TextArea::Interface)
-                        .medium()
-                        .fg(theme.text_body)
-                        .child("Select a file to view diff"),
-                )
-                .child(
-                    div()
-                        .scaled_fam(FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
-                        .fg(theme.text_meta)
-                        .child("Its patch appears here, line by line."),
-                )
-                .into_any_element();
+            return self.render_empty_canvas(repo, cx);
         };
 
         let staged = file.staged;
+        let pair = file_pair(&t, file.status);
+        let (directory, name) = split_path(&file.path);
         let full_path = crate::app::expand_home(&repo.local_path).join(&file.path);
         let editor_path = full_path.to_string_lossy().to_string();
 
-        // Toolbar: path, copy, open in editor, line counts, stage toggle, menu.
+        // Toolbar: badge, path, copy, open in editor, line counts, stage, menu.
         let copy_path = file.path.clone();
         let copy = toolbar_icon_button(&theme, "copy", "workbench-copy-path", "Copy path")
             .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -1207,22 +1357,27 @@ impl VantageApp {
             .id("workbench-stage-toggle")
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .h(px(28.0))
-            .px(px(8.0))
+            .px(px(10.0))
             .rounded(px(CONTROL_RADIUS))
             .border_1()
-            .border_color(theme.divider)
-            .bg(theme.panel)
+            .border_color(t.border_default)
+            .bg(t.tile)
             .cursor_pointer()
-            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
+            .scaled_fam(
+                REPOGLANCE_FONT_SANS,
+                TEXT_12_5,
+                px(18.0),
+                TextArea::Interface,
+            )
             .medium()
             .fg(if staged {
-                theme.accent_text
+                t.text_accent
             } else {
-                theme.text_body
+                t.text_secondary
             })
-            .hover(move |s| s.bg(theme.nav_active_bg))
+            .hover(move |s| s.bg(t.hover))
             .tooltip(label_tooltip(
                 theme,
                 if staged { "Unstage file" } else { "Stage file" },
@@ -1234,12 +1389,12 @@ impl VantageApp {
                 if staged { "circle-check-big" } else { "plus" },
                 IconSize::Xs,
                 if staged {
-                    theme.accent_text
+                    t.accent_primary
                 } else {
-                    theme.text_meta
+                    t.text_secondary
                 },
             ))
-            .child(if staged { "Staged" } else { "Stage" });
+            .child(if staged { "Unstage" } else { "Stage" });
 
         let menu_repo = repo.id.clone();
         let menu_path = file.path.clone();
@@ -1265,61 +1420,82 @@ impl VantageApp {
         let toolbar = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .h(px(DIFF_TOOLBAR_HEIGHT))
             .flex_shrink_0()
-            .px(px(16.0))
-            .bg(theme.bg_app)
+            .pl(px(20.0))
+            .pr(px(12.0))
+            .bg(t.toolbar)
             .border_b_1()
-            .border_color(theme.divider)
+            .border_color(t.border_default)
+            .child(status_badge(pair, file.status))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
                     .min_w(px(0.0))
+                    .scaled_fam(
+                        REPOGLANCE_FONT_MONO,
+                        TEXT_12_5,
+                        px(18.0),
+                        TextArea::Interface,
+                    )
+                    .when(!directory.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .fg(t.text_muted)
+                                .child(format!("{directory}/")),
+                        )
+                    })
                     .child(
                         div()
                             .min_w(px(0.0))
                             .truncate()
-                            .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
-                            .medium()
-                            .fg(theme.text_app)
-                            .child(file.path.clone()),
-                    )
-                    .child(copy)
-                    .child(editor)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .ml(px(4.0))
-                            .flex_shrink_0()
-                            .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
-                            .medium()
-                            .child(
-                                div()
-                                    .fg(theme.add_text)
-                                    .child(format!("+{}", file.additions)),
-                            )
-                            .child(
-                                div()
-                                    .fg(theme.del_text)
-                                    .child(format!("-{}", file.deletions)),
-                            ),
+                            .semibold()
+                            .fg(t.text_primary)
+                            .child(name),
                     ),
             )
+            .child(copy)
+            .child(editor)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .flex_shrink_0()
-                    .child(stage_chip)
-                    .child(file_menu),
-            );
+                    .scaled_fam(
+                        REPOGLANCE_FONT_MONO,
+                        TEXT_11_5,
+                        px(18.0),
+                        TextArea::Interface,
+                    )
+                    .medium()
+                    .child(
+                        div()
+                            .fg(if file.additions == 0 {
+                                theme.text_dim
+                            } else {
+                                t.diff_add_fg
+                            })
+                            .child(format!("+{}", file.additions)),
+                    )
+                    .child(
+                        div()
+                            .fg(if file.deletions == 0 {
+                                theme.text_dim
+                            } else {
+                                t.diff_del_fg
+                            })
+                            .child(format!("−{}", file.deletions)),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(stage_chip)
+            .child(file_menu);
 
         div()
             .debug_selector(|| "workbench-canvas".to_string())
@@ -1328,7 +1504,7 @@ impl VantageApp {
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .bg(theme.panel)
+            .bg(t.canvas)
             .child(toolbar)
             .child(
                 div()
@@ -1337,7 +1513,131 @@ impl VantageApp {
                     .id("workbench-diff-scroll")
                     .overflow_y_scroll()
                     .overflow_x_scroll()
-                    .child(self.render_preview_body(repo, &file, &full_path)),
+                    .pt(px(16.0))
+                    .px(px(20.0))
+                    .pb(px(28.0))
+                    .child(
+                        div()
+                            .id("workbench-diff-card")
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .rounded(px(LIST_RADIUS))
+                            .border_1()
+                            .border_color(t.border_default)
+                            .bg(t.tile)
+                            .overflow_x_scroll()
+                            .child(self.render_preview_body(repo, &file, &full_path)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The no-file-selected state: the design's clean card, or a quieter
+    /// prompt when the working tree still has files to pick from.
+    fn render_empty_canvas(&self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.repoglance;
+        let clean = repo.uncommitted_files.is_empty();
+        let branch = if repo.is_detached {
+            "detached HEAD".to_string()
+        } else if repo.current_branch.trim().is_empty() {
+            "no branch".to_string()
+        } else {
+            repo.current_branch.clone()
+        };
+
+        let disc = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(52.0))
+            .h(px(52.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(t.border_subtle)
+            .bg(t.sidebar)
+            .child(crate::icons::icon(
+                if clean {
+                    "circle-check-big"
+                } else {
+                    "file-diff"
+                },
+                22.0,
+                if clean { t.ok.fg } else { t.text_secondary },
+            ));
+
+        let history_shadow = BoxShadow {
+            color: alpha(t.text_primary, 0.05).into(),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        };
+
+        div()
+            .debug_selector(|| "workbench-empty-canvas".to_string())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .bg(t.canvas)
+            .p(px(40.0))
+            .text_center()
+            .child(disc)
+            .child(
+                div()
+                    .mt(px(14.0))
+                    .scaled_fam(REPOGLANCE_FONT_SANS, 16.0, px(24.0), TextArea::Interface)
+                    .semibold()
+                    .fg(t.text_primary)
+                    .child(if clean {
+                        "Working tree clean"
+                    } else {
+                        "Select a file to view diff"
+                    }),
+            )
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .max_w(px(360.0))
+                    .scaled_fam(REPOGLANCE_FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
+                    .fg(t.text_secondary)
+                    .child(if clean {
+                        format!("Nothing to commit on {branch}.")
+                    } else {
+                        "Its patch appears here, line by line.".to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .id("workbench-view-history")
+                    .mt(px(16.0))
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(t.border_default)
+                    .bg(t.tile)
+                    .shadow(vec![history_shadow])
+                    .cursor_pointer()
+                    .scaled_fam(
+                        REPOGLANCE_FONT_SANS,
+                        TEXT_12_5,
+                        px(18.0),
+                        TextArea::Interface,
+                    )
+                    .medium()
+                    .fg(t.text_primary)
+                    .hover(move |s| s.bg(t.composer).border_color(t.border_hover))
+                    .child("View history")
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        this.select_workbench_tab(WorkbenchTab::Commits, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1351,6 +1651,7 @@ impl VantageApp {
         full_path: &std::path::Path,
     ) -> AnyElement {
         let theme = self.theme;
+        let t = theme.repoglance;
 
         if is_image_path(&file.path) {
             return div()
@@ -1369,8 +1670,8 @@ impl VantageApp {
                         .p(px(12.0))
                         .rounded(px(LIST_RADIUS))
                         .border_1()
-                        .border_color(theme.divider)
-                        .bg(theme.bg_app)
+                        .border_color(t.border_subtle)
+                        .bg(t.composer)
                         .child(
                             gpui::img(full_path.to_path_buf())
                                 .max_h(px(360.0))
@@ -1380,8 +1681,8 @@ impl VantageApp {
                 )
                 .child(
                     div()
-                        .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-                        .fg(theme.text_meta)
+                        .scaled_fam(REPOGLANCE_FONT_SANS, 12.0, px(18.0), TextArea::Interface)
+                        .fg(t.text_muted)
                         .child("Image changes have no line diff."),
                 )
                 .into_any_element();
@@ -1412,12 +1713,12 @@ impl VantageApp {
                     "workbench-preview-loading",
                     "refresh-cw",
                     IconSize::Xs,
-                    theme.text_meta,
+                    t.text_muted,
                 ))
                 .child(
                     div()
-                        .scaled_fam(FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
-                        .fg(theme.text_meta)
+                        .scaled_fam(REPOGLANCE_FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
+                        .fg(t.text_muted)
                         .child("Loading preview…"),
                 )
                 .into_any_element();
@@ -1446,7 +1747,7 @@ impl VantageApp {
     // ---- Commits / Branches / Pull Requests ------------------------------
 
     fn render_commits_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
+        let t = self.theme.repoglance;
         match self.details_state(&repo.id) {
             DetailsState::Loading => {
                 return self
@@ -1470,93 +1771,52 @@ impl VantageApp {
             DetailsState::Ready => {}
         }
 
-        let mut list = div()
+        let local: Vec<&CommitEntry> = repo
+            .recent_commits
+            .iter()
+            .filter(|commit| repo.commit_is_local_only(commit))
+            .collect();
+        let pushed: Vec<&CommitEntry> = repo
+            .recent_commits
+            .iter()
+            .filter(|commit| !repo.commit_is_local_only(commit))
+            .collect();
+
+        let busy = self.repo_op(&repo.id).is_some();
+        let can_push = !busy
+            && repo.push_blocked_reason().is_none()
+            && repo.has_remote
+            && (repo.ahead_count > 0 || !repo.has_upstream);
+
+        let mut groups = div()
             .flex()
             .flex_col()
             .w_full()
-            .border_1()
-            .border_color(theme.divider)
-            .rounded(px(LIST_RADIUS))
-            .overflow_hidden()
-            .bg(theme.panel);
+            .max_w(px(920.0))
+            .mx_auto()
+            .gap(px(22.0));
 
-        for (index, commit) in repo.recent_commits.iter().enumerate() {
-            let short_sha: String = commit.sha.chars().take(7).collect();
-            let menu_repo = repo.id.clone();
-            let menu_short = commit.sha.clone();
-            let menu_subject = commit.message.clone();
-            let menu_body = commit.body.clone();
-            let is_tip = index == 0 && repo.commit_is_local_only(commit);
-
-            list = list.child(
+        if !local.is_empty() {
+            let push_count = repo.ahead_count.max(local.len() as i32).max(0);
+            let action = can_push.then(|| {
                 div()
-                    .id(SharedString::from(format!(
-                        "workbench-commit-{}",
-                        commit.sha
-                    )))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .w_full()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .bg(theme.panel)
-                    .when(index > 0, |d| d.border_t_1().border_color(theme.row_border))
-                    .hover(move |s| s.bg(theme.row_hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
-                            this.open_commit_menu(
-                                &menu_repo,
-                                &menu_short,
-                                &menu_subject,
-                                &menu_body,
-                                is_tip,
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .items_center()
-                            .gap(px(12.0))
-                            .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(CONTROL_RADIUS))
-                                    .bg(theme.nav_active_bg)
-                                    .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Interface)
-                                    .medium()
-                                    .fg(theme.text_app)
-                                    .child(short_sha),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .scaled_fam(FONT_SANS, TEXT_SM, px(21.0), TextArea::Interface)
-                                    .medium()
-                                    .fg(theme.text_app)
-                                    .child(commit.message.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-                            .fg(theme.text_meta)
-                            .child(format!("{} · {}", commit.author, commit.relative_time)),
-                    ),
-            );
+                    .id("workbench-commits-push")
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .fg(t.text_accent)
+                    .hover(move |s| s.bg(t.row_selected))
+                    .child(format!("Push {push_count}"))
+                    .on_click(cx.listener(|this, _e, _w, cx| this.push_selected(cx)))
+                    .into_any_element()
+            });
+            groups = groups.child(self.render_commit_group(repo, "Not pushed", &local, action, cx));
+        }
+        if !pushed.is_empty() {
+            groups = groups.child(self.render_commit_group(repo, "History", &pushed, None, cx));
         }
 
         div()
@@ -1568,19 +1828,181 @@ impl VantageApp {
             .min_w(px(0.0))
             .id("workbench-commits-scroll")
             .overflow_y_scroll()
-            .bg(theme.panel)
-            .p(px(24.0))
-            .child(panel_header(
-                &theme,
-                "Commit History",
-                Some(format!("on {}", repo.current_branch)),
-            ))
-            .child(list)
+            .bg(t.win)
+            .pt(px(20.0))
+            .px(px(24.0))
+            .pb(px(32.0))
+            .child(groups)
             .into_any_element()
+    }
+
+    fn render_commit_group(
+        &mut self,
+        repo: &Repository,
+        title: &'static str,
+        commits: &[&CommitEntry],
+        action: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child(title)
+                    .child(
+                        div()
+                            .ml(px(4.0))
+                            .opacity(0.8)
+                            .child(commits.len().to_string()),
+                    ),
+            );
+        if let Some(action) = action {
+            header = header.child(action);
+        }
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .border_1()
+            .border_color(t.border_default)
+            .rounded(px(12.0))
+            .bg(t.tile)
+            .overflow_hidden();
+
+        for (index, commit) in commits.iter().enumerate() {
+            let short_sha: String = commit.sha.chars().take(7).collect();
+            let menu_repo = repo.id.clone();
+            let menu_short = commit.sha.clone();
+            let menu_subject = commit.message.clone();
+            let menu_body = commit.body.clone();
+            let is_local = repo.commit_is_local_only(commit);
+            // Amend only ever targets HEAD: the newest commit overall, which
+            // is not necessarily the first row of this group.
+            let is_tip = is_local
+                && repo
+                    .recent_commits
+                    .first()
+                    .is_some_and(|first| first.full_sha == commit.full_sha);
+            let avatar = crate::ui::avatar(
+                &theme,
+                &commit.author,
+                &commit.author_email,
+                self.avatar_for(&commit.author_email),
+                26.0,
+            );
+
+            let mut row = div()
+                .id(SharedString::from(format!(
+                    "workbench-commit-{}",
+                    commit.sha
+                )))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .min_h(px(56.0))
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .when(index > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                .hover(move |s| s.bg(t.row_hover))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
+                        this.open_commit_menu(
+                            &menu_repo,
+                            &menu_short,
+                            &menu_subject,
+                            &menu_body,
+                            is_tip,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            cx,
+                        );
+                    }),
+                )
+                .child(avatar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    TEXT_13,
+                                    px(20.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_primary)
+                                .child(commit.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    12.0,
+                                    px(18.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child(format!("{} · {}", commit.author, commit.relative_time)),
+                        ),
+                );
+
+            if is_local {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(t.ahead.bg)
+                        .text_color(t.ahead.fg)
+                        .text_size(px(TEXT_11_5))
+                        .font_weight(W_SEMIBOLD)
+                        .child("Local"),
+                );
+            }
+
+            card = card.child(
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .scaled_fam(REPOGLANCE_FONT_MONO, 11.0, px(16.0), TextArea::Interface)
+                        .fg(t.text_muted)
+                        .child(short_sha),
+                ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(header)
+            .child(card)
     }
 
     fn render_branches_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
+        let t = theme.repoglance;
         match self.details_state(&repo.id) {
             DetailsState::Loading => {
                 return self
@@ -1604,15 +2026,15 @@ impl VantageApp {
             DetailsState::Ready => {}
         }
 
-        let mut list = div()
+        let mut card = div()
             .flex()
             .flex_col()
             .w_full()
             .border_1()
-            .border_color(theme.divider)
-            .rounded(px(LIST_RADIUS))
-            .overflow_hidden()
-            .bg(theme.panel);
+            .border_color(t.border_default)
+            .rounded(px(12.0))
+            .bg(t.tile)
+            .overflow_hidden();
 
         for (index, branch) in repo.branches.iter().enumerate() {
             let display_name = branch
@@ -1621,7 +2043,8 @@ impl VantageApp {
                 .map(str::to_string)
                 .unwrap_or_else(|| branch.name.clone());
             let is_remote = branch.name.starts_with("remotes/");
-            let (sync_text, sync_color) = branch_sync(&theme, branch);
+            let meta = branch_meta(branch);
+            let counts = branch_counts(&t, branch);
 
             let menu_repo = repo.id.clone();
             let menu_name = branch.name.clone();
@@ -1635,14 +2058,13 @@ impl VantageApp {
                 )))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(16.0))
+                .gap(px(12.0))
+                .min_h(px(56.0))
                 .w_full()
-                .px(px(16.0))
-                .py(px(12.0))
-                .bg(theme.panel)
-                .when(index > 0, |d| d.border_t_1().border_color(theme.row_border))
-                .hover(move |s| s.bg(theme.row_hover_bg))
+                .px(px(14.0))
+                .py(px(8.0))
+                .when(index > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                .hover(move |s| s.bg(t.row_hover))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
@@ -1657,54 +2079,75 @@ impl VantageApp {
                         );
                     }),
                 )
+                .child(icon(
+                    "git-branch",
+                    IconSize::Md,
+                    if branch.is_current {
+                        t.accent_primary
+                    } else {
+                        t.text_secondary
+                    },
+                ))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(8.0))
+                        .flex_col()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(icon(
-                            "git-branch",
-                            IconSize::Sm,
-                            if branch.is_current {
-                                theme.accent_text
-                            } else {
-                                theme.text_meta
-                            },
-                        ))
+                        .gap(px(2.0))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
                                 .min_w(px(0.0))
-                                .truncate()
-                                .scaled_fam(FONT_MONO, TEXT_13, px(20.0), TextArea::Interface)
-                                .when(branch.is_current, |d| d.semibold())
-                                .fg(if branch.is_current {
-                                    theme.text_app
-                                } else {
-                                    theme.text_body
-                                })
-                                .child(display_name.clone()),
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .scaled_fam(
+                                            REPOGLANCE_FONT_MONO,
+                                            TEXT_13,
+                                            px(20.0),
+                                            TextArea::Interface,
+                                        )
+                                        .semibold()
+                                        .fg(if branch.is_current {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .child(display_name.clone()),
+                                )
+                                .when(branch.is_current, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(1.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.accent_primary)
+                                            .text_color(t.on_accent)
+                                            .text_size(px(11.0))
+                                            .font_weight(W_SEMIBOLD)
+                                            .child("Current"),
+                                    )
+                                }),
                         )
-                        .when(branch.is_current, |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-                                    .fg(theme.text_meta)
-                                    .child("(checked out)"),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .truncate()
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    12.0,
+                                    px(18.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child(meta),
+                        ),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-                        .fg(sync_color)
-                        .child(sync_text),
-                );
+                .child(counts);
 
             if !branch.is_current && !is_remote {
                 let switch_repo = repo.id.clone();
@@ -1720,7 +2163,7 @@ impl VantageApp {
                         this.switch_branch(&switch_repo, &switch_branch, cx);
                     }));
             }
-            list = list.child(row);
+            card = card.child(row);
         }
 
         div()
@@ -1732,60 +2175,95 @@ impl VantageApp {
             .min_w(px(0.0))
             .id("workbench-branches-scroll")
             .overflow_y_scroll()
-            .bg(theme.panel)
-            .p(px(24.0))
-            .child(panel_header(
-                &theme,
-                &format!("Local & Remote Branches ({})", repo.branches.len()),
-                None,
-            ))
-            .child(list)
+            .bg(t.win)
+            .pt(px(20.0))
+            .px(px(24.0))
+            .pb(px(32.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(920.0))
+                    .mx_auto()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .text_size(px(TEXT_11_5))
+                            .font_weight(W_SEMIBOLD)
+                            .text_color(t.text_secondary)
+                            .child("Local & remote branches")
+                            .child(
+                                div()
+                                    .ml(px(4.0))
+                                    .opacity(0.8)
+                                    .child(repo.branches.len().to_string()),
+                            ),
+                    )
+                    .child(card),
+            )
             .into_any_element()
     }
 
     /// Pull requests have no data source in Vantage yet: the tab is an honest
     /// empty state rather than invented rows.
     fn render_pull_requests_panel(&self) -> AnyElement {
-        let theme = self.theme;
+        let t = self.theme.repoglance;
         div()
             .debug_selector(|| "workbench-prs".to_string())
             .flex()
             .flex_col()
             .flex_1()
-            .items_center()
-            .justify_center()
             .min_h(px(0.0))
-            .gap(px(10.0))
-            .bg(theme.panel)
-            .p(px(32.0))
+            .min_w(px(0.0))
+            .id("workbench-prs-scroll")
+            .overflow_y_scroll()
+            .bg(t.win)
+            .pt(px(20.0))
+            .px(px(24.0))
+            .pb(px(32.0))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(56.0))
-                    .h(px(56.0))
-                    .rounded(px(16.0))
-                    .border_1()
-                    .border_color(theme.divider)
-                    .bg(theme.bg_app)
-                    .child(icon("git-pull-request", IconSize::Xl, theme.text_dim)),
-            )
-            .child(
-                div()
-                    .scaled_fam(FONT_SANS, TEXT_17, px(24.0), TextArea::Interface)
-                    .medium()
-                    .fg(theme.text_app)
-                    .child("Pull requests aren't available"),
-            )
-            .child(
-                div()
-                    .max_w(px(420.0))
-                    .text_center()
-                    .scaled_fam(FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
-                    .fg(theme.text_meta)
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(920.0))
+                    .mx_auto()
+                    .gap(px(8.0))
                     .child(
-                        "Vantage doesn't connect to a hosting provider yet, so this repository has no pull requests to list.",
+                        div()
+                            .flex()
+                            .items_center()
+                            .text_size(px(TEXT_11_5))
+                            .font_weight(W_SEMIBOLD)
+                            .text_color(t.text_secondary)
+                            .child("Open pull requests"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w_full()
+                            .px(px(16.0))
+                            .py(px(48.0))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(t.border_default)
+                            .rounded(px(CARD_RADIUS))
+                            .text_center()
+                            .scaled_fam(
+                                REPOGLANCE_FONT_SANS,
+                                13.5,
+                                px(20.0),
+                                TextArea::Interface,
+                            )
+                            .fg(t.text_muted)
+                            .child(
+                                "Vantage doesn't connect to a hosting provider yet, so this repository has no pull requests to list.",
+                            ),
                     ),
             )
             .into_any_element()
@@ -1799,22 +2277,25 @@ impl VantageApp {
         error: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let theme = self.theme;
+        let t = self.theme.repoglance;
         let title = title.into();
-        let mut notice = div()
+        let mut card = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
             .items_center()
             .justify_center()
-            .gap(px(8.0))
-            .bg(theme.panel)
-            .px(px(32.0))
-            .py(px(48.0));
+            .gap(px(10.0))
+            .w_full()
+            .max_w(px(560.0))
+            .px(px(16.0))
+            .py(px(48.0))
+            .border_1()
+            .border_dashed()
+            .border_color(t.border_default)
+            .rounded(px(CARD_RADIUS));
 
         if let Some(error) = error {
-            notice = notice
+            card = card
                 .child(
                     div()
                         .flex()
@@ -1823,25 +2304,23 @@ impl VantageApp {
                         .w(px(48.0))
                         .h(px(48.0))
                         .rounded(px(LIST_RADIUS))
-                        .border_1()
-                        .border_color(theme.error_border)
-                        .bg(theme.error_bg)
-                        .child(icon("alert-triangle", IconSize::Md, theme.error_text)),
+                        .bg(t.diverged.bg)
+                        .child(icon("alert-triangle", IconSize::Md, t.diverged.fg)),
                 )
                 .child(
                     div()
                         .text_center()
-                        .scaled_fam(FONT_SANS, TEXT_BASE, px(24.0), TextArea::Interface)
+                        .scaled_fam(REPOGLANCE_FONT_SANS, 14.0, px(20.0), TextArea::Interface)
                         .medium()
-                        .fg(theme.text_app)
+                        .fg(t.text_primary)
                         .child(title),
                 )
                 .child(
                     div()
                         .max_w(px(420.0))
                         .text_center()
-                        .scaled_fam(FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
-                        .fg(theme.text_meta)
+                        .scaled_fam(REPOGLANCE_FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
+                        .fg(t.text_muted)
                         .child(error.to_string()),
                 )
                 .child(
@@ -1853,30 +2332,39 @@ impl VantageApp {
                         .gap(px(6.0))
                         .h(px(32.0))
                         .px(px(12.0))
-                        .rounded(px(8.0))
+                        .rounded(px(CONTROL_RADIUS))
                         .border_1()
-                        .border_color(theme.divider)
-                        .bg(theme.panel)
+                        .border_color(t.border_default)
+                        .bg(t.tile)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(theme.nav_active_bg))
-                        .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
+                        .hover(move |s| s.bg(t.surface_subtle))
+                        .scaled_fam(REPOGLANCE_FONT_SANS, TEXT_13, px(18.0), TextArea::Interface)
                         .medium()
-                        .fg(theme.text_app)
+                        .fg(t.text_primary)
                         .on_click(cx.listener(|this, _e, _w, cx| this.retry_details(cx)))
-                        .child(icon("refresh-cw", IconSize::Xs, theme.text_meta))
+                        .child(icon("refresh-cw", IconSize::Xs, t.text_secondary))
                         .child("Retry"),
                 );
         } else {
-            notice = notice.child(
+            card = card.child(
                 div()
                     .text_center()
-                    .scaled_fam(FONT_SANS, TEXT_BASE, px(24.0), TextArea::Interface)
-                    .medium()
-                    .fg(theme.text_body)
+                    .scaled_fam(REPOGLANCE_FONT_SANS, 14.0, px(20.0), TextArea::Interface)
+                    .fg(t.text_muted)
                     .child(title),
             );
         }
-        notice
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .items_center()
+            .justify_center()
+            .bg(t.win)
+            .p(px(24.0))
+            .child(card)
     }
 }
 
@@ -1890,21 +2378,20 @@ fn topbar_icon_button(
     label: &'static str,
 ) -> Stateful<Div> {
     let theme = *theme;
+    let t = theme.repoglance;
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .w(px(28.0))
-        .h(px(28.0))
-        .rounded(px(CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme.divider)
-        .bg(theme.panel)
+        .w(px(30.0))
+        .h(px(30.0))
+        .rounded(px(7.0))
+        .flex_shrink_0()
         .cursor_pointer()
-        .hover(move |s| s.bg(theme.nav_active_bg))
+        .hover(move |s| s.bg(t.sidebar))
         .tooltip(label_tooltip(theme, label))
-        .child(icon(name, IconSize::Sm, theme.text_body))
+        .child(icon(name, IconSize::Sm, t.text_secondary))
 }
 
 /// Compact, borderless icon button used in the diff toolbar.
@@ -1915,75 +2402,185 @@ fn toolbar_icon_button(
     label: &'static str,
 ) -> Stateful<Div> {
     let theme = *theme;
+    let t = theme.repoglance;
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .w(px(24.0))
-        .h(px(24.0))
-        .rounded(px(CONTROL_RADIUS))
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .rounded(px(7.0))
         .cursor_pointer()
-        .hover(move |s| s.bg(theme.nav_active_bg))
+        .hover(move |s| s.bg(t.surface_subtle))
         .tooltip(label_tooltip(theme, label))
-        .child(icon(name, IconSize::Sm, theme.text_meta))
+        .child(icon(name, IconSize::Sm, t.text_secondary))
 }
 
-/// Panel heading: a 20 px semibold title with an optional quiet subtitle.
-fn panel_header(theme: &Theme, title: &str, subtitle: Option<String>) -> Div {
+/// The 1px rule the design draws between the grouped toolbar buttons.
+fn segment_separator(t: RepoglanceTokens) -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(16.0))
+        .flex_shrink_0()
+        .bg(t.border_subtle)
+}
+
+/// Small keycap for keyboard hints (`Esc`, `⌘`, `↩`).
+fn keycap(label: &'static str, t: RepoglanceTokens) -> Div {
     div()
         .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .pb(px(16.0))
-        .child(
-            div()
-                .scaled_fam(FONT_SANS, TEXT_LG, px(26.0), TextArea::Interface)
-                .semibold()
-                .fg(theme.text_app)
-                .child(title.to_string()),
+        .items_center()
+        .justify_center()
+        .px(px(4.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(t.border_default)
+        .bg(t.tile)
+        .scaled_fam(
+            REPOGLANCE_FONT_MONO,
+            TEXT_10_5,
+            px(14.0),
+            TextArea::Interface,
         )
-        .when_some(subtitle, |d, subtitle| {
-            d.child(
-                div()
-                    .scaled_fam(FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
-                    .fg(theme.text_meta)
-                    .child(subtitle),
-            )
+        .fg(t.text_secondary)
+        .child(label)
+}
+
+/// Chrome for the composer's text fields: a bordered input on the composer
+/// surface, a stronger border on hover and the review's blue focus ring.
+fn composer_field_style(field: Stateful<Div>, focused: bool, t: RepoglanceTokens) -> Stateful<Div> {
+    let field = field
+        .rounded(px(7.0))
+        .bg(t.input)
+        .border_1()
+        .border_color(if focused {
+            t.border_focus
+        } else {
+            t.border_default
         })
+        .hover(move |s| s.border_color(t.border_hover));
+    if focused {
+        let ring = BoxShadow {
+            color: alpha(t.border_focus, 0.14).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(3.0),
+        };
+        field.shadow(vec![ring])
+    } else {
+        field
+    }
+}
+
+/// The 14px file-row checkbox: a crisp 1.5px control border when unchecked and
+/// the accent fill with a check glyph when checked.
+fn workbench_checkbox(theme: &Theme, checked: bool) -> Div {
+    let t = theme.repoglance;
+    let base = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .w(px(FILE_CHECKBOX_SIZE))
+        .h(px(FILE_CHECKBOX_SIZE))
+        .rounded(px(4.0))
+        .border(px(1.5));
+    if checked {
+        base.bg(t.accent_primary)
+            .border_color(t.accent_primary)
+            .child(icon("check", IconSize::Xxs, t.on_accent))
+    } else {
+        base.bg(t.input).border_color(t.border_control)
+    }
+}
+
+/// The 18px file-status square: status colour pair, 10.5px bold monogram and a
+/// tinted border in the same hue.
+fn status_badge(pair: StatusPair, status: FileChangeStatus) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(FILE_BADGE_SIZE))
+        .h(px(FILE_BADGE_SIZE))
+        .flex_shrink_0()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(alpha(pair.fg, 0.45))
+        .bg(pair.bg)
+        .text_color(pair.fg)
+        .text_size(px(TEXT_10_5))
+        .font_weight(W_BOLD)
+        .child(file_status_code(status))
+}
+
+/// The quiet second line of a branch row: upstream and last movement.
+fn branch_meta(branch: &BranchInfo) -> String {
+    let time = branch.last_commit_time.trim();
+    match (branch.upstream.as_deref(), time.is_empty()) {
+        (Some(upstream), false) => format!("{upstream} · {time}"),
+        (Some(upstream), true) => upstream.to_string(),
+        (None, false) => format!("No upstream · {time}"),
+        (None, true) => "No upstream".to_string(),
+    }
+}
+
+/// The right-hand divergence counts, only when git actually reported them.
+fn branch_counts(t: &RepoglanceTokens, branch: &BranchInfo) -> Div {
+    let mut counts = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Interface)
+        .fg(t.text_muted);
+    if let Some(behind) = branch.behind {
+        counts = counts.child(format!("↓ {behind}"));
+    }
+    if let Some(ahead) = branch.ahead {
+        counts = counts.child(format!("↑ {ahead}"));
+    }
+    counts
 }
 
 /// One child row of the diff canvas.
 fn preview_notice(theme: &Theme, message: &str) -> AnyElement {
+    let t = theme.repoglance;
     div()
         .px(px(16.0))
         .py(px(12.0))
-        .scaled_fam(FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
-        .fg(theme.text_meta)
+        .scaled_fam(REPOGLANCE_FONT_SANS, TEXT_13, px(20.0), TextArea::Interface)
+        .fg(t.text_muted)
         .child(message.to_string())
         .into_any_element()
 }
 
 fn preview_truncated_notice(theme: &Theme) -> Div {
+    let t = theme.repoglance;
     div()
         .px(px(16.0))
         .py(px(8.0))
         .border_t_1()
-        .border_color(theme.divider)
-        .bg(theme.bg_app)
-        .scaled_fam(FONT_SANS, TEXT_XS, px(18.0), TextArea::Interface)
-        .fg(theme.text_meta)
+        .border_color(t.border_subtle)
+        .bg(t.toolbar)
+        .scaled_fam(REPOGLANCE_FONT_SANS, 12.0, px(18.0), TextArea::Interface)
+        .fg(t.text_muted)
         .child("Preview stops here — open the file for the rest.")
 }
 
 /// Unified diff body: hunk headers plus lines with dual gutters.
 fn diff_lines(theme: &Theme, lines: &[PreviewLine]) -> Div {
-    let mut body = div().flex().flex_col().w_full().min_w(px(0.0)).scaled_fam(
-        FONT_MONO,
-        TEXT_13,
-        px(20.0),
-        TextArea::Code,
-    );
+    let t = theme.repoglance;
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w(px(0.0))
+        .fg(t.text_primary)
+        .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(22.0), TextArea::Code);
     for line in lines {
         body = body.child(diff_line(theme, line));
     }
@@ -1991,33 +2588,46 @@ fn diff_lines(theme: &Theme, lines: &[PreviewLine]) -> Div {
 }
 
 fn diff_line(theme: &Theme, line: &PreviewLine) -> Div {
+    let t = theme.repoglance;
     if line.kind == PreviewKind::Hunk {
+        let (head, context) = split_hunk(&line.text);
         return div()
             .flex()
             .items_center()
+            .gap(px(10.0))
             .w_full()
-            .min_h(px(30.0))
-            .px(px(16.0))
-            .py(px(6.0))
-            .bg(theme.nav_active_bg)
+            .h(px(32.0))
+            .px(px(14.0))
+            .bg(alpha(t.accent_primary, 0.10))
             .border_b_1()
-            .border_color(theme.divider)
+            .border_color(t.border_subtle)
             .whitespace_nowrap()
             .child(
                 div()
-                    .flex_1()
-                    .scaled_fam(FONT_MONO, TEXT_XS, px(18.0), TextArea::Code)
+                    .flex_shrink_0()
+                    .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
                     .medium()
-                    .fg(theme.text_body)
-                    .child(line.text.clone()),
-            );
+                    .fg(t.accent_primary)
+                    .child(head),
+            )
+            .when_some(context, |d, context| {
+                d.child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
+                        .fg(t.text_secondary)
+                        .child(context),
+                )
+            });
     }
 
     let (background, foreground, sign) = match line.kind {
-        PreviewKind::Added => (Some(alpha(theme.diff_add, 0.10)), theme.diff_add, "+"),
-        PreviewKind::Removed => (Some(alpha(theme.diff_del, 0.10)), theme.diff_del, "-"),
-        _ => (None, theme.text_body, " "),
+        PreviewKind::Added => (Some(t.diff_add_bg), t.diff_add_fg, "+"),
+        PreviewKind::Removed => (Some(t.diff_del_bg), t.diff_del_fg, "−"),
+        _ => (None, t.text_secondary, ""),
     };
+    let tint = background.map(|_| alpha(foreground, 0.10));
     let row_height = f32::from(scaled_px(22.0, TextArea::Code));
 
     let mut row = div()
@@ -2028,28 +2638,33 @@ fn diff_line(theme: &Theme, line: &PreviewLine) -> Div {
         .whitespace_nowrap()
         .when_some(background, |d, background| d.bg(background));
     row = row
-        .child(diff_gutter(theme, line.old_line, row_height))
-        .child(diff_gutter(theme, line.new_line, row_height))
+        .child(diff_gutter(theme, line.old_line, row_height, tint))
+        .child(diff_gutter(theme, line.new_line, row_height, tint))
         .child(
             div()
-                .w(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(SIGN_WIDTH))
+                .h(px(row_height))
                 .flex_shrink_0()
-                .text_center()
+                .font_weight(W_SEMIBOLD)
                 .fg(foreground)
                 .child(sign),
         )
         .child(
             div()
                 .flex_1()
-                .pl(px(2.0))
-                .pr(px(16.0))
-                .fg(foreground)
+                .min_w(px(0.0))
+                .pr(px(28.0))
+                .fg(t.text_primary)
                 .child(line.text.clone()),
         );
     row
 }
 
-fn diff_gutter(theme: &Theme, number: Option<u32>, row_height: f32) -> Div {
+fn diff_gutter(theme: &Theme, number: Option<u32>, row_height: f32, tint: Option<Rgba>) -> Div {
+    let t = theme.repoglance;
     div()
         .flex()
         .items_center()
@@ -2057,26 +2672,44 @@ fn diff_gutter(theme: &Theme, number: Option<u32>, row_height: f32) -> Div {
         .w(px(GUTTER_WIDTH))
         .h(px(row_height))
         .flex_shrink_0()
-        .px(px(6.0))
-        .bg(alpha(theme.bg_app, 0.65))
-        .border_r_1()
-        .border_color(alpha(theme.divider, 0.8))
-        .scaled_fam(FONT_MONO, TEXT_XS, px(16.0), TextArea::Code)
-        .fg(theme.diff_meta)
+        .pr(px(10.0))
+        .when_some(tint, |d, tint| d.bg(tint))
+        .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(16.0), TextArea::Code)
+        .fg(t.text_muted)
         .child(number.map(|n| n.to_string()).unwrap_or_default())
 }
 
-/// The right-hand sync label for one branch row: arrow counts against the
-/// upstream when git reported them, "Synced" when there is nothing to move.
-fn branch_sync(theme: &Theme, branch: &BranchInfo) -> (String, Rgba) {
-    match (branch.upstream.as_deref(), branch.ahead, branch.behind) {
-        (Some(upstream), Some(0), Some(0)) => (format!("Synced · {upstream}"), theme.accent_text),
-        (Some(upstream), Some(ahead), Some(behind)) => (
-            format!("↑ {ahead} ↓ {behind} · {upstream}"),
-            theme.text_body,
-        ),
-        (Some(upstream), _, _) => (format!("{upstream} · unavailable"), theme.text_meta),
-        (None, _, _) => ("No upstream".to_string(), theme.text_meta),
+/// Split `@@ -a,b +c,d @@ context` into the header and its trailing context.
+fn split_hunk(text: &str) -> (String, Option<String>) {
+    if let Some(first) = text.find("@@") {
+        if let Some(closing) = text[first + 2..].find("@@") {
+            let end = first + 2 + closing + 2;
+            let head = text[..end].to_string();
+            let context = text[end..].trim();
+            return (head, (!context.is_empty()).then(|| context.to_string()));
+        }
+    }
+    (text.to_string(), None)
+}
+
+/// The file-status badge mapping: modified is amber, added green,
+/// deleted red, untracked neutral and a conflict red.
+fn file_pair(t: &RepoglanceTokens, status: FileChangeStatus) -> StatusPair {
+    match status {
+        FileChangeStatus::Modified => StatusPair {
+            fg: t.status_mod_fg,
+            bg: t.status_mod_bg,
+        },
+        FileChangeStatus::Added => StatusPair {
+            fg: t.status_add_fg,
+            bg: t.status_add_bg,
+        },
+        FileChangeStatus::Deleted => StatusPair {
+            fg: t.status_del_fg,
+            bg: t.status_del_bg,
+        },
+        FileChangeStatus::Untracked => t.clean,
+        FileChangeStatus::Conflicted => t.diverged,
     }
 }
 
@@ -2085,4 +2718,15 @@ fn split_path(path: &str) -> (String, String) {
         Some((directory, name)) => (directory.to_string(), name.to_string()),
         None => (String::new(), path.to_string()),
     }
+}
+
+/// The last two folders of a path, so a row reads `src/ui/` instead of
+/// repeating the whole crate path on every file.
+fn tail_directory(directory: &str) -> String {
+    if directory.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = directory.split('/').collect();
+    let start = parts.len().saturating_sub(2);
+    format!("{}/", parts[start..].join("/"))
 }

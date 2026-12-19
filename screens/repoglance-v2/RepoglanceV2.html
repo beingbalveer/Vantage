@@ -1,0 +1,1016 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>RepoGlance Overview</title>
+<script src="665fb029-7b18-4bee-9ce2-1c2faf90873e"></script>
+<meta name="hz:slide-selector" content="[data-canvas-width]"><meta name="hz:canvas-width" content="1440"><meta name="hz:canvas-height" content="940"></head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+<style>/* cyrillic-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("26e9f01c-537f-47c2-bddf-2180a588beb9") format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+/* cyrillic */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("538d9f2b-e1ca-450f-81eb-d8d8ae680df8") format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+/* greek-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("0f33651e-025c-432b-b660-f602c1055204") format('woff2');
+  unicode-range: U+1F00-1FFF;
+}
+/* greek */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("e7e67f17-5950-49d6-b4b6-132b14b7eaed") format('woff2');
+  unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
+}
+/* vietnamese */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("2edb0566-28cb-4166-995d-dc0fe89c239d") format('woff2');
+  unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+/* latin-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("2b1bf011-3cd3-4809-8886-aebd62b398f8") format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+/* latin */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("e31dcbe5-6679-432f-beb4-259ae0007bf2") format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* cyrillic-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("26e9f01c-537f-47c2-bddf-2180a588beb9") format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+/* cyrillic */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("538d9f2b-e1ca-450f-81eb-d8d8ae680df8") format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+/* greek-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("0f33651e-025c-432b-b660-f602c1055204") format('woff2');
+  unicode-range: U+1F00-1FFF;
+}
+/* greek */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("e7e67f17-5950-49d6-b4b6-132b14b7eaed") format('woff2');
+  unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
+}
+/* vietnamese */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("2edb0566-28cb-4166-995d-dc0fe89c239d") format('woff2');
+  unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+/* latin-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("2b1bf011-3cd3-4809-8886-aebd62b398f8") format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+/* latin */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("e31dcbe5-6679-432f-beb4-259ae0007bf2") format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* cyrillic-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("26e9f01c-537f-47c2-bddf-2180a588beb9") format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+/* cyrillic */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("538d9f2b-e1ca-450f-81eb-d8d8ae680df8") format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+/* greek-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("0f33651e-025c-432b-b660-f602c1055204") format('woff2');
+  unicode-range: U+1F00-1FFF;
+}
+/* greek */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("e7e67f17-5950-49d6-b4b6-132b14b7eaed") format('woff2');
+  unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
+}
+/* vietnamese */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("2edb0566-28cb-4166-995d-dc0fe89c239d") format('woff2');
+  unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+/* latin-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("2b1bf011-3cd3-4809-8886-aebd62b398f8") format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+/* latin */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("e31dcbe5-6679-432f-beb4-259ae0007bf2") format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* cyrillic-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("26e9f01c-537f-47c2-bddf-2180a588beb9") format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+/* cyrillic */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("538d9f2b-e1ca-450f-81eb-d8d8ae680df8") format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+/* greek-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("0f33651e-025c-432b-b660-f602c1055204") format('woff2');
+  unicode-range: U+1F00-1FFF;
+}
+/* greek */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("e7e67f17-5950-49d6-b4b6-132b14b7eaed") format('woff2');
+  unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
+}
+/* vietnamese */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("2edb0566-28cb-4166-995d-dc0fe89c239d") format('woff2');
+  unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+/* latin-ext */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("2b1bf011-3cd3-4809-8886-aebd62b398f8") format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+/* latin */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("e31dcbe5-6679-432f-beb4-259ae0007bf2") format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+</style>
+<style>
+*{box-sizing:border-box}
+body{margin:0;-webkit-font-smoothing:antialiased}
+button{font-family:inherit;cursor:pointer}
+.tile{transition:box-shadow .15s ease}
+.tile:hover{box-shadow:0 6px 20px rgba(0,0,0,.14)}
+.chip{background:var(--tile);color:var(--text2);border:1px solid var(--line)}
+.chip:hover{background:var(--hover)}
+.chip.on{background:var(--text);color:var(--tile);border-color:var(--text)}
+.chip.on:hover{background:var(--text)}
+.chip:focus-visible,.act:focus-visible,.icon-btn:focus-visible,.sig:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.act:hover{filter:brightness(1.1)}
+.sig:hover{filter:brightness(0.95)}
+.icon-btn:hover{background:var(--hover);color:var(--text)}
+.search:focus-within{outline:2px solid var(--accent);outline-offset:1px}
+.search input::placeholder{color:var(--muted)}
+.name-btn{all:unset;cursor:pointer;display:block;max-width:100%;border-radius:4px}
+.name-btn:hover h2{color:var(--accent)}
+.name-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.tile.sel{box-shadow:0 0 0 2px var(--accent)}
+.row{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px}
+.row:hover{background:var(--hover)}
+.row-btn{all:unset;cursor:pointer;box-sizing:border-box;width:100%}
+.row-btn:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:8px}
+.msg{width:100%;min-height:64px;resize:vertical;padding:9px 10px;border-radius:9px;border:1px solid var(--line);background:var(--field);color:var(--text);font:inherit;font-size:13px}
+.msg:focus{outline:2px solid var(--accent);outline-offset:1px}
+.msg::placeholder{color:var(--muted)}
+.primary{border:0;border-radius:8px;background:var(--accent);color:#fff;font-weight:600}
+.primary:hover{filter:brightness(1.08)}
+.primary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.scrim{animation:fade .18s ease}
+.drawer{animation:slide .22s cubic-bezier(.2,.8,.2,1)}
+@keyframes fade{from{opacity:0}}
+@keyframes slide{from{transform:translateX(24px);opacity:0}}
+@media (prefers-reduced-motion:reduce){.tile{transition:none}.scrim,.drawer{animation:none}}
+</style>
+</helmet>
+<div style="min-height: 100vh; padding: 20px; background: var(--desk); font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif; color: var(--text); {{themeStyle}}" data-canvas-width="1440" data-canvas-height="940" data-document-role="page" data-label="RepoGlance - Overview">
+<div style="display: flex; flex-direction: column; min-height: calc(100vh - 40px); background: var(--win); border-radius: 12px; overflow: hidden; box-shadow: var(--shadow)">
+
+<header style="min-height: 52px; display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 8px 16px; background: var(--tool); border-bottom: 1px solid var(--line)">
+<div style="display: flex; align-items: center; gap: 8px" aria-hidden="true">
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; box-shadow: inset 0 0 0 0.5px rgba(0,0,0,0.25)"></span>
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #febc2e; box-shadow: inset 0 0 0 0.5px rgba(0,0,0,0.25)"></span>
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #28c840; box-shadow: inset 0 0 0 0.5px rgba(0,0,0,0.25)"></span>
+</div>
+<div style="display: flex; align-items: center; gap: 9px">
+<span style="width: 24px; height: 24px; border-radius: 7px; background: var(--accent); display: inline-flex; align-items: center; justify-content: center">
+<svg sc-camel-view-box="0 0 24 24" width="15" height="15" fill="#ffffff" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2"></rect><rect x="13" y="4" width="7" height="7" rx="2" opacity="0.7"></rect><rect x="4" y="13" width="7" height="7" rx="2" opacity="0.7"></rect><rect x="13" y="13" width="7" height="7" rx="2"></rect></svg>
+</span>
+<span style="font-size: 15px; font-weight: 700; letter-spacing: -0.01em">RepoGlance</span>
+</div>
+<label class="search" style="flex: 1 1 260px; max-width: 420px; height: 32px; display: flex; align-items: center; gap: 8px; margin-left: 12px; padding: 0 10px; border-radius: 9px; background: var(--field); color: var(--muted)">
+<svg sc-camel-view-box="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"></circle><path d="M16 16l4.5 4.5"></path></svg>
+<input type="search" aria-label="Search repositories" placeholder="Search repos, branches, accounts" value="{{query}}" sc-camel-on-change="{{onSearch}}" style="flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; font: inherit; font-size: 13.5px; color: var(--text)">
+<span style="flex: none; padding: 1px 6px; border-radius: 5px; background: var(--hover); font-size: 11.5px; font-weight: 500; color: var(--muted)">⌘K</span>
+</label>
+<div style="flex: 1 1 0; min-width: 0"></div>
+<span style="display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 500; color: var(--text2)">
+<span style="width: 8px; height: 8px; border-radius: 50%; background: {{liveColor}}"></span>
+Live
+</span>
+<button class="icon-btn" sc-camel-on-click="{{onRefresh}}" aria-label="Fetch all repositories now" title="Fetch all" style="width: 32px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--text2)">
+<svg sc-camel-view-box="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4M4 5v4h4M4 13a8 8 0 0 0 14.5 4M20 19v-4h-4"></path></svg>
+</button>
+<button class="icon-btn" sc-camel-on-click="{{onTheme}}" aria-label="{{themeAria}}" title="{{themeAria}}" style="width: 32px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--text2)">
+<sc-if value="{{isDark}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg></sc-if>
+<sc-if value="{{isLight}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"></path></svg></sc-if>
+</button>
+</header>
+
+<div style="display: flex; flex-direction: column; gap: 18px; padding: 16px 24px 32px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px">
+<nav aria-label="Filters" style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+<button class="{{f.all.cls}}" sc-camel-on-click="{{f.all.pick}}" aria-pressed="{{f.all.active}}" style="display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"></rect><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"></rect><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"></rect><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"></rect></svg>
+All
+<span style="font-variant-numeric: tabular-nums; opacity: 0.75">{{f.all.count}}</span>
+</button>
+<button class="{{f.attention.cls}}" sc-camel-on-click="{{f.attention.pick}}" aria-pressed="{{f.attention.active}}" style="display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3L5 14h6l-1 7 8-11h-6z"></path></svg>
+Needs action
+<span style="font-variant-numeric: tabular-nums; opacity: 0.75">{{f.attention.count}}</span>
+</button>
+<button class="{{f.behind.cls}}" sc-camel-on-click="{{f.behind.pick}}" aria-pressed="{{f.behind.active}}" aria-label="To pull" title="Behind remote: to pull" style="display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"></path></svg>
+<span style="font-variant-numeric: tabular-nums">{{f.behind.count}}</span>
+</button>
+<button class="{{f.ahead.cls}}" sc-camel-on-click="{{f.ahead.pick}}" aria-pressed="{{f.ahead.active}}" aria-label="To push" title="Ahead of remote: to push" style="display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V9m0 0l-4 4m4-4l4 4M5 4h14"></path></svg>
+<span style="font-variant-numeric: tabular-nums">{{f.ahead.count}}</span>
+</button>
+<button class="{{f.dirty.cls}}" sc-camel-on-click="{{f.dirty.pick}}" aria-pressed="{{f.dirty.active}}" aria-label="Local changes" title="Uncommitted local changes" style="display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5M9 13h6M9 17h4"></path></svg>
+<span style="font-variant-numeric: tabular-nums">{{f.dirty.count}}</span>
+</button>
+<button class="{{f.prs.cls}}" sc-camel-on-click="{{f.prs.pick}}" aria-pressed="{{f.prs.active}}" aria-label="Open pull requests" title="Has open pull requests" style="display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"></circle><circle cx="6" cy="19" r="2"></circle><circle cx="18" cy="19" r="2"></circle><path d="M6 7v10M18 17V10a3 3 0 0 0-3-3h-3"></path></svg>
+<span style="font-variant-numeric: tabular-nums">{{f.prs.count}}</span>
+</button>
+<button class="{{f.ci.cls}}" sc-camel-on-click="{{f.ci.pick}}" aria-pressed="{{f.ci.active}}" aria-label="Failing checks" title="Failing checks" style="display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M15 9l-6 6M9 9l6 6"></path></svg>
+<span style="font-variant-numeric: tabular-nums">{{f.ci.count}}</span>
+</button>
+</nav>
+<div style="display: flex; align-items: center; gap: 12px">
+<div style="font-size: 13px; color: var(--muted)">{{summary}}</div>
+<sc-if value="{{canPullAll}}" hint-placeholder-val="{{false}}">
+<button class="primary" sc-camel-on-click="{{onPullAll}}" aria-label="{{pullAllAria}}" title="{{pullAllAria}}" style="display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px 0 10px; font-size: 13px">
+<svg sc-camel-view-box="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"></path></svg>
+{{pullAllLabel}}
+</button>
+</sc-if>
+</div>
+</div>
+
+<sc-if value="{{isEmpty}}" hint-placeholder-val="{{false}}">
+<div style="padding: 48px 16px; text-align: center; border: 1px dashed var(--line); border-radius: 14px; font-size: 14px; color: var(--muted)">No repositories match. Try a different search or filter.</div>
+</sc-if>
+
+<div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 16px; align-items: stretch">
+<sc-for list="{{tiles}}" as="r" hint-placeholder-count="12">
+<article class="{{r.tileCls}}" style="display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px; background: var(--tile); border: 1px solid var(--line); border-radius: 14px">
+
+<div style="display: flex; align-items: flex-start; gap: 10px; min-width: 0">
+<div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px">
+<button class="name-btn" sc-camel-on-click="{{r.open}}" aria-label="{{r.openAria}}" title="{{r.openAria}}"><h2 style="margin: 0; font-size: 15px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{r.name}}</h2></button>
+<div style="display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted)">
+<svg sc-camel-view-box="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: none"><circle cx="6" cy="5" r="2"></circle><circle cx="6" cy="19" r="2"></circle><circle cx="18" cy="8" r="2"></circle><path d="M6 7v10M18 10a4 4 0 0 1-4 4H9a3 3 0 0 0-3 3"></path></svg>
+<span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 11.5px">{{r.branch}}</span>
+</div>
+</div>
+<span title="{{r.ciTitle}}" style="flex: none; display: inline-flex; padding-top: 1px; color: {{r.ciColor}}">
+<sc-if value="{{r.ci.pass}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Checks passing"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l3 3 5-6"></path></svg></sc-if>
+<sc-if value="{{r.ci.fail}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Checks failing"><circle cx="12" cy="12" r="9"></circle><path d="M15 9l-6 6M9 9l6 6"></path></svg></sc-if>
+<sc-if value="{{r.ci.run}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Checks running"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg></sc-if>
+</span>
+</div>
+
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 46px; padding: 8px 8px 8px 12px; border-radius: 10px; background: {{r.syncBg}}">
+<span style="display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: {{r.syncFg}}">
+<sc-if value="{{r.sync.ok}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h10.5a4 4 0 0 0 .5-7.97A6 6 0 0 0 6.4 9.04 4.5 4.5 0 0 0 7 18z"></path><path d="M9.5 13l2 2 3.5-4"></path></svg></sc-if>
+<sc-if value="{{r.sync.behind}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h10.5a4 4 0 0 0 .5-7.97A6 6 0 0 0 6.4 9.04 4.5 4.5 0 0 0 7 18z"></path><path d="M12 10v5m0 0l-2-2m2 2l2-2"></path></svg></sc-if>
+<sc-if value="{{r.sync.ahead}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h10.5a4 4 0 0 0 .5-7.97A6 6 0 0 0 6.4 9.04 4.5 4.5 0 0 0 7 18z"></path><path d="M12 15v-5m0 0l-2 2m2-2l2 2"></path></svg></sc-if>
+<sc-if value="{{r.sync.diverged}}" hint-placeholder-val="{{false}}"><svg sc-camel-view-box="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h10.5a4 4 0 0 0 .5-7.97A6 6 0 0 0 6.4 9.04 4.5 4.5 0 0 0 7 18z"></path><path d="M10 10v5M14 15v-5"></path></svg></sc-if>
+<span style="font-size: 13.5px; font-weight: 600; white-space: nowrap">{{r.syncWord}}</span>
+</span>
+<span style="display: inline-flex; align-items: center; gap: 6px">
+<sc-if value="{{r.hasPull}}" hint-placeholder-val="{{false}}">
+<button class="act" sc-camel-on-click="{{r.pull}}" aria-label="{{r.pullAria}}" title="{{r.pullAria}}" style="display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px 0 9px; border: 0; border-radius: 8px; background: {{r.pullBg}}; color: {{r.btnText}}; font-size: 13.5px; font-weight: 600; font-variant-numeric: tabular-nums">
+<svg sc-camel-view-box="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"></path></svg>
+{{r.behind}}
+</button>
+</sc-if>
+<sc-if value="{{r.hasPush}}" hint-placeholder-val="{{false}}">
+<button class="act" sc-camel-on-click="{{r.push}}" aria-label="{{r.pushAria}}" title="{{r.pushAria}}" style="display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px 0 9px; border: 0; border-radius: 8px; background: {{r.pushBg}}; color: {{r.btnText}}; font-size: 13.5px; font-weight: 600; font-variant-numeric: tabular-nums">
+<svg sc-camel-view-box="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V9m0 0l-4 4m4-4l4 4M5 4h14"></path></svg>
+{{r.ahead}}
+</button>
+</sc-if>
+</span>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 26px">
+<sc-if value="{{r.hasDirty}}" hint-placeholder-val="{{false}}">
+<button class="sig" sc-camel-on-click="{{r.commit}}" aria-label="{{r.dirtyAria}}" title="{{r.dirtyAria}}" style="display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px 0 7px; border: 0; border-radius: 7px; background: {{r.dirtyBg}}; color: {{r.dirtyFg}}; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5M9 13h6M9 17h4"></path></svg>
+{{r.dirtyCount}}
+</button>
+</sc-if>
+<sc-if value="{{r.isClean}}" hint-placeholder-val="{{false}}">
+<span title="Working tree clean" style="display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px 0 7px; border-radius: 7px; background: {{r.cleanBg}}; color: {{r.cleanFg}}; font-size: 12.5px; font-weight: 600">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"></path></svg>
+Clean
+</span>
+</sc-if>
+<sc-if value="{{r.hasReview}}" hint-placeholder-val="{{false}}">
+<button class="sig" sc-camel-on-click="{{r.openReview}}" aria-label="{{r.reviewAria}}" title="{{r.reviewAria}}" style="display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px 0 7px; border: 0; border-radius: 7px; background: {{r.reviewBg}}; color: {{r.reviewFg}}; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+{{r.reviewCount}}
+</button>
+</sc-if>
+<sc-if value="{{r.hasPR}}" hint-placeholder-val="{{false}}">
+<button class="sig" sc-camel-on-click="{{r.openPRs}}" aria-label="{{r.prAria}}" title="{{r.prAria}}" style="display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px 0 7px; border: 0; border-radius: 7px; background: {{r.prBg}}; color: {{r.prFg}}; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"></circle><circle cx="6" cy="19" r="2"></circle><circle cx="18" cy="19" r="2"></circle><path d="M6 7v10M18 17V10a3 3 0 0 0-3-3h-3"></path></svg>
+{{r.prs}}
+</button>
+</sc-if>
+<sc-if value="{{r.hasMerged}}" hint-placeholder-val="{{false}}">
+<button class="sig" sc-camel-on-click="{{r.openMerged}}" aria-label="{{r.mergedAria}}" title="{{r.mergedAria}}" style="display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px 0 7px; border: 0; border-radius: 7px; background: {{r.mergedBg}}; color: {{r.mergedFg}}; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"></circle><circle cx="6" cy="19" r="2"></circle><circle cx="18" cy="14" r="2"></circle><path d="M6 7v10M18 12v-1a3 3 0 0 0-3-3H9"></path></svg>
+{{r.mergedNum}}
+</button>
+</sc-if>
+</div>
+
+<div style="display: flex; align-items: baseline; gap: 8px; min-height: 18px; font-size: 12.5px">
+<span style="flex: 1; min-width: 0; color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{r.detail}}</span>
+<span style="flex: none; font-size: 12px; color: var(--muted)">{{r.detailMeta}}</span>
+</div>
+
+<div style="margin-top: auto; padding-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line)">
+<span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted)">
+<svg sc-camel-view-box="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+{{r.updated}}
+</span>
+<span style="display: inline-flex; align-items: center; gap: 2px">
+<button class="icon-btn" sc-camel-on-click="{{r.fetch}}" aria-label="{{r.fetchAria}}" title="{{r.fetchAria}}" style="width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--muted)">
+<svg sc-camel-view-box="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4M4 5v4h4M4 13a8 8 0 0 0 14.5 4M20 19v-4h-4"></path></svg>
+</button>
+<button class="icon-btn" sc-camel-on-click="{{r.openTerminal}}" aria-label="{{r.terminalAria}}" title="{{r.terminalAria}}" style="width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--muted)">
+<svg sc-camel-view-box="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l5 5-5 5M12 18h8"></path></svg>
+</button>
+<button class="icon-btn" sc-camel-on-click="{{r.openGithub}}" aria-label="{{r.githubAria}}" title="{{r.githubAria}}" style="width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--muted)">
+<svg sc-camel-view-box="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"></path></svg>
+</button>
+<button class="icon-btn" sc-camel-on-click="{{r.open}}" aria-label="{{r.openAria}}" title="{{r.openAria}}" style="width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--muted)">
+<svg sc-camel-view-box="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"></rect><path d="M14.5 4.5v15"></path></svg>
+</button>
+</span>
+</div>
+</article>
+</sc-for>
+</div>
+
+<div style="display: flex; justify-content: flex-start">
+<button class="chip" sc-camel-on-click="{{onReset}}" style="display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 999px; font-size: 12px; font-weight: 500; color: var(--muted)">
+<svg sc-camel-view-box="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.5-5.8M4 4v4h4"></path></svg>
+Reset demo data
+</button>
+</div>
+</div>
+</div>
+
+<sc-if value="{{hasSel}}" hint-placeholder-val="{{false}}">
+<div class="scrim" sc-camel-on-click="{{onClose}}" style="position: fixed; inset: 0; background: rgba(0,0,0,0.18)"></div>
+<aside class="drawer" role="dialog" aria-modal="true" aria-label="{{d.dialogAria}}" style="position: fixed; top: 20px; right: 20px; bottom: 20px; width: min(440px, calc(100vw - 40px)); display: flex; flex-direction: column; background: var(--win); border-left: 1px solid var(--line); border-radius: 0 12px 12px 0; box-shadow: -12px 0 40px rgba(0,0,0,0.18); overflow: hidden">
+
+<div style="display: flex; align-items: flex-start; gap: 10px; padding: 16px 16px 14px 20px; background: var(--tool); border-bottom: 1px solid var(--line)">
+<div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px">
+<div style="font-size: 12px; color: var(--muted)">{{d.owner}}</div>
+<h2 style="margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{d.name}}</h2>
+<div style="display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted)">
+<span style="display: inline-flex; align-items: center; gap: 5px; min-width: 0">
+<svg sc-camel-view-box="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: none"><circle cx="6" cy="5" r="2"></circle><circle cx="6" cy="19" r="2"></circle><circle cx="18" cy="8" r="2"></circle><path d="M6 7v10M18 10a4 4 0 0 1-4 4H9a3 3 0 0 0-3 3"></path></svg>
+<span style="font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{d.branch}}</span>
+</span>
+<span style="display: inline-flex; align-items: center; gap: 5px; color: {{d.ciColor}}">
+<span style="width: 7px; height: 7px; border-radius: 50%; background: {{d.ciColor}}"></span>{{d.ciTitle}}
+</span>
+</div>
+</div>
+<button class="icon-btn" sc-camel-on-click="{{onClose}}" aria-label="Close details (Esc)" title="Close (Esc)" style="width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--text2)">
+<svg sc-camel-view-box="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+</button>
+</div>
+
+<div style="flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 20px; padding: 16px 20px 24px">
+
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 52px; padding: 10px 10px 10px 14px; border-radius: 12px; background: {{d.syncBg}}; color: {{d.syncFg}}">
+<span style="display: flex; flex-direction: column; gap: 2px">
+<span style="font-size: 14px; font-weight: 700">{{d.syncWord}}</span>
+<span style="font-size: 12px; opacity: 0.85">{{d.syncLine}}</span>
+</span>
+<span style="display: inline-flex; align-items: center; gap: 6px">
+<sc-if value="{{d.hasPull}}" hint-placeholder-val="{{false}}">
+<button class="act" sc-camel-on-click="{{d.pull}}" aria-label="{{d.pullAria}}" style="display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 12px 0 10px; border: 0; border-radius: 8px; background: {{d.pullBg}}; color: {{d.btnText}}; font-size: 13px; font-weight: 600">
+<svg sc-camel-view-box="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"></path></svg>
+Pull {{d.behind}}
+</button>
+</sc-if>
+<sc-if value="{{d.hasPush}}" hint-placeholder-val="{{false}}">
+<button class="act" sc-camel-on-click="{{d.push}}" aria-label="{{d.pushAria}}" style="display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 12px 0 10px; border: 0; border-radius: 8px; background: {{d.pushBg}}; color: {{d.btnText}}; font-size: 13px; font-weight: 600">
+<svg sc-camel-view-box="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V9m0 0l-4 4m4-4l4 4M5 4h14"></path></svg>
+Push {{d.ahead}}
+</button>
+</sc-if>
+</span>
+</div>
+
+<sc-if value="{{d.hasIncoming}}" hint-placeholder-val="{{false}}">
+<section style="display: flex; flex-direction: column; gap: 4px">
+<h3 style="margin: 0 0 4px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted)">Incoming from origin</h3>
+<sc-for list="{{d.incoming}}" as="c" hint-placeholder-count="2">
+<div class="row">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="{{d.pullBg}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: none"><path d="M12 4v11m0 0l-4-4m4 4l4-4"></path></svg>
+<span style="flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{c.t}}</span>
+<span style="flex: none; font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 11px; color: var(--muted)">{{c.sha}}</span>
+<span style="flex: none; width: 32px; text-align: right; font-size: 12px; color: var(--muted)">{{c.m}}</span>
+</div>
+</sc-for>
+</section>
+</sc-if>
+
+<sc-if value="{{d.hasOutgoing}}" hint-placeholder-val="{{false}}">
+<section style="display: flex; flex-direction: column; gap: 4px">
+<h3 style="margin: 0 0 4px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted)">Not yet pushed</h3>
+<sc-for list="{{d.outgoing}}" as="c" hint-placeholder-count="2">
+<div class="row">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="{{d.pushBg}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: none"><path d="M12 20V9m0 0l-4 4m4-4l4 4"></path></svg>
+<span style="flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{c.t}}</span>
+<span style="flex: none; font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 11px; color: var(--muted)">{{c.sha}}</span>
+<span style="flex: none; width: 32px; text-align: right; font-size: 12px; color: var(--muted)">{{c.m}}</span>
+</div>
+</sc-for>
+</section>
+</sc-if>
+
+<sc-if value="{{d.hasFiles}}" hint-placeholder-val="{{false}}">
+<section style="display: flex; flex-direction: column; gap: 4px">
+<h3 style="margin: 0 0 4px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted)">Local changes · {{d.fileCount}}</h3>
+<sc-for list="{{d.files}}" as="x" hint-placeholder-count="4">
+<div class="row" style="padding: 5px 10px">
+<span title="{{x.word}}" style="flex: none; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; border-radius: 5px; background: {{x.bg}}; color: {{x.fg}}; font-size: 11px; font-weight: 700">{{x.s}}</span>
+<span style="flex: 1; min-width: 0; font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left">{{x.p}}</span>
+</div>
+</sc-for>
+<div style="display: flex; flex-direction: column; gap: 8px; margin-top: 8px">
+<textarea class="msg" aria-label="Commit message" placeholder="{{d.msgPlaceholder}}" value="{{msg}}" sc-camel-on-change="{{onMsg}}"></textarea>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+<span style="font-size: 12px; color: var(--muted)">⌘↩ to commit</span>
+<button class="primary" sc-camel-on-click="{{d.commit}}" style="height: 32px; padding: 0 14px; font-size: 13px">{{d.commitLabel}}</button>
+</div>
+</div>
+</section>
+</sc-if>
+
+<sc-if value="{{d.hasPulls}}" hint-placeholder-val="{{false}}">
+<section style="display: flex; flex-direction: column; gap: 4px">
+<h3 style="margin: 0 0 4px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted)">Pull requests · {{d.pullCount}}</h3>
+<sc-for list="{{d.pulls}}" as="p" hint-placeholder-count="2">
+<button class="row-btn" sc-camel-on-click="{{p.open}}" aria-label="{{p.aria}}">
+<div class="row">
+<svg sc-camel-view-box="0 0 24 24" width="16" height="16" fill="none" stroke="{{p.ciColor}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: none"><circle cx="6" cy="5" r="2"></circle><circle cx="6" cy="19" r="2"></circle><circle cx="18" cy="19" r="2"></circle><path d="M6 7v10M18 17V10a3 3 0 0 0-3-3h-3"></path></svg>
+<span style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px">
+<span style="font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"><span style="color: var(--muted)">#{{p.n}}</span> {{p.t}}</span>
+<span style="font-size: 11.5px; color: var(--muted)">{{p.by}} · {{p.m}} · <span style="color: {{p.ciColor}}">{{p.ciTitle}}</span></span>
+</span>
+<sc-if value="{{p.review}}" hint-placeholder-val="{{false}}">
+<span style="flex: none; padding: 2px 7px; border-radius: 6px; background: {{d.reviewBg}}; color: {{d.reviewFg}}; font-size: 11px; font-weight: 600">Review</span>
+</sc-if>
+</div>
+</button>
+</sc-for>
+</section>
+</sc-if>
+
+<sc-if value="{{d.hasMerged}}" hint-placeholder-val="{{false}}">
+<section style="display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: {{d.mergedBg}}; color: {{d.mergedFg}}; font-size: 13px">
+<svg sc-camel-view-box="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: none"><circle cx="6" cy="5" r="2"></circle><circle cx="6" cy="19" r="2"></circle><circle cx="18" cy="14" r="2"></circle><path d="M6 7v10M18 12v-1a3 3 0 0 0-3-3H9"></path></svg>
+<span style="flex: 1; min-width: 0"><b>{{d.mergedNum}}</b> {{d.mergedText}}</span>
+<span style="flex: none; font-size: 12px; opacity: 0.8">{{d.mergedMeta}}</span>
+</section>
+</sc-if>
+
+<section style="display: flex; flex-direction: column; gap: 4px">
+<h3 style="margin: 0 0 4px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted)">Last commit</h3>
+<div class="row">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: none; color: var(--muted)"><circle cx="12" cy="12" r="3.5"></circle><path d="M3 12h5.5M15.5 12H21"></path></svg>
+<span style="flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{d.lastText}}</span>
+<span style="flex: none; font-size: 12px; color: var(--muted)">{{d.lastMeta}}</span>
+</div>
+</section>
+</div>
+
+<div style="display: flex; align-items: center; gap: 8px; padding: 12px 16px 12px 20px; border-top: 1px solid var(--line); background: var(--tool)">
+<span style="flex: 1; font-size: 12px; color: var(--muted)">Fetched {{d.updated}}</span>
+<button class="chip" sc-camel-on-click="{{d.fetch}}" style="display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4M4 5v4h4M4 13a8 8 0 0 0 14.5 4M20 19v-4h-4"></path></svg>Fetch</button>
+<button class="chip" sc-camel-on-click="{{d.openTerminal}}" style="display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l5 5-5 5M12 18h8"></path></svg>Terminal</button>
+<button class="chip" sc-camel-on-click="{{d.openGithub}}" style="display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500">
+<svg sc-camel-view-box="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"></path></svg>GitHub</button>
+</div>
+</aside>
+</sc-if>
+
+<sc-if value="{{hasToast}}" hint-placeholder-val="{{false}}">
+<div role="status" style="position: fixed; left: 50%; bottom: 32px; transform: translateX(-50%); max-width: 90%; padding: 10px 16px; border-radius: 10px; background: #2a2a2d; color: #f5f5f7; font-size: 13px; font-weight: 500; box-shadow: 0 8px 28px rgba(0,0,0,0.35)">{{toast}}</div>
+</sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script="" data-props="{&quot;theme&quot;:{&quot;editor&quot;:&quot;enum&quot;,&quot;options&quot;:[&quot;light&quot;,&quot;dark&quot;],&quot;default&quot;:&quot;light&quot;,&quot;section&quot;:&quot;Appearance&quot;}}">
+class Component extends DCLogic {
+  constructor(...a) {
+    super(...a);
+    this.timer = null;
+    this.onKey = this.onKey.bind(this);
+    this.state = { filter: 'all', query: '', repos: this.seed(), toast: '', sel: null, msg: '', theme: null };
+  }
+
+  componentDidMount() {
+    window.addEventListener('keydown', this.onKey);
+  }
+
+  componentWillUnmount() {
+    if (this.timer) clearTimeout(this.timer);
+    window.removeEventListener('keydown', this.onKey);
+  }
+
+  onKey(e) {
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault();
+      const el = document.querySelector('input[type="search"]');
+      if (el) { el.focus(); el.select(); }
+      return;
+    }
+    if (e.key === 'Escape' && this.state.sel) { e.preventDefault(); this.close(); return; }
+    if (mod && e.key === 'Enter' && this.state.sel) {
+      const r = this.state.repos.find((x) => x.id === this.state.sel);
+      if (r && r.files.length) { e.preventDefault(); this.commit(r.id); }
+    }
+  }
+
+  seed() {
+    const sha = (s) => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return ('0000000' + h.toString(16)).slice(-7); };
+    const c = (t, m) => ({ t: t, m: m, sha: sha(t) });
+    const F = (s, p) => ({ s: s, p: p });
+    const repos = [
+      { id: 'api-gateway', name: 'api-gateway', owner: 'acme-labs', branch: 'main', behind: 3, ahead: 0, files: [], ci: 'pass', merged: null,
+        pulls: [{ n: 318, t: 'Add per-tenant rate limits', by: 'mira', m: '2h', ci: 'pass' }, { n: 321, t: 'Upgrade to Node 22', by: 'devon', m: '1d', ci: 'run' }],
+        incoming: [c('fix: retry on 429 from upstream', '4m'), c('chore: bump undici to 6.19', '22m'), c('docs: update rate-limit table', '1h')],
+        outgoing: [], last: c('feat: add request tracing', '2h'), updated: '12s ago' },
+      { id: 'mobile-app', name: 'mobile-app', owner: 'acme-labs', branch: 'develop', behind: 0, ahead: 0, ci: 'pass', merged: null,
+        files: [F('M', 'ios/App/KeyboardInset.swift'), F('M', 'src/screens/Compose.tsx'), F('M', 'src/hooks/useKeyboard.ts'), F('A', 'src/hooks/useSafeArea.ts'), F('D', 'src/legacy/InsetShim.ts')],
+        pulls: [{ n: 87, t: 'iPad split view layout', by: 'you', m: '5h', ci: 'pass' }],
+        incoming: [], outgoing: [], last: c('fix: keyboard inset on iPad', '5h'), updated: '40s ago' },
+      { id: 'design-tokens', name: 'design-tokens', owner: 'acme-labs', branch: 'main', behind: 0, ahead: 0, files: [], ci: 'pass', merged: null, pulls: [],
+        incoming: [], outgoing: [], last: c('tokens: add spacing-7', '1d'), updated: '2m ago' },
+      { id: 'docs-site', name: 'docs-site', owner: 'acme-labs', branch: 'main', behind: 0, ahead: 0, files: [], ci: 'pass', merged: { n: 198, t: 'Add search indexing guide', m: '18m' },
+        pulls: [{ n: 201, t: 'Dark mode code blocks', by: 'sam', m: '3h', ci: 'pass' }],
+        incoming: [], outgoing: [], last: c('docs: fix broken anchor links', '1h'), updated: '1m ago' },
+      { id: 'infra-terraform', name: 'infra-terraform', owner: 'acme-labs', branch: 'main', behind: 0, ahead: 2, files: [], ci: 'run', merged: null, pulls: [],
+        incoming: [], outgoing: [c('ci: pin terraform to 1.9', '35m'), c('vpc: add private subnet c', '2h')], last: c('vpc: add private subnet c', '2h'), updated: '30s ago' },
+      { id: 'payments-service', name: 'payments-service', owner: 'acme-labs', branch: 'main', behind: 0, ahead: 0, files: [], ci: 'fail', ciPR: { n: 212, t: 'Handle partial refunds', m: '9m' }, merged: null,
+        pulls: [{ n: 212, t: 'Handle partial refunds', by: 'you', m: '9m', ci: 'fail' }, { n: 209, t: 'Stripe API 2024-06 migration', by: 'lena', m: '1d', ci: 'pass' }, { n: 205, t: 'Ledger export to CSV', by: 'raj', m: '3d', ci: 'pass' }],
+        incoming: [], outgoing: [], last: c('fix: idempotency key reuse', '6h'), updated: '9m ago' },
+      { id: 'dotfiles', name: 'dotfiles', owner: 'personal', branch: 'main', behind: 0, ahead: 0, files: [], ci: 'none', merged: null, pulls: [],
+        incoming: [], outgoing: [], last: c('zsh: lazy-load nvm', '3d'), updated: '5m ago' },
+      { id: 'ml-experiments', name: 'ml-experiments', owner: 'personal', branch: 'feature/embeddings', behind: 0, ahead: 4, ci: 'none', merged: null, pulls: [],
+        files: [F('M', 'train/loop.py'), F('M', 'train/schedule.py'), F('M', 'eval/metrics.py'), F('M', 'eval/run.py'), F('M', 'data/loader.py'), F('M', 'configs/base.yaml'), F('M', 'configs/small.yaml'), F('M', 'README.md'), F('A', 'eval/recall.py'), F('A', 'notebooks/probe.ipynb'), F('A', 'configs/large.yaml'), F('D', 'scratch/old_eval.py')],
+        incoming: [], outgoing: [c('eval: add recall@10 metric', '1h'), c('train: cosine lr schedule', '3h'), c('data: dedupe shards', '1d'), c('init: embedding trainer', '2d')], last: c('eval: add recall@10 metric', '1h'), updated: 'just now' },
+      { id: 'cli-tools', name: 'cli-tools', owner: 'personal', branch: 'main', behind: 0, ahead: 0, files: [], ci: 'pass', merged: null,
+        pulls: [{ n: 41, t: 'Add --json output flag', by: 'kai', m: '1h', ci: 'pass', review: true }, { n: 44, t: 'Fix Windows path join', by: 'ana', m: '3h', ci: 'pass', review: true }],
+        incoming: [], outgoing: [], last: c('release: v0.9.2', '2d'), updated: '3m ago' },
+      { id: 'website', name: 'website', owner: 'acme-labs', branch: 'main', behind: 1, ahead: 0, files: [], ci: 'pass', merged: null, pulls: [],
+        incoming: [c('content: update pricing page', '11m')], outgoing: [], last: c('perf: lazy-load hero video', '4h'), updated: '1m ago' },
+      { id: 'data-pipeline', name: 'data-pipeline', owner: 'personal', branch: 'main', behind: 0, ahead: 0, files: [], ci: 'pass', merged: null, pulls: [],
+        incoming: [], outgoing: [], last: c('dag: add retry to load_orders', '1d'), updated: '6m ago' },
+      { id: 'auth-service', name: 'auth-service', owner: 'acme-labs', branch: 'release/2.4', behind: 2, ahead: 1, files: [], ci: 'pass', merged: null,
+        pulls: [{ n: 133, t: 'Backport: session cookie SameSite', by: 'you', m: '4h', ci: 'pass' }],
+        incoming: [c('fix: refresh token race', '50m'), c('chore: rotate signing keys', '3h')], outgoing: [c('test: cover token expiry', '2h')], last: c('test: cover token expiry', '2h'), updated: '2m ago' }
+    ];
+    this.sha = sha;
+    return repos;
+  }
+
+  say(msg) {
+    if (this.timer) clearTimeout(this.timer);
+    this.setState({ toast: msg });
+    this.timer = setTimeout(() => this.setState({ toast: '' }), 2400);
+  }
+
+  patch(id, fn) {
+    this.setState({ repos: this.state.repos.map((r) => (r.id === id ? fn({ ...r }) : r)) });
+  }
+
+  close() {
+    this.setState({ sel: null, msg: '' });
+  }
+
+  plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+
+  pull(id) {
+    const r = this.state.repos.find((x) => x.id === id);
+    const n = r.behind;
+    this.patch(id, (c) => { c.last = c.incoming[0] || c.last; c.behind = 0; c.incoming = []; c.updated = 'just now'; return c; });
+    this.say('Pulled ' + this.plural(n, 'commit') + ' into ' + r.name);
+  }
+
+  push(id) {
+    const r = this.state.repos.find((x) => x.id === id);
+    if (r.behind > 0) { this.say('Push rejected: pull ' + this.plural(r.behind, 'commit') + ' into ' + r.name + ' first'); return; }
+    const n = r.ahead;
+    this.patch(id, (c) => { c.ahead = 0; c.outgoing = []; c.updated = 'just now'; return c; });
+    this.say('Pushed ' + this.plural(n, 'commit') + ' to origin/' + r.branch);
+  }
+
+  commit(id) {
+    const r = this.state.repos.find((x) => x.id === id);
+    const n = r.files.length;
+    const typed = this.state.sel === id ? this.state.msg.trim() : '';
+    const t = typed || ('Update ' + this.plural(n, 'file'));
+    this.setState({
+      msg: '',
+      repos: this.state.repos.map((x) => {
+        if (x.id !== id) return x;
+        const entry = { t: t, m: 'now', sha: this.sha(t + Date.now()) };
+        return { ...x, outgoing: [entry].concat(x.outgoing), last: entry, ahead: x.ahead + 1, files: [], updated: 'just now' };
+      })
+    });
+    this.say('Committed ' + this.plural(n, 'file') + ' in ' + r.name);
+  }
+
+  kindOf(r) {
+    if (r.ahead > 0 && r.behind > 0) return 'diverged';
+    if (r.behind > 0) return 'behind';
+    if (r.files.length) return 'dirty';
+    if (r.ahead > 0) return 'ahead';
+    if (r.ci === 'fail') return 'ci';
+    if (r.merged) return 'merged';
+    if (r.pulls.some((p) => p.review)) return 'review';
+    return 'clean';
+  }
+
+  renderVals() {
+    const theme = this.state.theme ?? this.props.theme ?? 'light';
+    const dark = theme === 'dark';
+    const state = this.state;
+    const plural = this.plural;
+
+    const palette = dark
+      ? { ok: ['#7be08f', '#17301c'], behind: ['#8dbcff', '#1a2a44'], ahead: ['#62d6c1', '#12332e'], diverged: ['#ff9a90', '#3e201e'], dirty: ['#ffb866', '#3a2812'], merged: ['#bda4ff', '#2a2146'], review: ['#ffc766', '#3a2f12'], clean: ['#b8b8be', '#363639'] }
+      : { ok: ['#1a6b2c', '#e4f5e7'], behind: ['#0a58c4', '#e6f0ff'], ahead: ['#0b6558', '#e1f4f0'], diverged: ['#b3261e', '#fdeae8'], dirty: ['#9a4400', '#fff0dc'], merged: ['#6a3fc0', '#f0eaff'], review: ['#8a5a00', '#fff4d6'], clean: ['#5a5a60', '#f1f1f4'] };
+    const ciColors = dark
+      ? { pass: '#7be08f', fail: '#ff9a90', run: '#ffc766', none: '#8e8e93' }
+      : { pass: '#1a6b2c', fail: '#b3261e', run: '#8a5a00', none: '#6a6a70' };
+    const ciTitles = { pass: 'Checks passing', fail: 'Checks failing', run: 'Checks running', none: 'No CI' };
+    const rank = { diverged: 0, ci: 1, behind: 2, dirty: 3, ahead: 4, review: 5, merged: 6, clean: 7 };
+    const syncWords = { ok: 'Synced', behind: 'Behind', ahead: 'Ahead', diverged: 'Diverged' };
+    const fileStyle = {
+      M: { word: 'Modified', fg: palette.dirty[0], bg: palette.dirty[1] },
+      A: { word: 'Added', fg: palette.ok[0], bg: palette.ok[1] },
+      D: { word: 'Deleted', fg: palette.diverged[0], bg: palette.diverged[1] }
+    };
+
+    const themeStyle = dark
+      ? '--desk:#0b0b0c;--win:#1c1c1e;--tool:#2a2a2c;--tile:#2c2c2e;--text:#f5f5f7;--text2:#d1d1d6;--muted:#a1a1a6;--line:rgba(255,255,255,0.1);--sel:rgba(255,255,255,0.14);--hover:rgba(255,255,255,0.07);--field:rgba(255,255,255,0.09);--accent:#4f93ff;--shadow:0 20px 60px rgba(0,0,0,0.6),0 0 0 0.5px rgba(255,255,255,0.12);'
+      : '--desk:#d9dbe1;--win:#f5f5f7;--tool:#fbfbfc;--tile:#ffffff;--text:#1d1d1f;--text2:#4a4a50;--muted:#63636a;--line:rgba(0,0,0,0.09);--sel:rgba(0,0,0,0.08);--hover:rgba(0,0,0,0.05);--field:rgba(0,0,0,0.06);--accent:#0a58c4;--shadow:0 20px 60px rgba(0,0,0,0.25),0 0 0 0.5px rgba(0,0,0,0.3);';
+
+    const all = state.repos.map((r) => ({ r, k: this.kindOf(r) }));
+
+    const matches = (r, k, f) => {
+      if (f === 'all') return true;
+      if (f === 'attention') return k !== 'clean' && k !== 'merged';
+      if (f === 'behind') return r.behind > 0;
+      if (f === 'ahead') return r.ahead > 0;
+      if (f === 'dirty') return r.files.length > 0;
+      if (f === 'prs') return r.pulls.length > 0;
+      if (f === 'ci') return r.ci === 'fail';
+      return true;
+    };
+
+    const f = {};
+    ['all', 'attention', 'behind', 'ahead', 'dirty', 'prs', 'ci'].forEach((id) => {
+      f[id] = {
+        count: all.filter((x) => matches(x.r, x.k, id)).length,
+        active: state.filter === id,
+        cls: state.filter === id ? 'chip on' : 'chip',
+        pick: () => this.setState({ filter: id })
+      };
+    });
+
+    const q = state.query.trim().toLowerCase();
+    const visible = all
+      .filter((x) => matches(x.r, x.k, state.filter))
+      .filter((x) => !q || (x.r.name + ' ' + x.r.branch + ' ' + x.r.owner).toLowerCase().indexOf(q) >= 0)
+      .sort((a, b) => (rank[a.k] - rank[b.k]) || (a.r.name < b.r.name ? -1 : 1));
+
+    const build = (r, k) => {
+      const sync = r.ahead > 0 && r.behind > 0 ? 'diverged' : r.behind > 0 ? 'behind' : r.ahead > 0 ? 'ahead' : 'ok';
+      const files = r.files.length;
+      const review = r.pulls.filter((p) => p.review);
+      const counts = { M: 0, A: 0, D: 0 };
+      r.files.forEach((x) => { counts[x.s]++; });
+
+      let detail = '';
+      let detailMeta = '';
+      if (k === 'behind' || k === 'diverged') { detail = r.incoming[0].t; detailMeta = r.incoming[0].m; }
+      else if (k === 'dirty') {
+        const parts = [];
+        if (counts.M) parts.push(counts.M + ' modified');
+        if (counts.A) parts.push(counts.A + ' new');
+        if (counts.D) parts.push(counts.D + ' deleted');
+        detail = parts.join(' · ');
+      }
+      else if (k === 'ahead') { detail = r.outgoing[0].t; detailMeta = r.outgoing[0].m; }
+      else if (k === 'ci') { detail = '#' + r.ciPR.n + ' ' + r.ciPR.t; detailMeta = r.ciPR.m; }
+      else if (k === 'merged') { detail = r.merged.t; detailMeta = r.merged.m; }
+      else if (k === 'review') { detail = '#' + review[0].n + ' ' + review[0].t; detailMeta = review[0].m; }
+      else { detail = r.last.t; detailMeta = r.last.m; }
+
+      const syncLine = sync === 'diverged' ? plural(r.behind, 'commit') + ' to pull, ' + r.ahead + ' to push'
+        : sync === 'behind' ? plural(r.behind, 'commit') + ' on origin/' + r.branch
+        : sync === 'ahead' ? plural(r.ahead, 'local commit') + ' to push'
+        : 'Up to date with origin/' + r.branch;
+
+      return {
+        name: r.name,
+        owner: r.owner,
+        branch: r.branch,
+        tileCls: state.sel === r.id ? 'tile sel' : 'tile',
+        open: () => this.setState({ sel: r.id, msg: '' }),
+        openAria: 'Show details for ' + r.name,
+        dialogAria: r.name + ' details',
+        ciColor: ciColors[r.ci],
+        ciTitle: ciTitles[r.ci],
+        ci: { pass: r.ci === 'pass', fail: r.ci === 'fail', run: r.ci === 'run' },
+        btnText: dark ? '#101012' : '#ffffff',
+
+        sync: { ok: sync === 'ok', behind: sync === 'behind', ahead: sync === 'ahead', diverged: sync === 'diverged' },
+        syncWord: syncWords[sync],
+        syncLine: syncLine,
+        syncFg: palette[sync][0],
+        syncBg: palette[sync][1],
+
+        hasPull: r.behind > 0,
+        behind: r.behind,
+        pullBg: palette.behind[0],
+        pullAria: 'Pull ' + plural(r.behind, 'commit') + ' into ' + r.name,
+        pull: () => this.pull(r.id),
+
+        hasPush: r.ahead > 0,
+        ahead: r.ahead,
+        pushBg: palette.ahead[0],
+        pushAria: 'Push ' + plural(r.ahead, 'commit') + ' from ' + r.name,
+        push: () => this.push(r.id),
+
+        hasDirty: files > 0,
+        dirtyCount: files,
+        dirtyFg: palette.dirty[0],
+        dirtyBg: palette.dirty[1],
+        dirtyAria: 'Review ' + plural(files, 'changed file') + ' in ' + r.name,
+        commit: () => this.commit(r.id),
+
+        isClean: files === 0,
+        cleanFg: palette.clean[0],
+        cleanBg: palette.clean[1],
+
+        hasReview: review.length > 0,
+        reviewCount: review.length,
+        reviewFg: palette.review[0],
+        reviewBg: palette.review[1],
+        reviewAria: plural(review.length, 'pull request') + ' waiting for your review in ' + r.name,
+        openReview: () => this.setState({ sel: r.id, msg: '' }),
+
+        hasPR: r.pulls.length > 0,
+        prs: r.pulls.length,
+        prFg: palette.clean[0],
+        prBg: palette.clean[1],
+        prAria: plural(r.pulls.length, 'open pull request') + ' in ' + r.name,
+        openPRs: () => this.setState({ sel: r.id, msg: '' }),
+
+        hasMerged: !!r.merged,
+        mergedNum: r.merged ? '#' + r.merged.n : '',
+        mergedText: r.merged ? r.merged.t : '',
+        mergedMeta: r.merged ? 'merged ' + r.merged.m + ' ago' : '',
+        mergedFg: palette.merged[0],
+        mergedBg: palette.merged[1],
+        mergedAria: r.merged ? 'Pull request #' + r.merged.n + ' merged ' + r.merged.m + ' ago' : '',
+        openMerged: () => this.say('Opening merged PR in ' + r.name),
+
+        detail: detail,
+        detailMeta: detailMeta,
+        updated: r.updated,
+
+        fetchAria: 'Fetch ' + r.name + ' from origin',
+        fetch: () => {
+          this.patch(r.id, (c) => { c.updated = 'just now'; return c; });
+          this.say('Fetched ' + r.name);
+        },
+        terminalAria: 'Open ' + r.name + ' in Terminal',
+        openTerminal: () => this.say('Opening ' + r.name + ' in Terminal'),
+        githubAria: 'Open ' + r.name + ' on GitHub',
+        openGithub: () => this.say('Opening ' + r.name + ' on GitHub'),
+
+        // detail-drawer only
+        hasIncoming: r.incoming.length > 0,
+        incoming: r.incoming,
+        hasOutgoing: r.outgoing.length > 0,
+        outgoing: r.outgoing,
+        hasFiles: files > 0,
+        fileCount: files,
+        files: r.files.map((x) => ({ s: x.s, p: x.p, word: fileStyle[x.s].word, fg: fileStyle[x.s].fg, bg: fileStyle[x.s].bg })),
+        msgPlaceholder: 'Update ' + plural(files, 'file'),
+        commitLabel: 'Commit ' + plural(files, 'file'),
+        hasPulls: r.pulls.length > 0,
+        pullCount: r.pulls.length,
+        pulls: r.pulls.map((p) => ({
+          n: p.n, t: p.t, m: p.m, by: p.by === 'you' ? 'You' : '@' + p.by,
+          review: !!p.review,
+          ciColor: ciColors[p.ci], ciTitle: ciTitles[p.ci],
+          aria: 'Open pull request #' + p.n + ' on GitHub',
+          open: () => this.say('Opening #' + p.n + ' on GitHub')
+        })),
+        lastText: r.last.t,
+        lastMeta: r.last.m
+      };
+    };
+
+    const tiles = visible.map((x) => build(x.r, x.k));
+    const selRepo = state.sel ? state.repos.find((r) => r.id === state.sel) : null;
+    const d = selRepo ? build(selRepo, this.kindOf(selRepo)) : {};
+
+    const behindRepos = state.repos.filter((r) => r.behind > 0);
+    const behindTotal = behindRepos.reduce((n, r) => n + r.behind, 0);
+    const attention = f.attention.count;
+
+    return {
+      themeStyle: themeStyle,
+      isDark: dark,
+      isLight: !dark,
+      themeAria: dark ? 'Switch to light appearance' : 'Switch to dark appearance',
+      onTheme: () => this.setState({ theme: dark ? 'light' : 'dark' }),
+      liveColor: ciColors.pass,
+      f: f,
+      query: state.query,
+      onSearch: (e) => this.setState({ query: e.target.value }),
+      onReset: () => { this.setState({ repos: this.seed(), filter: 'all', query: '', sel: null, msg: '' }); this.say('Demo data reset'); },
+      onRefresh: () => {
+        this.setState({ repos: state.repos.map((r) => ({ ...r, updated: 'just now' })) });
+        this.say('Fetched all repositories');
+      },
+      canPullAll: behindRepos.length > 1,
+      pullAllLabel: 'Pull all ' + behindRepos.length,
+      pullAllAria: 'Pull ' + plural(behindTotal, 'commit') + ' across ' + behindRepos.length + (behindRepos.length === 1 ? ' repository' : ' repositories'),
+      onPullAll: () => {
+        this.setState({ repos: state.repos.map((r) => (r.behind > 0 ? { ...r, last: r.incoming[0] || r.last, behind: 0, incoming: [], updated: 'just now' } : r)) });
+        this.say('Pulled ' + plural(behindTotal, 'commit') + ' into ' + behindRepos.length + ' repos');
+      },
+      summary: attention + ' of ' + all.length + ' need action',
+      tiles: tiles,
+      isEmpty: tiles.length === 0,
+
+      hasSel: !!selRepo,
+      d: d,
+      msg: state.msg,
+      onMsg: (e) => this.setState({ msg: e.target.value }),
+      onClose: () => this.close(),
+
+      toast: state.toast,
+      hasToast: !!state.toast
+    };
+  }
+}
+
+</script>
+
+
+</body></html>

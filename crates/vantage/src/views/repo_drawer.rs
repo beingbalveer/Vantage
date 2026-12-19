@@ -16,7 +16,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, Div, IntoElement, MouseButton, Rgba, Stateful, Styled,
 };
 
-use crate::app::{FieldId, VantageApp};
+use crate::app::{FieldId, RepoOp, VantageApp};
 use crate::icons::icon;
 use crate::model::{
     file_status_code, ChangedFile, CommitEntry, FileChangeStatus, RepoSyncState, Repository,
@@ -25,7 +25,7 @@ use crate::theme::{
     RepoglanceTokens, StatusPair, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM,
     W_SEMIBOLD,
 };
-use crate::ui::{apply_field_key, FieldKey};
+use crate::ui::{apply_field_key, spinner_at, FieldKey};
 
 impl VantageApp {
     /// Render the contents of the repository details drawer for `repo_id`.
@@ -218,34 +218,63 @@ impl VantageApp {
     ) -> Div {
         let sync = DrawerSync::of(repo);
         let pair = sync.pair(&t);
+        let op = self.repo_op(&repo.id);
 
         let mut actions = div().flex().items_center().gap(px(6.0));
         if repo.has_remote && repo.behind_count > 0 {
             let target = repo.clone();
+            let leading: AnyElement = if op == Some(RepoOp::Pull) {
+                spinner_at(
+                    format!("repo-drawer-pull-{}", repo.id),
+                    "refresh-cw",
+                    15.0,
+                    t.on_accent,
+                )
+                .into_any_element()
+            } else {
+                icon("arrow-down", 15.0, t.on_accent).into_any_element()
+            };
             actions = actions.child(
                 drawer_sync_button(
                     &t,
                     "repo-drawer-pull",
-                    "arrow-down",
+                    leading,
                     format!("Pull {}", repo.behind_count),
                     t.behind.fg,
                 )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if this.repo_op(&target.id).is_some() {
+                        return;
+                    }
                     this.pull_repo(&target, cx);
                 })),
             );
         }
         if repo.has_remote && repo.ahead_count > 0 {
             let target = repo.clone();
+            let leading: AnyElement = if op == Some(RepoOp::Push) {
+                spinner_at(
+                    format!("repo-drawer-push-{}", repo.id),
+                    "refresh-cw",
+                    15.0,
+                    t.on_accent,
+                )
+                .into_any_element()
+            } else {
+                icon("arrow-up", 15.0, t.on_accent).into_any_element()
+            };
             actions = actions.child(
                 drawer_sync_button(
                     &t,
                     "repo-drawer-push",
-                    "arrow-up",
+                    leading,
                     format!("Push {}", repo.ahead_count),
                     t.ahead.fg,
                 )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if this.repo_op(&target.id).is_some() {
+                        return;
+                    }
                     this.push_repo(&target, cx);
                 })),
             );
@@ -396,6 +425,10 @@ impl VantageApp {
         t: RepoglanceTokens,
         cx: &mut Context<Self>,
     ) -> Div {
+        let op = self.repo_op(&repo.id);
+        let fetched = self
+            .repo_fetch_age(&repo.id)
+            .unwrap_or_else(|| fetched_label(repo));
         let mut footer = div()
             .flex()
             .items_center()
@@ -413,31 +446,57 @@ impl VantageApp {
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(t.muted)
-                    .child(format!("Fetched {}", fetched_label(repo))),
+                    .child(format!("Fetched {fetched}")),
             );
 
         let fetch_target = repo.clone();
+        let fetch_leading: AnyElement = if op == Some(RepoOp::Fetch) {
+            spinner_at(
+                format!("repo-drawer-fetch-{}", repo.id),
+                "refresh-cw",
+                14.0,
+                t.text2,
+            )
+            .into_any_element()
+        } else {
+            icon("refresh-cw", 14.0, t.text2).into_any_element()
+        };
         footer = footer.child(
-            drawer_chip(t, "repo-drawer-fetch", "refresh-cw", "Fetch").on_click(
-                cx.listener(move |this, _event, _window, cx| this.fetch_repo(&fetch_target, cx)),
-            ),
+            drawer_chip(t, "repo-drawer-fetch", fetch_leading, "Fetch").on_click(cx.listener(
+                move |this, _event, _window, cx| {
+                    if this.repo_op(&fetch_target.id).is_some() {
+                        return;
+                    }
+                    this.fetch_repo(&fetch_target, cx);
+                },
+            )),
         );
 
         let terminal_id = repo.id.clone();
         footer = footer.child(
-            drawer_chip(t, "repo-drawer-terminal", "terminal", "Terminal").on_click(cx.listener(
-                move |this, _event, _window, cx| this.open_repo_terminal(&terminal_id, cx),
-            )),
+            drawer_chip(
+                t,
+                "repo-drawer-terminal",
+                icon("terminal", 14.0, t.text2).into_any_element(),
+                "Terminal",
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.open_repo_terminal(&terminal_id, cx)
+            })),
         );
 
         if repo.has_remote {
             let github_id = repo.id.clone();
             footer = footer.child(
-                drawer_chip(t, "repo-drawer-github", "external-link", "GitHub").on_click(
-                    cx.listener(move |this, _event, _window, cx| {
-                        this.open_repo_remote(&github_id, cx);
-                    }),
-                ),
+                drawer_chip(
+                    t,
+                    "repo-drawer-github",
+                    icon("external-link", 14.0, t.text2).into_any_element(),
+                    "GitHub",
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.open_repo_remote(&github_id, cx);
+                })),
             );
         }
 
@@ -703,7 +762,7 @@ fn file_pair(t: &RepoglanceTokens, status: FileChangeStatus) -> StatusPair {
 fn drawer_sync_button(
     t: &RepoglanceTokens,
     id: &'static str,
-    icon_name: &'static str,
+    leading: AnyElement,
     label: String,
     background: Rgba,
 ) -> Stateful<Div> {
@@ -723,14 +782,14 @@ fn drawer_sync_button(
         .font_weight(W_SEMIBOLD)
         .cursor_pointer()
         .hover(|s| s.opacity(0.9))
-        .child(icon(icon_name, 15.0, on_fill))
+        .child(leading)
         .child(label)
 }
 
 fn drawer_chip(
     t: RepoglanceTokens,
     id: &'static str,
-    icon_name: &'static str,
+    leading: AnyElement,
     label: &'static str,
 ) -> Stateful<Div> {
     div()
@@ -749,7 +808,7 @@ fn drawer_chip(
         .font_weight(W_MEDIUM)
         .cursor_pointer()
         .hover(move |s| s.bg(t.hover))
-        .child(icon(icon_name, 14.0, t.text2))
+        .child(leading)
         .child(label)
 }
 

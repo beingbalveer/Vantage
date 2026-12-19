@@ -1,0 +1,713 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GitPulse — Repository Overview</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  content: [
+    "./screens/**/*.{html,js}",
+    "./components/**/*.{html,js}",
+    "./*.html",
+  ],
+  theme: {
+    extend: {
+      colors: {
+        primary: '#09090b',
+        'primary-hover': '#0a0a0d',
+        'on-primary': '#ffffff',
+        secondary: '#00668a',
+        neutral: '#fbf8ff',
+        accent: '#10b981',
+        surface: '#ffffff',
+        'on-surface': '#0f172a',
+        'on-surface-variant': '#475569',
+        'surface-dim': '#f8fafc',
+        'surface-container': '#f1f5f9',
+        background: '#ffffff',
+        'text-primary': '#0f172a',
+        'text-secondary': '#475569',
+        'text-muted': '#94a3b8',
+        border: '#e2e8f0',
+        outline: '#e2e8f0',
+        'border-subtle': '#f1f5f9',
+        error: '#ef4444',
+        success: '#10b981',
+      },
+      fontFamily: {
+        sans: ['"Geist"', 'sans-serif'],
+        display: ['"Geist"', 'sans-serif'],
+        headline: ['"Geist"', 'sans-serif'],
+        title: ['"Geist"', 'sans-serif'],
+        body: ['"Geist"', 'sans-serif'],
+        label: ['"Geist"', 'sans-serif'],
+      },
+      fontSize: {
+        'display-lg': ['48px', { lineHeight: '1.2', fontWeight: '700' }],
+        'display-lg-mobile': ['36px', { lineHeight: '1.25', fontWeight: '700' }],
+        'headline-lg': ['32px', { lineHeight: '1.25', fontWeight: '700' }],
+        'headline-md': ['28px', { lineHeight: '1.25', fontWeight: '600' }],
+        'headline-sm': ['24px', { lineHeight: '1.3', fontWeight: '600' }],
+        'title-lg': ['20px', { lineHeight: '1.3', fontWeight: '600' }],
+        'body-md': ['16px', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['14px', { lineHeight: '1.5', fontWeight: '400' }],
+        'label-sm': ['12px', { lineHeight: '1.5', fontWeight: '500' }],
+      },
+      borderRadius: {
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '6px',
+        lg: '8px',
+        xl: '12px',
+        full: '9999px',
+      },
+      spacing: {
+        xs: '4px',
+        sm: '8px',
+        md: '16px',
+        lg: '24px',
+        xl: '32px',
+      },
+      transitionDuration: {
+        fast: '150ms',
+        standard: '250ms',
+      },
+      transitionTimingFunction: {
+        fast: 'ease-out',
+        standard: 'ease-in-out',
+      },
+    },
+  },
+  plugins: [],
+};</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Geist+Mono:wght@400;500;600&amp;family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+    .font-mono { font-family: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body class="bg-surface-dim font-body text-text-primary antialiased select-none min-h-[1024px] flex flex-col" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+  <!-- TOP MACOS CHROME & SINGLE-LINE TOOLBAR -->
+  <header class="h-12 border-b border-border bg-surface px-md flex items-center justify-between gap-md sticky top-0 z-30">
+    <!-- Left: Window Controls + App Identity + Workspace Summary -->
+    <div class="flex items-center gap-md shrink-0">
+      <div class="flex items-center gap-xs pr-xs" aria-hidden="true">
+        <span class="w-3 h-3 rounded-full bg-error/75 inline-block"></span>
+        <span class="w-3 h-3 rounded-full bg-border inline-block"></span>
+        <span class="w-3 h-3 rounded-full bg-success/75 inline-block"></span>
+      </div>
+      <div class="h-4 w-px bg-border"></div>
+      <div class="flex items-center gap-sm">
+        <div class="w-6 h-6 rounded-md bg-primary text-on-primary flex items-center justify-center">
+          <span class="material-symbols-outlined text-body-sm">hub</span>
+        </div>
+        <span class="font-headline text-body-sm font-semibold text-text-primary whitespace-nowrap" data-design-text-token="body-sm">GitPulse</span>
+        <span class="text-text-secondary text-label-sm">/</span>
+        <span class="px-sm py-xs rounded bg-surface-container border border-border font-mono text-label-sm text-text-secondary whitespace-nowrap" data-design-text-token="label-sm">~/Developer</span>
+      </div>
+    </div>
+
+    <!-- Center: Global Search Pill -->
+    <div class="hidden md:flex flex-1 max-w-md justify-center">
+      <div class="w-full flex items-center justify-between gap-sm h-8 px-sm rounded-md bg-surface-dim border border-border text-text-secondary">
+        <div class="flex items-center gap-sm min-w-0">
+          <span class="material-symbols-outlined text-body-sm text-text-secondary shrink-0">search</span>
+          <input id="repoSearch" type="text" placeholder="Filter repositories, branches, PRs..." class="bg-transparent border-0 p-0 text-label-sm text-text-primary placeholder:text-text-secondary focus:ring-0 w-full">
+        </div>
+        <kbd class="px-xs py-0.5 rounded bg-surface border border-border font-mono text-label-sm text-text-secondary shrink-0">⌘K</kbd>
+      </div>
+    </div>
+
+    <!-- Right: Global Git Actions -->
+    <div class="flex items-center gap-sm shrink-0">
+      <button id="fetchAllBtn" type="button" class="h-8 px-sm rounded-md border border-border bg-surface hover:bg-surface-container text-text-primary flex items-center gap-xs transition-colors">
+        <span class="material-symbols-outlined text-body-sm text-text-secondary">sync</span>
+        <span class="text-label-sm font-medium whitespace-nowrap" data-design-text-token="label-sm">Fetch All</span>
+      </button>
+      <button type="button" class="h-8 px-sm rounded-md bg-primary hover:bg-primary-hover text-on-primary flex items-center gap-xs transition-colors">
+        <span class="material-symbols-outlined text-body-sm">add</span>
+        <span class="text-label-sm font-medium whitespace-nowrap" data-design-text-token="label-sm">Add Repo</span>
+      </button>
+      <button type="button" class="w-8 h-8 rounded-md border border-border bg-surface hover:bg-surface-container text-text-secondary flex items-center justify-center transition-colors" title="Settings">
+        <span class="material-symbols-outlined text-body-md">settings</span>
+      </button>
+      <div class="w-7 h-7 rounded-full bg-primary text-on-primary flex items-center justify-center text-label-sm font-medium shrink-0" data-design-text-token="label-sm">AL</div>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE: REPOSITORY TILES GRID -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-lg py-lg flex flex-col gap-md">
+
+    <!-- Subheader: Status Summary & Filter Pills (Strictly Single-Line) -->
+    <div class="flex flex-wrap items-center justify-between gap-md">
+      <div class="flex items-center gap-md">
+        <h1 class="font-headline text-title-lg text-text-primary" data-design-text-token="title-lg">Repositories</h1>
+        <div class="flex items-center gap-sm text-label-sm text-text-secondary tabular-nums">
+          <span class="px-sm py-xs rounded-full bg-surface border border-border font-medium" data-design-text-token="label-sm">6 total</span>
+          <span class="px-sm py-xs rounded-full bg-surface border border-border text-text-primary font-medium" data-design-text-token="label-sm">3 with local changes</span>
+          <span class="px-sm py-xs rounded-full bg-surface border border-border text-secondary font-medium" data-design-text-token="label-sm">11 open PRs</span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-sm">
+        <div class="flex items-center p-xs rounded-md bg-surface border border-border gap-xs" role="tablist" aria-label="Filter repositories">
+          <button type="button" data-filter="all" class="filter-btn px-sm py-xs rounded bg-primary text-on-primary text-label-sm font-medium transition-colors whitespace-nowrap">All</button>
+          <button type="button" data-filter="dirty" class="filter-btn px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium transition-colors whitespace-nowrap">Changes</button>
+          <button type="button" data-filter="sync" class="filter-btn px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium transition-colors whitespace-nowrap">Needs Sync</button>
+          <button type="button" data-filter="clean" class="filter-btn px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium transition-colors whitespace-nowrap">Clean</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- RECTANGULAR REPO TILES GRID -->
+    <section id="repoGrid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-md items-stretch">
+
+      <!-- TILE 1: ai-agent-core -->
+      <article data-repo="ai-agent-core" data-status="dirty sync" class="repo-tile group h-full bg-surface border border-border hover:border-primary rounded-xl p-md flex flex-col justify-between gap-md cursor-pointer transition-colors">
+        <div class="flex flex-col gap-sm">
+          <!-- Tile Top Row: Repo Name + Health Badge -->
+          <div class="flex items-start justify-between gap-sm">
+            <div class="flex items-center gap-sm min-w-0">
+              <div class="w-8 h-8 rounded-lg bg-surface-container border border-border flex items-center justify-center shrink-0 text-text-primary">
+                <span class="material-symbols-outlined text-body-md">folder_open</span>
+              </div>
+              <div class="min-w-0">
+                <h2 class="font-headline text-body-md font-semibold text-text-primary truncate" data-design-text-token="body-md">ai-agent-core</h2>
+                <p class="font-mono text-label-sm text-text-secondary truncate" data-design-text-token="label-sm">~/dev/ai-agent-core</p>
+              </div>
+            </div>
+            <span class="px-sm py-xs rounded-full bg-secondary/10 text-secondary text-label-sm font-medium whitespace-nowrap shrink-0 tabular-nums" data-design-text-token="label-sm">4 modified</span>
+          </div>
+
+          <!-- Branch + Fetch/Pull/Push Strip -->
+          <div class="flex items-center justify-between gap-sm px-sm py-sm rounded-lg bg-surface-dim border border-border-subtle">
+            <div class="flex items-center gap-xs min-w-0">
+              <span class="material-symbols-outlined text-body-sm text-text-secondary shrink-0">alt_route</span>
+              <span class="font-mono text-label-sm text-text-primary font-medium truncate" data-design-text-token="label-sm">feature/stream-diff</span>
+            </div>
+            <div class="flex items-center gap-sm shrink-0 font-mono text-label-sm tabular-nums">
+              <span class="inline-flex items-center gap-0.5 text-secondary font-medium" title="2 commits to pull">
+                <span class="material-symbols-outlined text-label-sm">arrow_downward</span>2
+              </span>
+              <span class="inline-flex items-center gap-0.5 text-text-primary font-medium" title="3 commits to push">
+                <span class="material-symbols-outlined text-label-sm">arrow_upward</span>3
+              </span>
+            </div>
+          </div>
+
+          <!-- Key Status Metrics Grid -->
+          <div class="grid grid-cols-3 gap-xs text-label-sm tabular-nums">
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary" data-design-text-token="label-sm">Fetch</span>
+              <span class="text-text-primary font-medium whitespace-nowrap" data-design-text-token="label-sm">2m ago</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary" data-design-text-token="label-sm">Open PRs</span>
+              <span class="text-text-primary font-medium whitespace-nowrap" data-design-text-token="label-sm">2 open</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary" data-design-text-token="label-sm">Diff</span>
+              <span class="font-mono font-medium whitespace-nowrap"><span class="text-secondary">+142</span> <span class="text-text-primary">-38</span></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tile Footer: Last Commit & Update -->
+        <div class="pt-sm border-t border-border-subtle flex items-center justify-between gap-sm text-label-sm">
+          <div class="flex items-center gap-xs min-w-0 text-text-secondary">
+            <span class="font-mono text-text-secondary shrink-0">a4f9c12</span>
+            <span class="truncate" data-design-text-token="label-sm">Optimize zero-copy buffer slicing</span>
+          </div>
+          <span class="text-text-secondary shrink-0 tabular-nums" data-design-text-token="label-sm">2m ago</span>
+        </div>
+      </article>
+
+      <!-- TILE 2: mobile-ui-kit -->
+      <article data-repo="mobile-ui-kit" data-status="clean" class="repo-tile group h-full bg-surface border border-border hover:border-primary rounded-xl p-md flex flex-col justify-between gap-md cursor-pointer transition-colors">
+        <div class="flex flex-col gap-sm">
+          <div class="flex items-start justify-between gap-sm">
+            <div class="flex items-center gap-sm min-w-0">
+              <div class="w-8 h-8 rounded-lg bg-surface-container border border-border flex items-center justify-center shrink-0 text-text-primary">
+                <span class="material-symbols-outlined text-body-md">folder_open</span>
+              </div>
+              <div class="min-w-0">
+                <h2 class="font-headline text-body-md font-semibold text-text-primary truncate" data-design-text-token="body-md">mobile-ui-kit</h2>
+                <p class="font-mono text-label-sm text-text-secondary truncate" data-design-text-token="label-sm">~/dev/mobile-ui-kit</p>
+              </div>
+            </div>
+            <span class="px-sm py-xs rounded-full bg-success/10 text-secondary text-label-sm font-medium whitespace-nowrap shrink-0" data-design-text-token="label-sm">Clean</span>
+          </div>
+
+          <div class="flex items-center justify-between gap-sm px-sm py-sm rounded-lg bg-surface-dim border border-border-subtle">
+            <div class="flex items-center gap-xs min-w-0">
+              <span class="material-symbols-outlined text-body-sm text-text-secondary shrink-0">alt_route</span>
+              <span class="font-mono text-label-sm text-text-primary font-medium truncate" data-design-text-token="label-sm">main</span>
+            </div>
+            <div class="flex items-center gap-xs shrink-0 font-mono text-label-sm text-secondary">
+              <span class="material-symbols-outlined text-label-sm">check_circle</span>
+              <span>Synced</span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-xs text-label-sm tabular-nums">
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Fetch</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">5m ago</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Open PRs</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">1 open</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Branches</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">8 local</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pt-sm border-t border-border-subtle flex items-center justify-between gap-sm text-label-sm">
+          <div class="flex items-center gap-xs min-w-0 text-text-secondary">
+            <span class="font-mono text-text-secondary shrink-0">9c2e81b</span>
+            <span class="truncate">Refine bottom sheet spring physics</span>
+          </div>
+          <span class="text-text-secondary shrink-0 tabular-nums">18m ago</span>
+        </div>
+      </article>
+
+      <!-- TILE 3: edge-runtime -->
+      <article data-repo="edge-runtime" data-status="dirty sync" class="repo-tile group h-full bg-surface border border-border hover:border-primary rounded-xl p-md flex flex-col justify-between gap-md cursor-pointer transition-colors">
+        <div class="flex flex-col gap-sm">
+          <div class="flex items-start justify-between gap-sm">
+            <div class="flex items-center gap-sm min-w-0">
+              <div class="w-8 h-8 rounded-lg bg-surface-container border border-border flex items-center justify-center shrink-0 text-text-primary">
+                <span class="material-symbols-outlined text-body-md">folder_open</span>
+              </div>
+              <div class="min-w-0">
+                <h2 class="font-headline text-body-md font-semibold text-text-primary truncate">edge-runtime</h2>
+                <p class="font-mono text-label-sm text-text-secondary truncate">~/dev/edge-runtime</p>
+              </div>
+            </div>
+            <span class="px-sm py-xs rounded-full bg-secondary/10 text-secondary text-label-sm font-medium whitespace-nowrap shrink-0 tabular-nums">2 modified</span>
+          </div>
+
+          <div class="flex items-center justify-between gap-sm px-sm py-sm rounded-lg bg-surface-dim border border-border-subtle">
+            <div class="flex items-center gap-xs min-w-0">
+              <span class="material-symbols-outlined text-body-sm text-text-secondary shrink-0">alt_route</span>
+              <span class="font-mono text-label-sm text-text-primary font-medium truncate">fix/worker-pool-leak</span>
+            </div>
+            <div class="flex items-center gap-sm shrink-0 font-mono text-label-sm tabular-nums">
+              <span class="inline-flex items-center gap-0.5 text-secondary font-medium" title="4 commits to pull">
+                <span class="material-symbols-outlined text-label-sm">arrow_downward</span>4
+              </span>
+              <span class="inline-flex items-center gap-0.5 text-text-primary font-medium" title="1 commit to push">
+                <span class="material-symbols-outlined text-label-sm">arrow_upward</span>1
+              </span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-xs text-label-sm tabular-nums">
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Fetch</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">1m ago</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Open PRs</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">3 open</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Diff</span>
+              <span class="font-mono font-medium whitespace-nowrap"><span class="text-secondary">+29</span> <span class="text-text-primary">-11</span></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pt-sm border-t border-border-subtle flex items-center justify-between gap-sm text-label-sm">
+          <div class="flex items-center gap-xs min-w-0 text-text-secondary">
+            <span class="font-mono text-text-secondary shrink-0">7f1d04a</span>
+            <span class="truncate">Release isolate handles on timeout</span>
+          </div>
+          <span class="text-text-secondary shrink-0 tabular-nums">34m ago</span>
+        </div>
+      </article>
+
+      <!-- TILE 4: design-tokens -->
+      <article data-repo="design-tokens" data-status="sync" class="repo-tile group h-full bg-surface border border-border hover:border-primary rounded-xl p-md flex flex-col justify-between gap-md cursor-pointer transition-colors">
+        <div class="flex flex-col gap-sm">
+          <div class="flex items-start justify-between gap-sm">
+            <div class="flex items-center gap-sm min-w-0">
+              <div class="w-8 h-8 rounded-lg bg-surface-container border border-border flex items-center justify-center shrink-0 text-text-primary">
+                <span class="material-symbols-outlined text-body-md">folder_open</span>
+              </div>
+              <div class="min-w-0">
+                <h2 class="font-headline text-body-md font-semibold text-text-primary truncate">design-tokens</h2>
+                <p class="font-mono text-label-sm text-text-secondary truncate">~/dev/design-tokens</p>
+              </div>
+            </div>
+            <span class="px-sm py-xs rounded-full bg-surface-container text-text-secondary text-label-sm font-medium whitespace-nowrap shrink-0">Ahead</span>
+          </div>
+
+          <div class="flex items-center justify-between gap-sm px-sm py-sm rounded-lg bg-surface-dim border border-border-subtle">
+            <div class="flex items-center gap-xs min-w-0">
+              <span class="material-symbols-outlined text-body-sm text-text-secondary shrink-0">alt_route</span>
+              <span class="font-mono text-label-sm text-text-primary font-medium truncate">release/v2.4</span>
+            </div>
+            <div class="flex items-center gap-sm shrink-0 font-mono text-label-sm tabular-nums">
+              <span class="inline-flex items-center gap-0.5 text-text-secondary">
+                <span class="material-symbols-outlined text-label-sm">arrow_downward</span>0
+              </span>
+              <span class="inline-flex items-center gap-0.5 text-text-primary font-medium" title="2 commits to push">
+                <span class="material-symbols-outlined text-label-sm">arrow_upward</span>2
+              </span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-xs text-label-sm tabular-nums">
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Fetch</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">12m ago</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Open PRs</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">1 open</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Branches</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">5 local</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pt-sm border-t border-border-subtle flex items-center justify-between gap-sm text-label-sm">
+          <div class="flex items-center gap-xs min-w-0 text-text-secondary">
+            <span class="font-mono text-text-secondary shrink-0">3e8b55c</span>
+            <span class="truncate">Add Geist Mono code scale tokens</span>
+          </div>
+          <span class="text-text-secondary shrink-0 tabular-nums">1h ago</span>
+        </div>
+      </article>
+
+      <!-- TILE 5: billing-service -->
+      <article data-repo="billing-service" data-status="dirty sync" class="repo-tile group h-full bg-surface border border-border hover:border-primary rounded-xl p-md flex flex-col justify-between gap-md cursor-pointer transition-colors">
+        <div class="flex flex-col gap-sm">
+          <div class="flex items-start justify-between gap-sm">
+            <div class="flex items-center gap-sm min-w-0">
+              <div class="w-8 h-8 rounded-lg bg-surface-container border border-border flex items-center justify-center shrink-0 text-text-primary">
+                <span class="material-symbols-outlined text-body-md">folder_open</span>
+              </div>
+              <div class="min-w-0">
+                <h2 class="font-headline text-body-md font-semibold text-text-primary truncate">billing-service</h2>
+                <p class="font-mono text-label-sm text-text-secondary truncate">~/dev/billing-service</p>
+              </div>
+            </div>
+            <span class="px-sm py-xs rounded-full bg-error/10 text-text-primary text-label-sm font-medium whitespace-nowrap shrink-0 tabular-nums">1 conflict</span>
+          </div>
+
+          <div class="flex items-center justify-between gap-sm px-sm py-sm rounded-lg bg-surface-dim border border-border-subtle">
+            <div class="flex items-center gap-xs min-w-0">
+              <span class="material-symbols-outlined text-body-sm text-text-secondary shrink-0">alt_route</span>
+              <span class="font-mono text-label-sm text-text-primary font-medium truncate">chore/stripe-webhook-v3</span>
+            </div>
+            <div class="flex items-center gap-sm shrink-0 font-mono text-label-sm tabular-nums">
+              <span class="inline-flex items-center gap-0.5 text-secondary font-medium" title="1 commit to pull">
+                <span class="material-symbols-outlined text-label-sm">arrow_downward</span>1
+              </span>
+              <span class="inline-flex items-center gap-0.5 text-text-secondary">
+                <span class="material-symbols-outlined text-label-sm">arrow_upward</span>0
+              </span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-xs text-label-sm tabular-nums">
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Fetch</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">42m ago</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Open PRs</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">4 open</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Stashes</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">3 stashed</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pt-sm border-t border-border-subtle flex items-center justify-between gap-sm text-label-sm">
+          <div class="flex items-center gap-xs min-w-0 text-text-secondary">
+            <span class="font-mono text-text-secondary shrink-0">f02a77d</span>
+            <span class="truncate">Handle idempotency key rotation</span>
+          </div>
+          <span class="text-text-secondary shrink-0 tabular-nums">2h ago</span>
+        </div>
+      </article>
+
+      <!-- TILE 6: docs-portal -->
+      <article data-repo="docs-portal" data-status="clean" class="repo-tile group h-full bg-surface border border-border hover:border-primary rounded-xl p-md flex flex-col justify-between gap-md cursor-pointer transition-colors">
+        <div class="flex flex-col gap-sm">
+          <div class="flex items-start justify-between gap-sm">
+            <div class="flex items-center gap-sm min-w-0">
+              <div class="w-8 h-8 rounded-lg bg-surface-container border border-border flex items-center justify-center shrink-0 text-text-primary">
+                <span class="material-symbols-outlined text-body-md">folder_open</span>
+              </div>
+              <div class="min-w-0">
+                <h2 class="font-headline text-body-md font-semibold text-text-primary truncate">docs-portal</h2>
+                <p class="font-mono text-label-sm text-text-secondary truncate">~/dev/docs-portal</p>
+              </div>
+            </div>
+            <span class="px-sm py-xs rounded-full bg-success/10 text-secondary text-label-sm font-medium whitespace-nowrap shrink-0">Clean</span>
+          </div>
+
+          <div class="flex items-center justify-between gap-sm px-sm py-sm rounded-lg bg-surface-dim border border-border-subtle">
+            <div class="flex items-center gap-xs min-w-0">
+              <span class="material-symbols-outlined text-body-sm text-text-secondary shrink-0">alt_route</span>
+              <span class="font-mono text-label-sm text-text-primary font-medium truncate">main</span>
+            </div>
+            <div class="flex items-center gap-xs shrink-0 font-mono text-label-sm text-secondary">
+              <span class="material-symbols-outlined text-label-sm">check_circle</span>
+              <span>Synced</span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-xs text-label-sm tabular-nums">
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Fetch</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">8m ago</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Open PRs</span>
+              <span class="text-text-secondary font-medium whitespace-nowrap">0 open</span>
+            </div>
+            <div class="px-sm py-xs rounded-md bg-surface-dim border border-border-subtle flex flex-col">
+              <span class="text-text-secondary">Branches</span>
+              <span class="text-text-primary font-medium whitespace-nowrap">4 local</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pt-sm border-t border-border-subtle flex items-center justify-between gap-sm text-label-sm">
+          <div class="flex items-center gap-xs min-w-0 text-text-secondary">
+            <span class="font-mono text-text-secondary shrink-0">8d11c40</span>
+            <span class="truncate">Update CLI flags reference</span>
+          </div>
+          <span class="text-text-secondary shrink-0 tabular-nums">Yesterday</span>
+        </div>
+      </article>
+
+    </section>
+  </main>
+
+  <!-- INTERACTIVE FULL-SCREEN REPO DIALOG (OPENS WHEN ANY TILE IS CLICKED) -->
+  <div id="repoDialog" hidden class="fixed inset-0 z-50 bg-primary/30 p-md flex items-center justify-center">
+    <div class="w-full h-full max-w-7xl bg-surface border border-border rounded-xl shadow-xl flex flex-col overflow-hidden">
+      <!-- Single-line Dialog Header -->
+      <div class="h-12 border-b border-border bg-surface-dim px-md flex items-center justify-between gap-md shrink-0">
+        <div class="flex items-center gap-sm min-w-0">
+          <button id="closeDialogBtn" type="button" class="h-7 px-sm rounded-md border border-border bg-surface hover:bg-surface-container text-text-primary flex items-center gap-xs text-label-sm font-medium transition-colors">
+            <span class="material-symbols-outlined text-body-sm">close</span>
+            <span>Close</span>
+            <kbd class="font-mono text-text-muted">Esc</kbd>
+          </button>
+          <div class="h-4 w-px bg-border"></div>
+          <span id="dialogRepoName" class="font-headline text-body-sm font-semibold text-text-primary truncate">ai-agent-core</span>
+          <span class="text-text-muted">/</span>
+          <span id="dialogBranchName" class="font-mono text-label-sm text-text-secondary truncate">feature/stream-diff</span>
+        </div>
+
+        <!-- Repo-Specific Tabs -->
+        <div class="flex items-center gap-xs bg-surface border border-border rounded-md p-xs">
+          <button type="button" data-tab="changes" class="dialog-tab px-sm py-xs rounded bg-primary text-on-primary text-label-sm font-medium">Changes</button>
+          <button type="button" data-tab="commits" class="dialog-tab px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium">Commits</button>
+          <button type="button" data-tab="branches" class="dialog-tab px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium">Branches</button>
+          <button type="button" data-tab="prs" class="dialog-tab px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium">Pull Requests</button>
+        </div>
+
+        <!-- Sync Controls -->
+        <div class="flex items-center gap-xs shrink-0">
+          <button type="button" class="h-7 px-sm rounded-md border border-border bg-surface hover:bg-surface-container text-text-primary flex items-center gap-xs text-label-sm font-medium">
+            <span class="material-symbols-outlined text-body-sm text-text-secondary">sync</span>
+            <span>Fetch</span>
+          </button>
+          <button type="button" class="h-7 px-sm rounded-md border border-border bg-surface hover:bg-surface-container text-text-primary flex items-center gap-xs font-mono text-label-sm">
+            <span class="material-symbols-outlined text-body-sm text-secondary">arrow_downward</span>
+            <span>2</span>
+          </button>
+          <button type="button" class="h-7 px-sm rounded-md border border-border bg-surface hover:bg-surface-container text-text-primary flex items-center gap-xs font-mono text-label-sm">
+            <span class="material-symbols-outlined text-body-sm text-text-primary">arrow_upward</span>
+            <span>3</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Dialog Content Area -->
+      <div class="flex-1 flex overflow-hidden">
+        <div id="tab-changes" class="dialog-panel flex-1 flex overflow-hidden">
+          <aside class="w-72 border-r border-border bg-surface-dim p-md flex flex-col justify-between shrink-0">
+            <div class="flex flex-col gap-sm">
+              <div class="text-label-sm font-semibold text-text-secondary uppercase tracking-wider">Changed Files (4)</div>
+              <div class="flex flex-col gap-xs font-mono text-label-sm">
+                <div class="px-sm py-xs rounded bg-surface border border-border text-text-primary flex items-center justify-between">
+                  <span class="truncate">stream_parser.ts</span>
+                  <span class="text-secondary">+38 -12</span>
+                </div>
+                <div class="px-sm py-xs rounded hover:bg-surface text-text-secondary flex items-center justify-between">
+                  <span class="truncate">worker_bridge.ts</span>
+                  <span class="text-secondary">+45 -8</span>
+                </div>
+                <div class="px-sm py-xs rounded hover:bg-surface text-text-secondary flex items-center justify-between">
+                  <span class="truncate">hunk_index.ts</span>
+                  <span class="text-secondary">+59 -18</span>
+                </div>
+              </div>
+            </div>
+            <div class="flex flex-col gap-sm pt-md border-t border-border">
+              <input type="text" value="feat: zero-copy buffer slicing" class="w-full rounded-md border border-border bg-surface px-sm py-xs text-label-sm text-text-primary">
+              <button type="button" class="w-full py-sm rounded-md bg-primary hover:bg-primary-hover text-on-primary text-label-sm font-medium">Commit Staged</button>
+            </div>
+          </aside>
+          <div class="flex-1 bg-surface p-md overflow-auto font-mono text-label-sm">
+            <div class="mb-sm pb-sm border-b border-border flex items-center justify-between text-text-secondary">
+              <span>src/diff/stream_parser.ts</span>
+              <span>Unified Diff</span>
+            </div>
+            <div class="space-y-xs">
+              <div class="px-sm py-0.5 text-text-muted">41 41   export function parseChunk(buf: Uint8Array) {</div>
+              <div class="px-sm py-0.5 bg-error/10 text-text-primary">42    - const lines = buf.toString().split(&#39;\n&#39;);</div>
+              <div class="px-sm py-0.5 bg-success/10 text-secondary">   42 + const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);</div>
+              <div class="px-sm py-0.5 bg-success/10 text-secondary">   43 + return sliceHunkOffsets(view);</div>
+              <div class="px-sm py-0.5 text-text-muted">43 44   }</div>
+            </div>
+          </div>
+        </div>
+        <div id="tab-commits" hidden class="dialog-panel flex-1 p-lg overflow-auto">
+          <div class="text-body-md font-semibold text-text-primary mb-md">Recent Commits</div>
+          <div class="border border-border rounded-lg divide-y divide-border bg-surface">
+            <div class="p-md flex items-center justify-between text-body-sm">
+              <div class="flex items-center gap-md"><span class="font-mono text-text-muted">a4f9c12</span><span class="font-medium text-text-primary">Optimize zero-copy buffer slicing</span></div>
+              <span class="text-text-muted text-label-sm">alex.chen · 2m ago</span>
+            </div>
+            <div class="p-md flex items-center justify-between text-body-sm">
+              <div class="flex items-center gap-md"><span class="font-mono text-text-muted">8c12e04</span><span class="font-medium text-text-primary">Add worker thread byte offset emitter</span></div>
+              <span class="text-text-muted text-label-sm">alex.chen · 1h ago</span>
+            </div>
+          </div>
+        </div>
+        <div id="tab-branches" hidden class="dialog-panel flex-1 p-lg overflow-auto">
+          <div class="text-body-md font-semibold text-text-primary mb-md">Branches (12)</div>
+          <div class="border border-border rounded-lg divide-y divide-border bg-surface font-mono text-label-sm">
+            <div class="p-md flex items-center justify-between"><span class="text-text-primary font-semibold">feature/stream-diff (current)</span><span class="text-text-muted">↑3 ↓2</span></div>
+            <div class="p-md flex items-center justify-between"><span class="text-text-secondary">main</span><span class="text-secondary">Synced</span></div>
+          </div>
+        </div>
+        <div id="tab-prs" hidden class="dialog-panel flex-1 p-lg overflow-auto">
+          <div class="text-body-md font-semibold text-text-primary mb-md">Open Pull Requests (2)</div>
+          <div class="border border-border rounded-lg divide-y divide-border bg-surface text-body-sm">
+            <div class="p-md flex items-center justify-between"><span class="font-medium text-text-primary">#142: Optimize streaming diff parser with zero-copy buffer slicing</span><span class="text-secondary text-label-sm font-medium">5/5 checks passing</span></div>
+            <div class="p-md flex items-center justify-between"><span class="font-medium text-text-primary">#139: Fix worker pool memory retention on large diffs</span><span class="text-secondary text-label-sm font-medium">In review</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var tiles = document.querySelectorAll('.repo-tile');
+      var filterBtns = document.querySelectorAll('.filter-btn');
+      var searchInput = document.getElementById('repoSearch');
+      var dialog = document.getElementById('repoDialog');
+      var closeBtn = document.getElementById('closeDialogBtn');
+      var dialogRepo = document.getElementById('dialogRepoName');
+      var dialogBranch = document.getElementById('dialogBranchName');
+      var tabBtns = document.querySelectorAll('.dialog-tab');
+      var panels = document.querySelectorAll('.dialog-panel');
+
+      filterBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var filter = btn.getAttribute('data-filter');
+          filterBtns.forEach(function (b) {
+            b.classList.remove('bg-primary', 'text-on-primary');
+            b.classList.add('text-text-secondary');
+          });
+          btn.classList.add('bg-primary', 'text-on-primary');
+          btn.classList.remove('text-text-secondary');
+
+          tiles.forEach(function (tile) {
+            var status = tile.getAttribute('data-status') || '';
+            if (filter === 'all' || status.indexOf(filter) !== -1) {
+              tile.removeAttribute('hidden');
+            } else {
+              tile.setAttribute('hidden', '');
+            }
+          });
+        });
+      });
+
+      if (searchInput) {
+        searchInput.addEventListener('input', function () {
+          var q = searchInput.value.toLowerCase();
+          tiles.forEach(function (tile) {
+            var text = tile.textContent.toLowerCase();
+            if (text.indexOf(q) !== -1) {
+              tile.removeAttribute('hidden');
+            } else {
+              tile.setAttribute('hidden', '');
+            }
+          });
+        });
+      }
+
+      tiles.forEach(function (tile) {
+        tile.addEventListener('click', function () {
+          var name = tile.querySelector('h2').textContent;
+          var branch = tile.querySelectorAll('.font-mono')[1].textContent;
+          dialogRepo.textContent = name;
+          dialogBranch.textContent = branch;
+          dialog.removeAttribute('hidden');
+        });
+      });
+
+      function closeDialog() {
+        dialog.setAttribute('hidden', '');
+      }
+
+      closeBtn.addEventListener('click', closeDialog);
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') closeDialog();
+      });
+
+      tabBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var target = btn.getAttribute('data-tab');
+          tabBtns.forEach(function (b) {
+            b.classList.remove('bg-primary', 'text-on-primary');
+            b.classList.add('text-text-secondary');
+          });
+          btn.classList.add('bg-primary', 'text-on-primary');
+          btn.classList.remove('text-text-secondary');
+          panels.forEach(function (p) {
+            if (p.id === 'tab-' + target) p.removeAttribute('hidden');
+            else p.setAttribute('hidden', '');
+          });
+        });
+      });
+    })();
+  </script>
+
+
+</body></html>

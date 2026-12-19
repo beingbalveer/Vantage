@@ -10,26 +10,28 @@
 //! - no undo/redo history and no drag-to-select.
 //!
 //! Those are tracked as a larger input replacement, not something this module
-//! pretends to solve. Keyboard editing, selection, copy/cut/paste and a visible
-//! focus ring are implemented here.
+//! pretends to solve. Keyboard editing, selection and copy/cut/paste are
+//! implemented here.
+//!
+//! Fields draw no focus ring and never change their border on focus: the
+//! caret is the only focus indicator, matching the design's flat fields.
 
 use gpui::{
     div, point, prelude::*, px, ClipboardItem, Div, ElementId, KeyDownEvent, ScrollHandle, Styled,
 };
 
-use crate::theme::{Theme, FONT_SANS, LH_SM, LH_XS, TEXT_SM, TEXT_XS};
+use crate::theme::{alpha, font_sizes, TextArea, Theme, LH_SM, LH_XS, REPOGLANCE_FONT_SANS};
 
-use super::focus::focus_ring;
 use super::text::Txt;
-use super::tokens::{RADIUS_SM, ROW_CONTROL_HEIGHT};
+use super::tokens::{RADIUS_CONTROL, ROW_CONTROL_HEIGHT};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FieldVariant {
-    /// `px-3 py-2 text-sm` inside the add-repository modal.
+    /// Roomiest field: the add-repository modal (12 / 8 padding, 13 px text).
     Form,
-    /// `px-2.5 py-1.5 text-xs` for the sidebar "new group" row.
+    /// Compact field: the sidebar "new group" row (10 / 6 padding, 12 px text).
     Small,
-    /// `pl-8 pr-3 py-1.5 text-xs` with a leading search icon.
+    /// 32 px search field with a leading magnifier and a 34 px text inset.
     Search,
     /// One-line control pinned to [`ROW_CONTROL_HEIGHT`]: the commit message
     /// field, which has to line up with the button beside it and must not
@@ -392,41 +394,26 @@ pub fn field(
     text_id: ElementId,
 ) -> Div {
     let (pad_x, pad_y, line_height, font_size) = match variant {
-        FieldVariant::Form => (px(12.0), px(8.0), LH_SM, TEXT_SM),
-        FieldVariant::Small => (px(10.0), px(8.0), LH_XS, TEXT_XS),
-        // Dashboard search: 40 px field with room for the magnifier and the
-        // ⌘K key cap inside its edges.
-        FieldVariant::Search => (px(12.0), px(0.0), px(20.0), TEXT_SM),
+        FieldVariant::Form => (px(12.0), px(8.0), LH_SM, 13.0),
+        FieldVariant::Small => (px(10.0), px(6.0), LH_XS, 12.0),
+        // Compact 32 px search field with room for the leading magnifier.
+        FieldVariant::Search => (px(12.0), px(0.0), px(20.0), 13.0),
         // No vertical padding: the height comes from the token below, which
         // keeps the field and the button beside it on one baseline.
-        FieldVariant::Row => (px(10.0), px(0.0), LH_SM, TEXT_SM),
+        FieldVariant::Row => (px(10.0), px(0.0), LH_SM, 13.0),
     };
-    let sizes = crate::theme::font_sizes();
-    let font_size = sizes.size(font_size, crate::theme::TextArea::Interface);
-    let line_height = sizes.line(line_height, crate::theme::TextArea::Interface);
+    let g = theme.repoglance;
+    let sizes = font_sizes();
+    let font_size = sizes.size(font_size, TextArea::Interface);
+    let line_height = sizes.line(line_height, TextArea::Interface);
     let left_pad = if variant == FieldVariant::Search {
-        px(40.0)
+        px(34.0)
     } else {
         pad_x
     };
-    let radius = if variant == FieldVariant::Search {
-        10.0
-    } else {
-        RADIUS_SM
-    };
-    let border_color = if focused {
-        theme.focus_ring
-    } else if variant == FieldVariant::Search {
-        theme.tiles.control_border
-    } else {
-        theme.field_border
-    };
-    let background = if variant == FieldVariant::Search {
-        theme.tiles.surface_muted
-    } else {
-        theme.field_bg
-    };
 
+    // Every variant shares the same flat chrome: a tinted field fill, a
+    // control radius and no border at all, so focus can never repaint it.
     let mut root = div()
         .flex()
         .items_center()
@@ -435,29 +422,21 @@ pub fn field(
         .pl(left_pad)
         .pr(pad_x)
         .py(pad_y)
-        .rounded(px(radius))
-        .border_1()
-        .border_color(border_color)
-        .bg(background)
+        .rounded(px(RADIUS_CONTROL))
+        .bg(g.field)
         .cursor_text()
-        .font_family(FONT_SANS)
+        .font_family(REPOGLANCE_FONT_SANS)
         .text_size(px(font_size))
         .line_height(line_height)
-        .fg(theme.field_text);
-
-    // A spread-only ring makes keyboard focus visible without changing the
-    // control's size, so focusing cannot shift the row it sits in.
-    if focused {
-        root = root.shadow(focus_ring(theme));
-    }
+        .fg(g.text);
 
     // Fixed heights keep controls aligned with their neighbours: the row
-    // field stays pinned to the compact control height and the dashboard
-    // search matches the 40 px header buttons.
+    // field stays pinned to the compact control height and the search field
+    // matches the header buttons.
     if variant.fixed_height() {
         root = root.h(px(ROW_CONTROL_HEIGHT));
     } else if variant == FieldVariant::Search {
-        root = root.h(px(40.0));
+        root = root.h(px(32.0));
     }
 
     // The text row is its own clipping scroller: `overflow_x_scroll` keeps
@@ -481,17 +460,12 @@ pub fn field(
     }
 
     if empty && !focused {
-        let placeholder_color = if variant == FieldVariant::Search {
-            theme.tiles.text_muted
-        } else {
-            theme.placeholder
-        };
         text_row = text_row.child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .fg(placeholder_color)
+                .fg(g.muted)
                 .child(placeholder),
         );
         return finish(root.child(text_row), theme, variant);
@@ -502,7 +476,7 @@ pub fn field(
             .w(px(1.0))
             .h(px(font_size + 2.0))
             .flex_shrink_0()
-            .bg(theme.selection_handle)
+            .bg(g.text)
     };
 
     if empty {
@@ -535,11 +509,9 @@ pub fn field(
         if state.caret == start {
             text_row = text_row.child(caret_bar());
         }
-        text_row = text_row.child(span(head)).child(
-            span(selected)
-                .rounded(px(2.0))
-                .bg(crate::theme::alpha(theme.accent, 0.20)),
-        );
+        text_row = text_row
+            .child(span(head))
+            .child(span(selected).rounded(px(2.0)).bg(alpha(g.accent, 0.20)));
         if state.caret != start {
             text_row = text_row.child(caret_bar());
         }
@@ -560,9 +532,9 @@ fn finish(mut root: Div, theme: &Theme, variant: FieldVariant) -> Div {
         root = root.relative().child(
             div()
                 .absolute()
-                .left(px(14.0))
-                .top(px(12.0))
-                .child(crate::icons::icon("search", 16.0, theme.tiles.text_muted)),
+                .left(px(10.0))
+                .top(px(8.0))
+                .child(crate::icons::icon("search", 16.0, theme.repoglance.muted)),
         );
     }
     root

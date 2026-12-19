@@ -1,0 +1,464 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GitPulse — ai-agent-core Workbench Dialog</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  content: [
+    "./screens/**/*.{html,js}",
+    "./components/**/*.{html,js}",
+    "./*.html",
+  ],
+  theme: {
+    extend: {
+      colors: {
+        primary: '#09090b',
+        'primary-hover': '#0a0a0d',
+        'on-primary': '#ffffff',
+        secondary: '#00668a',
+        neutral: '#fbf8ff',
+        accent: '#10b981',
+        surface: '#ffffff',
+        'on-surface': '#0f172a',
+        'on-surface-variant': '#475569',
+        'surface-dim': '#f8fafc',
+        'surface-container': '#f1f5f9',
+        background: '#ffffff',
+        'text-primary': '#0f172a',
+        'text-secondary': '#475569',
+        'text-muted': '#94a3b8',
+        border: '#e2e8f0',
+        outline: '#e2e8f0',
+        'border-subtle': '#f1f5f9',
+        error: '#ef4444',
+        success: '#10b981',
+      },
+      fontFamily: {
+        sans: ['"Geist"', 'sans-serif'],
+        display: ['"Geist"', 'sans-serif'],
+        headline: ['"Geist"', 'sans-serif'],
+        title: ['"Geist"', 'sans-serif'],
+        body: ['"Geist"', 'sans-serif'],
+        label: ['"Geist"', 'sans-serif'],
+      },
+      fontSize: {
+        'display-lg': ['48px', { lineHeight: '1.2', fontWeight: '700' }],
+        'display-lg-mobile': ['36px', { lineHeight: '1.25', fontWeight: '700' }],
+        'headline-lg': ['32px', { lineHeight: '1.25', fontWeight: '700' }],
+        'headline-md': ['28px', { lineHeight: '1.25', fontWeight: '600' }],
+        'headline-sm': ['24px', { lineHeight: '1.3', fontWeight: '600' }],
+        'title-lg': ['20px', { lineHeight: '1.3', fontWeight: '600' }],
+        'body-md': ['16px', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['14px', { lineHeight: '1.5', fontWeight: '400' }],
+        'label-sm': ['12px', { lineHeight: '1.5', fontWeight: '500' }],
+      },
+      borderRadius: {
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '6px',
+        lg: '8px',
+        xl: '12px',
+        full: '9999px',
+      },
+      spacing: {
+        xs: '4px',
+        sm: '8px',
+        md: '16px',
+        lg: '24px',
+        xl: '32px',
+      },
+      transitionDuration: {
+        fast: '150ms',
+        standard: '250ms',
+      },
+      transitionTimingFunction: {
+        fast: 'ease-out',
+        standard: 'ease-in-out',
+      },
+    },
+  },
+  plugins: [],
+};</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Geist+Mono:wght@400;500;600&amp;family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+    .font-mono { font-family: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body class="bg-surface-dim font-body text-text-primary antialiased select-none min-h-[1024px] flex flex-col" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+  <!-- DIMMED BACKGROUND: REPO TILES GRID -->
+  <div class="fixed inset-0 overflow-hidden pointer-events-none opacity-35">
+    <header class="h-12 border-b border-border bg-surface px-md flex items-center justify-between">
+      <div class="flex items-center gap-md">
+        <div class="flex items-center gap-xs">
+          <span class="w-3 h-3 rounded-full bg-border inline-block"></span>
+          <span class="w-3 h-3 rounded-full bg-border inline-block"></span>
+          <span class="w-3 h-3 rounded-full bg-border inline-block"></span>
+        </div>
+        <span class="font-headline text-body-sm font-semibold text-text-primary">GitPulse</span>
+      </div>
+    </header>
+    <div class="max-w-7xl mx-auto p-lg grid grid-cols-3 gap-md">
+      <div class="h-44 rounded-xl border border-border bg-surface"></div>
+      <div class="h-44 rounded-xl border border-border bg-surface"></div>
+      <div class="h-44 rounded-xl border border-border bg-surface"></div>
+      <div class="h-44 rounded-xl border border-border bg-surface"></div>
+      <div class="h-44 rounded-xl border border-border bg-surface"></div>
+      <div class="h-44 rounded-xl border border-border bg-surface"></div>
+    </div>
+  </div>
+
+  <!-- FULL-SCREEN REPOSITORY DIALOG OVERLAY -->
+  <div class="relative z-20 min-h-[1024px] bg-primary/25 p-md flex flex-col" data-stitch-vh="min-h-[1024px]===min-h-screen">
+    <div class="flex-1 w-full max-w-7xl mx-auto bg-surface border border-border rounded-xl shadow-xl flex flex-col overflow-hidden">
+
+      <!-- DIALOG TOP BAR (STRICTLY SINGLE-LINE) -->
+      <header class="h-12 border-b border-border bg-surface-dim px-md flex items-center justify-between gap-md shrink-0">
+        <!-- Left: Back/Close + Repo & Branch Selector -->
+        <div class="flex items-center gap-sm min-w-0">
+          <button type="button" class="h-7 px-sm rounded-md border border-border bg-surface hover:bg-surface-container text-text-primary flex items-center gap-xs transition-colors shrink-0" title="Back to all repositories">
+            <span class="material-symbols-outlined text-body-sm">arrow_back</span>
+            <span class="text-label-sm font-medium whitespace-nowrap" data-design-text-token="label-sm">All Repos</span>
+            <kbd class="font-mono text-label-sm text-text-secondary ml-xs">Esc</kbd>
+          </button>
+
+          <div class="h-4 w-px bg-border shrink-0"></div>
+
+          <button type="button" class="h-7 px-sm rounded-md border border-border bg-surface hover:bg-surface-container flex items-center gap-xs min-w-0 transition-colors">
+            <span class="material-symbols-outlined text-body-sm text-text-secondary shrink-0">folder_open</span>
+            <span class="font-headline text-label-sm font-medium text-text-primary truncate" data-design-text-token="label-sm">ai-agent-core</span>
+            <span class="text-text-secondary">/</span>
+            <span class="material-symbols-outlined text-label-sm text-text-secondary shrink-0">alt_route</span>
+            <span class="font-mono text-label-sm text-text-secondary truncate" data-design-text-token="label-sm">feature/stream-diff</span>
+            <span class="material-symbols-outlined text-label-sm text-text-secondary shrink-0">expand_more</span>
+          </button>
+        </div>
+
+        <!-- Center: Repo-Specific Views (Changes, Commits, Branches, PRs) -->
+        <nav class="flex items-center gap-xs bg-surface border border-border rounded-md p-xs shrink-0" aria-label="Repository sections">
+          <button type="button" data-tab="changes" class="wb-tab px-sm py-xs rounded bg-primary text-on-primary text-label-sm font-medium flex items-center gap-xs whitespace-nowrap transition-colors">
+            <span class="material-symbols-outlined text-label-sm">difference</span>
+            <span>Changes</span>
+            <span class="font-mono opacity-80 tabular-nums">4</span>
+          </button>
+          <button type="button" data-tab="commits" class="wb-tab px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium flex items-center gap-xs whitespace-nowrap transition-colors">
+            <span class="material-symbols-outlined text-label-sm">commit</span>
+            <span>Commits</span>
+            <span class="font-mono text-text-secondary tabular-nums">24</span>
+          </button>
+          <button type="button" data-tab="branches" class="wb-tab px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium flex items-center gap-xs whitespace-nowrap transition-colors">
+            <span class="material-symbols-outlined text-label-sm">alt_route</span>
+            <span>Branches</span>
+            <span class="font-mono text-text-secondary tabular-nums">12</span>
+          </button>
+          <button type="button" data-tab="prs" class="wb-tab px-sm py-xs rounded text-text-secondary hover:bg-surface-container text-label-sm font-medium flex items-center gap-xs whitespace-nowrap transition-colors">
+            <span class="material-symbols-outlined text-label-sm">call_merge</span>
+            <span>PRs</span>
+            <span class="font-mono text-text-secondary tabular-nums">2</span>
+          </button>
+        </nav>
+
+        <!-- Right: Fetch / Pull / Push + Overflow -->
+        <div class="flex items-center gap-xs shrink-0">
+          <div class="flex items-center rounded-md border border-border bg-surface p-0.5">
+            <button type="button" class="h-6 px-sm rounded hover:bg-surface-container text-text-primary flex items-center gap-xs text-label-sm font-medium whitespace-nowrap" title="Fetch origin">
+              <span class="material-symbols-outlined text-label-sm text-text-secondary">sync</span>
+              <span>Fetch</span>
+            </button>
+            <div class="h-3 w-px bg-border mx-xs"></div>
+            <button type="button" class="h-6 px-xs rounded hover:bg-surface-container text-secondary flex items-center gap-0.5 font-mono text-label-sm font-medium tabular-nums" title="Pull 2 commits">
+              <span class="material-symbols-outlined text-label-sm">arrow_downward</span>2
+            </button>
+            <button type="button" class="h-6 px-xs rounded hover:bg-surface-container text-text-primary flex items-center gap-0.5 font-mono text-label-sm font-medium tabular-nums" title="Push 3 commits">
+              <span class="material-symbols-outlined text-label-sm">arrow_upward</span>3
+            </button>
+          </div>
+          <button type="button" class="w-7 h-7 rounded-md border border-border bg-surface hover:bg-surface-container text-text-secondary flex items-center justify-center" title="Open Terminal">
+            <span class="material-symbols-outlined text-body-sm">terminal</span>
+          </button>
+          <button type="button" class="w-7 h-7 rounded-md border border-border bg-surface hover:bg-surface-container text-text-secondary flex items-center justify-center" title="More Options">
+            <span class="material-symbols-outlined text-body-sm">more_horiz</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- TAB 1: CHANGES WORKBENCH (CURRENT CLEAN UNIFIED DIFF VIEW) -->
+      <div id="panel-changes" class="wb-panel flex-1 flex overflow-hidden">
+        <!-- Left File List & Commit Composer -->
+        <aside class="w-72 border-r border-border bg-surface-dim flex flex-col justify-between shrink-0">
+          <div class="p-md flex flex-col gap-md overflow-y-auto">
+            <!-- Staged Files -->
+            <div class="flex flex-col gap-xs">
+              <div class="flex items-center justify-between text-label-sm font-semibold text-text-secondary uppercase tracking-wider">
+                <span>Staged (1)</span>
+                <button type="button" class="text-text-secondary hover:text-text-primary lowercase font-normal">unstage all</button>
+              </div>
+              <div class="p-sm rounded-md bg-surface border border-primary flex items-center justify-between gap-sm cursor-pointer">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 h-4 rounded bg-success/15 text-secondary font-mono text-label-sm flex items-center justify-center shrink-0">M</span>
+                  <span class="font-mono text-label-sm text-text-primary font-medium truncate">stream_parser.ts</span>
+                </div>
+                <span class="font-mono text-label-sm text-text-secondary shrink-0 tabular-nums">+38 -12</span>
+              </div>
+            </div>
+
+            <!-- Unstaged Files -->
+            <div class="flex flex-col gap-xs">
+              <div class="flex items-center justify-between text-label-sm font-semibold text-text-secondary uppercase tracking-wider">
+                <span>Unstaged (3)</span>
+                <button type="button" class="text-text-secondary hover:text-text-primary lowercase font-normal">stage all</button>
+              </div>
+              <div class="flex flex-col gap-xs">
+                <div class="p-sm rounded-md hover:bg-surface border border-transparent hover:border-border flex items-center justify-between gap-sm cursor-pointer">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span class="w-4 h-4 rounded bg-secondary/15 text-secondary font-mono text-label-sm flex items-center justify-center shrink-0">M</span>
+                    <span class="font-mono text-label-sm text-text-primary truncate">worker_bridge.ts</span>
+                  </div>
+                  <span class="font-mono text-label-sm text-text-secondary shrink-0 tabular-nums">+45 -8</span>
+                </div>
+                <div class="p-sm rounded-md hover:bg-surface border border-transparent hover:border-border flex items-center justify-between gap-sm cursor-pointer">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span class="w-4 h-4 rounded bg-success/15 text-secondary font-mono text-label-sm flex items-center justify-center shrink-0">A</span>
+                    <span class="font-mono text-label-sm text-text-primary truncate">hunk_index.ts</span>
+                  </div>
+                  <span class="font-mono text-label-sm text-text-secondary shrink-0 tabular-nums">+59 -0</span>
+                </div>
+                <div class="p-sm rounded-md hover:bg-surface border border-transparent hover:border-border flex items-center justify-between gap-sm cursor-pointer">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span class="w-4 h-4 rounded bg-error/15 text-text-primary font-mono text-label-sm flex items-center justify-center shrink-0">D</span>
+                    <span class="font-mono text-label-sm text-text-primary truncate">legacy_regex.ts</span>
+                  </div>
+                  <span class="font-mono text-label-sm text-text-secondary shrink-0 tabular-nums">+0 -18</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Commit Composer -->
+          <div class="p-md border-t border-border bg-surface flex flex-col gap-sm">
+            <input type="text" value="feat: zero-copy buffer slicing" aria-label="Commit summary" class="w-full rounded-md border border-border bg-surface-dim px-sm py-xs text-label-sm text-text-primary focus:border-primary focus:ring-0">
+            <textarea rows="2" placeholder="Optional commit description..." class="w-full rounded-md border border-border bg-surface-dim px-sm py-xs text-label-sm text-text-primary placeholder:text-text-secondary focus:border-primary focus:ring-0 resize-none"></textarea>
+            <button type="button" class="w-full py-sm rounded-md bg-primary hover:bg-primary-hover text-on-primary text-label-sm font-medium transition-colors" data-design-text-token="label-sm">
+              Commit 1 staged file
+            </button>
+          </div>
+        </aside>
+
+        <!-- Unified Single-Pane Diff Viewer -->
+        <main class="flex-1 bg-surface flex flex-col overflow-hidden">
+          <!-- Single-Line Diff Toolbar (Icon-driven) -->
+          <div class="h-10 px-md border-b border-border bg-surface-dim flex items-center justify-between gap-md shrink-0">
+            <div class="flex items-center gap-sm min-w-0">
+              <span class="font-mono text-label-sm text-text-primary font-medium truncate">src/diff/stream_parser.ts</span>
+              <button type="button" class="text-text-secondary hover:text-text-primary" title="Copy path">
+                <span class="material-symbols-outlined text-label-sm">content_copy</span>
+              </button>
+              <button type="button" class="text-text-secondary hover:text-text-primary" title="Open in editor">
+                <span class="material-symbols-outlined text-label-sm">open_in_new</span>
+              </button>
+              <span class="font-mono text-label-sm tabular-nums"><span class="text-secondary">+38</span> <span class="text-text-primary">-12</span></span>
+            </div>
+
+            <div class="flex items-center gap-xs shrink-0">
+              <button type="button" class="w-7 h-7 rounded border border-border bg-surface hover:bg-surface-container text-text-secondary flex items-center justify-center" title="Ignore whitespace">
+                <span class="material-symbols-outlined text-body-sm">format_indent_increase</span>
+              </button>
+              <button type="button" class="w-7 h-7 rounded border border-border bg-surface hover:bg-surface-container text-text-secondary flex items-center justify-center" title="Revert file">
+                <span class="material-symbols-outlined text-body-sm">undo</span>
+              </button>
+              <button type="button" class="h-7 px-sm rounded border border-border bg-surface hover:bg-surface-container text-secondary flex items-center gap-xs text-label-sm font-medium">
+                <span class="material-symbols-outlined text-label-sm">check_circle</span>
+                <span>Staged</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Unified Code Lines -->
+          <div class="flex-1 overflow-auto font-mono text-label-sm leading-relaxed">
+            <div class="px-md py-xs bg-surface-container border-b border-border text-text-secondary flex items-center justify-between">
+              <span>@@ -38,9 +38,11 @@ export function parseDiffStream(chunk: Uint8Array)</span>
+              <button type="button" class="px-sm py-0.5 rounded bg-surface border border-border text-text-primary hover:bg-surface-dim text-label-sm">Unstage Hunk</button>
+            </div>
+
+            <div class="divide-y divide-border-subtle">
+              <div class="flex items-center px-md py-0.5 text-text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none">38</span>
+                <span class="w-10 shrink-0 select-none">38</span>
+                <span class="pl-sm">  if (chunk.byteLength === 0) return [];</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 text-text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none">39</span>
+                <span class="w-10 shrink-0 select-none">39</span>
+                <span class="pl-sm">  const offsets: HunkOffset[] = [];</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-error/10 text-text-primary tabular-nums">
+                <span class="w-10 shrink-0 select-none">40</span>
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="pl-sm">- const text = new TextDecoder().decode(chunk);</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-error/10 text-text-primary tabular-nums">
+                <span class="w-10 shrink-0 select-none">41</span>
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="pl-sm">- const lines = text.split(/\r?\n/);</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-success/10 text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="w-10 shrink-0 select-none">40</span>
+                <span class="pl-sm">+ const view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-success/10 text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="w-10 shrink-0 select-none">41</span>
+                <span class="pl-sm">+ let cursor = 0;</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-success/10 text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="w-10 shrink-0 select-none">42</span>
+                <span class="pl-sm">+ while (cursor &lt; view.byteLength) {</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-success/10 text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="w-10 shrink-0 select-none">43</span>
+                <span class="pl-sm">+   const nextNewline = chunk.indexOf(0x0a, cursor);</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-success/10 text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="w-10 shrink-0 select-none">44</span>
+                <span class="pl-sm">+   offsets.push({ start: cursor, end: nextNewline === -1 ? view.byteLength : nextNewline });</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-success/10 text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="w-10 shrink-0 select-none">45</span>
+                <span class="pl-sm">+   cursor = nextNewline === -1 ? view.byteLength : nextNewline + 1;</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 bg-success/10 text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none"></span>
+                <span class="w-10 shrink-0 select-none">46</span>
+                <span class="pl-sm">+ }</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 text-text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none">42</span>
+                <span class="w-10 shrink-0 select-none">47</span>
+                <span class="pl-sm">  return offsets;</span>
+              </div>
+              <div class="flex items-center px-md py-0.5 text-text-secondary tabular-nums">
+                <span class="w-10 shrink-0 select-none">43</span>
+                <span class="w-10 shrink-0 select-none">48</span>
+                <span class="pl-sm">}</span>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+
+      <!-- TAB 2: COMMITS -->
+      <div id="panel-commits" hidden class="wb-panel flex-1 p-lg overflow-auto bg-surface">
+        <h2 class="font-headline text-body-md font-semibold text-text-primary mb-md">Commit History — feature/stream-diff</h2>
+        <div class="border border-border rounded-lg divide-y divide-border">
+          <div class="p-md flex items-center justify-between gap-md">
+            <div class="flex items-center gap-md min-w-0">
+              <span class="font-mono text-label-sm px-sm py-xs rounded bg-surface-container text-text-primary">a4f9c12</span>
+              <span class="text-body-sm font-medium text-text-primary truncate">Optimize zero-copy buffer slicing</span>
+            </div>
+            <span class="text-label-sm text-text-secondary whitespace-nowrap">alex.chen · 2m ago</span>
+          </div>
+          <div class="p-md flex items-center justify-between gap-md">
+            <div class="flex items-center gap-md min-w-0">
+              <span class="font-mono text-label-sm px-sm py-xs rounded bg-surface-container text-text-primary">8c12e04</span>
+              <span class="text-body-sm font-medium text-text-primary truncate">Add worker thread byte offset emitter</span>
+            </div>
+            <span class="text-label-sm text-text-secondary whitespace-nowrap">alex.chen · 1h ago</span>
+          </div>
+          <div class="p-md flex items-center justify-between gap-md">
+            <div class="flex items-center gap-md min-w-0">
+              <span class="font-mono text-label-sm px-sm py-xs rounded bg-surface-container text-text-primary">5b01a99</span>
+              <span class="text-body-sm font-medium text-text-primary truncate">Benchmark 100k-line diff throughput</span>
+            </div>
+            <span class="text-label-sm text-text-secondary whitespace-nowrap">alex.chen · 3h ago</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: BRANCHES -->
+      <div id="panel-branches" hidden class="wb-panel flex-1 p-lg overflow-auto bg-surface">
+        <h2 class="font-headline text-body-md font-semibold text-text-primary mb-md">Local &amp; Remote Branches (12)</h2>
+        <div class="border border-border rounded-lg divide-y divide-border font-mono text-label-sm">
+          <div class="p-md flex items-center justify-between">
+            <span class="text-text-primary font-semibold">feature/stream-diff (checked out)</span>
+            <span class="text-text-secondary">↑3 ↓2 · origin/feature/stream-diff</span>
+          </div>
+          <div class="p-md flex items-center justify-between">
+            <span class="text-text-secondary">main</span>
+            <span class="text-secondary">Synced · origin/main</span>
+          </div>
+          <div class="p-md flex items-center justify-between">
+            <span class="text-text-secondary">fix/worker-termination</span>
+            <span class="text-text-secondary">Merged · 2d ago</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: PULL REQUESTS -->
+      <div id="panel-prs" hidden class="wb-panel flex-1 p-lg overflow-auto bg-surface">
+        <h2 class="font-headline text-body-md font-semibold text-text-primary mb-md">Pull Requests (2 Open)</h2>
+        <div class="border border-border rounded-lg divide-y divide-border">
+          <div class="p-md flex items-center justify-between gap-md">
+            <div class="flex items-center gap-sm min-w-0">
+              <span class="px-sm py-xs rounded-full bg-success/10 text-secondary text-label-sm font-medium">Open</span>
+              <span class="text-body-sm font-medium text-text-primary truncate">#142: Optimize streaming diff parser with zero-copy buffer slicing</span>
+            </div>
+            <span class="text-label-sm text-secondary font-medium whitespace-nowrap">5/5 checks passing</span>
+          </div>
+          <div class="p-md flex items-center justify-between gap-md">
+            <div class="flex items-center gap-sm min-w-0">
+              <span class="px-sm py-xs rounded-full bg-secondary/10 text-secondary text-label-sm font-medium">Review</span>
+              <span class="text-body-sm font-medium text-text-primary truncate">#139: Fix worker pool memory retention on large diffs</span>
+            </div>
+            <span class="text-label-sm text-text-secondary whitespace-nowrap">1 approval needed</span>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var tabs = document.querySelectorAll('.wb-tab');
+      var panels = document.querySelectorAll('.wb-panel');
+      tabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          var target = tab.getAttribute('data-tab');
+          tabs.forEach(function (t) {
+            t.classList.remove('bg-primary', 'text-on-primary');
+            t.classList.add('text-text-secondary');
+          });
+          tab.classList.add('bg-primary', 'text-on-primary');
+          tab.classList.remove('text-text-secondary');
+          panels.forEach(function (p) {
+            if (p.id === 'panel-' + target) p.removeAttribute('hidden');
+            else p.setAttribute('hidden', '');
+          });
+        });
+      });
+    })();
+  </script>
+
+
+</body></html>

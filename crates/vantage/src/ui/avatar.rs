@@ -11,7 +11,7 @@ use gpui::{
     div, img, prelude::*, px, Div, Image, ImageSource, ObjectFit, Rgba, Styled, StyledImage,
 };
 
-use crate::theme::{alpha, Theme, FONT_SANS};
+use crate::theme::{alpha, Theme, REPOGLANCE_FONT_SANS};
 use crate::ui::tokens::ROW_CONTROL_HEIGHT;
 use crate::ui::Txt;
 
@@ -46,7 +46,7 @@ pub fn avatar(theme: &Theme, name: &str, email: &str, photo: Option<Arc<Image>>,
             let (background, foreground) = palette_style(theme, palette_index(email));
             frame
                 .bg(background)
-                .font_family(FONT_SANS)
+                .font_family(REPOGLANCE_FONT_SANS)
                 .text_size(px(size * 0.4))
                 .line_height(px(size * 0.4))
                 .semibold()
@@ -94,18 +94,19 @@ fn palette_index(email: &str) -> usize {
 
 const PALETTE_SIZE: usize = 5;
 
-/// Soft tinted face plus text-safe initials colour, drawn from the shared
+/// Soft tinted face plus text-safe initials colour, drawn from the v2 status
 /// palette so the avatar reads as a brand tint rather than a near-black disc
 /// and still clears AA in both appearances.
 fn palette_style(theme: &Theme, index: usize) -> (Rgba, Rgba) {
+    let g = theme.repoglance;
     let hue = match index {
-        0 => theme.status_blue,
-        1 => theme.status_green,
-        2 => theme.status_amber,
-        3 => theme.status_red,
-        _ => theme.accent_text,
+        0 => g.behind.fg,
+        1 => g.ok.fg,
+        2 => g.review.fg,
+        3 => g.diverged.fg,
+        _ => g.accent,
     };
-    (alpha(hue, 0.10), hue)
+    (alpha(hue, 0.12), hue)
 }
 
 #[cfg(test)]

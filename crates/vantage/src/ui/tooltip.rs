@@ -2,8 +2,9 @@
 
 use gpui::{div, prelude::*, px, AnyView, App, Context, IntoElement, Render, Window};
 
-use crate::theme::Theme;
-use crate::ui::tokens::{RADIUS_MD, RADIUS_SM};
+use crate::theme::{
+    alpha, scaled_px, TextArea, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_SEMIBOLD,
+};
 use crate::ui::Txt;
 
 /// Name and email shown when the pointer rests on an avatar.
@@ -28,30 +29,31 @@ impl IdentityTooltip {
 
 impl Render for IdentityTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let g = self.theme.repoglance;
         div()
             .flex()
             .flex_col()
             .gap(px(2.0))
             .px(px(12.0))
             .py(px(8.0))
-            .rounded(px(RADIUS_MD))
-            .border_1()
-            .border_color(self.theme.divider)
-            .bg(self.theme.panel)
+            .rounded(px(10.0))
+            .bg(g.toast_bg)
             .shadow_lg()
             .child(
                 div()
-                    .xs()
-                    .medium()
-                    .fg(self.theme.text_app)
+                    .font_family(REPOGLANCE_FONT_SANS)
+                    .text_size(scaled_px(12.5, TextArea::Interface))
+                    .font_weight(W_SEMIBOLD)
+                    .fg(g.toast_fg)
                     .max_w(px(360.0))
                     .truncate()
                     .child(self.name.clone()),
             )
             .child(
                 div()
-                    .mono_xs()
-                    .fg(self.theme.label_muted)
+                    .font_family(REPOGLANCE_FONT_MONO)
+                    .text_size(scaled_px(11.5, TextArea::Code))
+                    .fg(alpha(g.toast_fg, 0.72))
                     .max_w(px(360.0))
                     .truncate()
                     .child(self.email.clone()),
@@ -76,16 +78,16 @@ impl TextTooltip {
 
 impl Render for TextTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let g = self.theme.repoglance;
         div()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(RADIUS_SM))
-            .border_1()
-            .border_color(self.theme.divider)
-            .bg(self.theme.panel)
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(g.toast_bg)
             .shadow_lg()
-            .mono_xs()
-            .fg(self.theme.text_soft)
+            .font_family(REPOGLANCE_FONT_SANS)
+            .text_size(scaled_px(12.5, TextArea::Interface))
+            .fg(g.toast_fg)
             .max_w(px(360.0))
             .truncate()
             .child(self.text.clone())
