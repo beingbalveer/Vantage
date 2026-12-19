@@ -1,0 +1,75 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+# Serialize runs for main so two release PRs are never prepared at once.
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # A PAT lets release-please's release tags and PR branches trigger other
+      # workflows; events created with GITHUB_TOKEN do not. Without it we
+      # dispatch release.yml ourselves below.
+      HAS_PAT: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+    steps:
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      # Turning on auto-merge is best effort: the repository may not have
+      # auto-merge enabled, so warn instead of failing the workflow.
+      - name: Auto-merge the release pull request
+        if: steps.release.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+        run: |
+          pr_number="$(printf '%s' "$PR_JSON" | jq -r '.number // empty')"
+          if [ -z "$pr_number" ]; then
+            echo "::warning::release-please did not report a PR number; skipping auto-merge"
+            exit 0
+          fi
+          state="$(gh pr view "$pr_number" --json state,mergedAt \
+            --jq 'if .state == "OPEN" and .mergedAt == null then "open" else "closed" end' 2>/dev/null || true)"
+          if [ "$state" != "open" ]; then
+            echo "Release PR #$pr_number is not open; skipping auto-merge"
+            exit 0
+          fi
+          if ! gh pr merge --auto --squash "$pr_number"; then
+            echo "::warning::Could not enable auto-merge on release PR #$pr_number."
+            echo "::warning::Enable auto-merge in repository settings or merge the PR manually."
+          fi
+
+      # A tag pushed by a GITHUB_TOKEN-authenticated action does not trigger
+      # the tag-push workflow. When no PAT is configured, dispatch it ourselves.
+      - name: Dispatch the release workflow (GITHUB_TOKEN fallback)
+        if: steps.release.outputs.release_created == 'true' && env.HAS_PAT != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "::warning::release-please did not report a tag_name; skipping dispatch"
+            exit 0
+          fi
+          gh workflow run release.yml --ref "$TAG" -f tag="$TAG"

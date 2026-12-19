@@ -4,7 +4,7 @@ Vantage targets WCAG 2.1 AA for the text and controls it paints itself. GPUI
 0.2.2 does not expose an accessibility tree, so this document separates what is
 implemented and measured from what still needs a newer toolkit.
 
-Last reviewed: 2026-11-16 (ticket P1-07).
+Last reviewed: 2026-12-08 (theme contrast pass).
 
 ## Implemented
 
@@ -19,18 +19,20 @@ Measured WCAG contrast ratios (AA text needs 4.5:1):
 
 | Pair | Light | Dark |
 |---|---:|---:|
-| `text_meta` on panel | 7.58 | 6.78 |
-| `text_meta` on app background | 7.25 | 7.66 |
-| `label_muted` on panel | 4.76 | 6.78 |
+| `text_meta` on panel | 6.11 | 6.78 |
+| `text_meta` on app background | 5.84 | 7.66 |
+| `label_muted` on panel | 6.11 | 12.00 |
 | `text_body` on panel | 7.58 | 12.00 |
-| Status colours on panel | 4.81–6.83 | 6.17–10.35 |
-| `focus_ring` (non-text, needs 3:1) | 5.25 | 6.76 |
+| `disabled_text` on `disabled_bg` | 5.58 | 5.56 |
+| Status colours on panel | 5.03–6.83 | 6.17–10.35 |
+| `focus_ring` (non-text, needs 3:1) | 3.76 | 6.76 |
 
 `text_dim` measures 2.63:1 in light mode and 2.35:1 in dark mode, which is why it
 must never carry text. The ratios above are enforced by
 `theme::tests::metadata_text_meets_wcag_aa_in_both_themes`,
 `status_and_accent_text_meet_wcag_aa_in_both_themes`,
-`diff_text_meets_wcag_aa_in_both_themes` and
+`diff_text_meets_wcag_aa_in_both_themes`,
+`disabled_button_text_meets_wcag_aa_in_both_themes` and
 `focus_ring_meets_non_text_contrast`.
 
 ### Text sizes

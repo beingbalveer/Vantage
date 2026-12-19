@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Block direct commits on protected branches and enforce Rust formatting.
+
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+
+case "$branch" in
+    main|staging)
+        if [ "${ALLOW_PROTECTED_COMMIT:-}" != "1" ]; then
+            {
+                printf 'pre-commit: refusing to commit directly on protected branch '\''%s'\''.\n' "$branch"
+                if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+                    printf 'pre-commit: a merge commit is in progress on '\''%s'\''; protected branches should be updated via pull request.\n' "$branch"
+                fi
+                printf 'pre-commit: create a task branch with scripts/task-start.sh and open a PR.\n'
+                printf 'pre-commit: emergency bypass: ALLOW_PROTECTED_COMMIT=1 git commit ...\n'
+            } >&2
+            exit 1
+        fi
+        printf 'pre-commit: warning: bypassing protected-branch guard (ALLOW_PROTECTED_COMMIT=1)\n' >&2
+        ;;
+esac
+
+if ! command -v cargo >/dev/null 2>&1; then
+    printf 'pre-commit: error: cargo was not found on PATH; install Rust from https://rustup.rs\n' >&2
+    exit 1
+fi
+
+if ! cargo fmt --all -- --check; then
+    {
+        printf '\npre-commit: formatting check failed.\n'
+        printf 'pre-commit: run '\''cargo fmt --all'\'', stage the changes and commit again.\n'
+    } >&2
+    exit 1
+fi

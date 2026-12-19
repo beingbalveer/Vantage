@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v0.7.0"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -28,7 +34,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Resolve the release tag
+        id: release-tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag="${INPUT_TAG:-$REF_NAME}"
+          case "$tag" in
+            v?*) ;;
+            *)
+              echo "::error::release tag must start with v (got: $tag)"
+              exit 1
+              ;;
+          esac
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >>"$GITHUB_OUTPUT"
 
       # A publishable release must be Developer ID signed and notarized. A
       # missing credential fails the tag build here, before anything is built
@@ -98,9 +123,11 @@ jobs:
       # A tag that disagrees with the crate version ships a bundle whose About
       # panel and CFBundleShortVersionString both lie, so fail before building.
       - name: Check the tag matches the workspace version
+        env:
+          TAG_VERSION: ${{ steps.release-tag.outputs.version }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          tag="${GITHUB_REF_NAME#v}"
+          tag="$TAG_VERSION"
           echo "tag=$tag workspace=$version"
           if [ "$tag" != "$version" ]; then
             echo "::error::tag $tag does not match workspace version $version"
@@ -132,7 +159,9 @@ jobs:
             --target x86_64-apple-darwin
 
       - name: Package app bundle, DMG, cask and checksums
-        run: ./scripts/bundle-macos.sh "$GITHUB_REF_NAME"
+        env:
+          TAG: ${{ steps.release-tag.outputs.tag }}
+        run: ./scripts/bundle-macos.sh "$TAG"
 
       - name: Verify the artifacts
         env:
@@ -155,6 +184,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_MODE: ${{ steps.signing-policy.outputs.mode }}
+          TAG: ${{ steps.release-tag.outputs.tag }}
         run: |
           if [ "$RELEASE_MODE" = "adhoc" ]; then
             cat >release-notes.md <<'EOF'
@@ -165,18 +195,38 @@ jobs:
           > not be redistributed as a normal install. It ships without a
           > Homebrew cask; use the latest stable release instead.
           EOF
-            title="Vantage $GITHUB_REF_NAME (preview, not notarized)"
+            title="Vantage $TAG (preview, not notarized)"
             args=(--notes-file release-notes.md --prerelease --latest=false)
             assets=(dist/Vantage_*_universal.dmg dist/Vantage_*_universal.app.zip dist/SHA256SUMS)
           else
-            title="Vantage $GITHUB_REF_NAME"
+            title="Vantage $TAG"
             args=(--generate-notes)
             assets=(dist/Vantage_*_universal.dmg dist/Vantage_*_universal.app.zip dist/SHA256SUMS dist/vantage.rb)
           fi
-          gh release create "$GITHUB_REF_NAME" \
-            --title "$title" \
-            "${args[@]}" \
-            "${assets[@]}"
+          # release-please creates the GitHub Release (with changelog notes)
+          # when it tags a release, before this workflow runs. Reuse that
+          # release and upload/replace assets instead of failing on create.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; uploading assets"
+            if [ "$RELEASE_MODE" = "adhoc" ]; then
+              gh release edit "$TAG" \
+                --title "$title" \
+                --notes-file release-notes.md \
+                --prerelease \
+                --latest=false
+            else
+              gh release edit "$TAG" \
+                --title "$title" \
+                --prerelease=false \
+                --latest
+            fi
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" \
+              --title "$title" \
+              "${args[@]}" \
+              "${assets[@]}"
+          fi
 
       # Keeps the in-repo cask pinned to the build that was just published.
       # A no-op when main already moved past this tag. Never runs for an ad-hoc
@@ -186,7 +236,17 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release-tag.outputs.tag }}
         run: |
+          tag="$TAG"
+          version="${tag#v}"
+          gh auth setup-git
+          git fetch --no-tags origin main
+          if git show origin/main:Casks/vantage.rb 2>/dev/null \
+            | grep -F "version \"$version\"" >/dev/null; then
+            echo "main already pins $version; skipping cask update"
+            exit 0
+          fi
           mkdir -p Casks
           cp dist/vantage.rb Casks/vantage.rb
           git add Casks/vantage.rb
@@ -194,9 +254,8 @@ jobs:
             echo "cask already current"
             exit 0
           fi
-          gh auth setup-git
           bot="41898282+github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
           git config user.email "$bot"
-          git commit -m "chore(cask): pin $GITHUB_REF_NAME"
+          git commit -m "chore(cask): pin $tag"
           git push origin "HEAD:main"

@@ -12,7 +12,7 @@
 
 use gpui::{div, prelude::*, px, Div, Rgba, SharedString, Styled};
 
-use crate::theme::Theme;
+use crate::theme::{StatusPair, Theme};
 use crate::ui::icon::icon;
 use crate::ui::text::Txt;
 use crate::ui::tokens::IconSize;
@@ -65,6 +65,9 @@ impl StatusKind {
         }
     }
 
+    /// The non-colour cue for this state. Every kind has its own glyph so the
+    /// indicators stay distinguishable in greyscale and under colour-vision
+    /// differences; colour is always redundant with this shape and the label.
     pub fn icon(self) -> &'static str {
         match self {
             Self::Conflict => "alert-triangle",
@@ -75,13 +78,30 @@ impl StatusKind {
         }
     }
 
+    /// Redundant emphasis only: callers always render [`StatusKind::icon`] and
+    /// a word or count beside it. The label and glyph take the foreground step
+    /// of the v2 status pair; [`badge`] paints the pair's own tint behind it.
     pub fn color(self, theme: &Theme) -> Rgba {
+        let g = theme.repoglance;
         match self {
-            Self::Conflict | Self::Behind(_) => theme.status_red,
-            Self::Changes(_) => theme.status_amber,
-            Self::Ahead(_) => theme.status_blue,
-            Self::Clean => theme.status_green,
+            Self::Conflict => g.diverged.fg,
+            Self::Behind(_) => g.behind.fg,
+            Self::Changes(_) => g.dirty.fg,
+            Self::Ahead(_) => g.ahead.fg,
+            Self::Clean => g.clean.fg,
         }
+    }
+}
+
+/// The v2 status pair that carries this kind's foreground and tint.
+fn pair(theme: &Theme, kind: StatusKind) -> StatusPair {
+    let g = theme.repoglance;
+    match kind {
+        StatusKind::Conflict => g.diverged,
+        StatusKind::Changes(_) => g.dirty,
+        StatusKind::Ahead(_) => g.ahead,
+        StatusKind::Behind(_) => g.behind,
+        StatusKind::Clean => g.clean,
     }
 }
 
@@ -172,16 +192,7 @@ pub fn status_badges(
 }
 
 fn badge(theme: &Theme, kind: StatusKind, density: BadgeDensity) -> Div {
-    // A clean repository is the normal case. Keep the confirmation, but let
-    // exceptions carry the colour and words.
-    if kind == StatusKind::Clean {
-        return div().flex().items_center().flex_shrink_0().child(icon(
-            "circle-check-big",
-            IconSize::Xxs,
-            theme.label_muted,
-        ));
-    }
-    let color = kind.color(theme);
+    let pair = pair(theme, kind);
     let label = match density {
         BadgeDensity::Full => kind.label(),
         BadgeDensity::Compact => kind.compact_label().unwrap_or_default(),
@@ -192,16 +203,21 @@ fn badge(theme: &Theme, kind: StatusKind, density: BadgeDensity) -> Div {
         .gap(px(4.0))
         .flex_shrink_0()
         .whitespace_nowrap()
-        .child(icon(kind.icon(), IconSize::Xxs, color));
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_full()
+        .bg(pair.bg)
+        .child(icon(kind.icon(), IconSize::Xxs, pair.fg));
     if !label.is_empty() {
         badge = badge.child(
             div()
                 .text_size(crate::theme::scaled_px(
-                    11.0,
+                    12.0,
                     crate::theme::TextArea::Interface,
                 ))
-                .medium()
-                .fg(color)
+                .font_family(crate::theme::REPOGLANCE_FONT_SANS)
+                .font_weight(crate::theme::W_MEDIUM)
+                .fg(pair.fg)
                 .child(label),
         );
     }
@@ -255,5 +271,53 @@ mod tests {
         );
         assert_eq!(StatusKind::Clean.compact_label().as_deref(), Some("Clean"));
         assert_eq!(StatusKind::Changes(4).label(), "4 changes");
+    }
+
+    fn every_kind() -> [StatusKind; 5] {
+        [
+            StatusKind::Conflict,
+            StatusKind::Changes(2),
+            StatusKind::Ahead(2),
+            StatusKind::Behind(2),
+            StatusKind::Clean,
+        ]
+    }
+
+    #[test]
+    fn every_status_has_a_distinct_glyph_and_a_word() {
+        let kinds = every_kind();
+        for kind in kinds {
+            assert!(!kind.icon().is_empty(), "{kind:?} needs a non-colour cue");
+            assert!(
+                !kind.label().is_empty(),
+                "{kind:?} needs a word for its tooltip"
+            );
+            assert!(
+                kind.compact_label().is_some_and(|label| !label.is_empty()),
+                "{kind:?} needs a compact label"
+            );
+        }
+        for (index, kind) in kinds.iter().enumerate() {
+            for other in &kinds[index + 1..] {
+                assert_ne!(
+                    kind.icon(),
+                    other.icon(),
+                    "{kind:?} and {other:?} must not share a glyph"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_status_glyph_is_shipped_with_the_app() {
+        for kind in every_kind() {
+            assert!(
+                crate::icons::ALL
+                    .iter()
+                    .any(|(name, _)| *name == kind.icon()),
+                "{kind:?} points at {}, which the asset registry does not ship",
+                kind.icon()
+            );
+        }
     }
 }

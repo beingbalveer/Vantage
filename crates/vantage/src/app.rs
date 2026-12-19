@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    deferred, div, prelude::*, px, rgba, ClipboardItem, Context, FocusHandle, IntoElement,
-    KeyDownEvent, MouseButton, PathPromptOptions, Window, WindowAppearance,
+    deferred, div, point, prelude::*, px, rgba, BoxShadow, ClipboardItem, Context, FocusHandle,
+    IntoElement, KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, Window,
+    WindowAppearance,
 };
 
 use crate::backend::details::RepoDetails;
@@ -19,7 +20,9 @@ use crate::model::{
 use crate::settings::{
     DefaultView, Diagnostics, SettingsSection, SortOrder, ThemeChoice, UiSettings,
 };
-use crate::theme::Theme;
+use crate::theme::{
+    alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
+};
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use vantage_core::persist::StateBackup;
 
@@ -363,21 +366,188 @@ fn toast_max_width(window_width: f32) -> f32 {
     (window_width - TOAST_EDGE_MARGIN * 2.0).clamp(0.0, TOAST_MAX_WIDTH)
 }
 
-/// A compact text action inside the toast, inheriting its text size and colour.
+/// A compact text action inside the toast, styled as a ghost chip on the dark
+/// toast surface.
 fn toast_action(theme: &Theme, label: &'static str) -> gpui::Div {
+    let t = theme.repoglance;
     div()
         .flex()
         .items_center()
         .justify_center()
+        .h(px(24.0))
         .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(5.0))
+        .rounded(px(6.0))
         .cursor_pointer()
-        .whitespace_nowrap()
-        .flex_shrink_0()
-        .fg(theme.toast_text)
-        .hover(move |s| s.bg(crate::theme::alpha(theme.toast_text, 0.12)))
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(12.0))
+        .font_weight(W_MEDIUM)
+        .text_color(t.toast_fg)
+        .hover(|s| s.bg(rgba(0xffffff14)))
         .child(label)
+}
+
+// ---- overlay design tokens ----------------------------------------------
+
+/// Modal card corner radius, matching the RepoGlance v2 window chrome.
+const OVERLAY_CARD_RADIUS: f32 = 13.0;
+/// Menus, popovers and the toast card radius.
+const OVERLAY_PANEL_RADIUS: f32 = 10.0;
+/// Inline notices, progress boxes and detail surfaces inside overlays.
+const OVERLAY_BOX_RADIUS: f32 = 10.0;
+/// Hoverable menu/list row radius.
+const OVERLAY_ROW_RADIUS: f32 = 8.0;
+/// Context-menu row height.
+const OVERLAY_ROW_HEIGHT: f32 = 30.0;
+/// Padding of a dialog's header, body and footer bands.
+const OVERLAY_CARD_PADDING: f32 = 18.0;
+/// Context-menu panel width.
+const CONTEXT_MENU_WIDTH: f32 = 220.0;
+
+/// macOS-style elevation shared by the floating surfaces.
+fn overlay_shadow(theme: &Theme) -> BoxShadow {
+    BoxShadow {
+        color: theme.repoglance.shadow.into(),
+        offset: point(px(0.0), px(18.0)),
+        blur_radius: px(48.0),
+        spread_radius: px(0.0),
+    }
+}
+
+/// The window surface every overlay card sits on: 1 px border, 13 px radius
+/// and an elevation shadow. Header, body and footer bands are added by the
+/// caller.
+fn overlay_card(theme: &Theme, width: f32) -> gpui::Div {
+    let t = theme.repoglance;
+    div()
+        .w(px(width))
+        .flex()
+        .flex_col()
+        .bg(t.win)
+        .text_color(t.text)
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(13.0))
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(OVERLAY_CARD_RADIUS))
+        .shadow(vec![overlay_shadow(theme)])
+        .overflow_hidden()
+}
+
+/// Centred dimmed backdrop for a modal overlay. Callers attach their own
+/// mouse-down dismissal handler.
+fn overlay_backdrop(theme: &Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme.repoglance.scrim)
+}
+
+/// Dialog header band on the toolbar surface.
+fn overlay_header(theme: &Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
+    let t = theme.repoglance;
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(OVERLAY_CARD_PADDING))
+        .py(px(12.0))
+        .bg(t.tool)
+        .border_b_1()
+        .border_color(t.line)
+        .child(overlay_title(theme, text))
+}
+
+/// Padded body band of a dialog.
+fn overlay_content() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .p(px(OVERLAY_CARD_PADDING))
+}
+
+/// Dialog footer band holding its actions.
+fn overlay_footer(theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .px(px(OVERLAY_CARD_PADDING))
+        .py(px(10.0))
+        .border_t_1()
+        .border_color(theme.repoglance.line)
+}
+
+/// Modal/card heading: 15 px semibold on the interface face.
+fn overlay_title(theme: &Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
+    let t = theme.repoglance;
+    div()
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(15.0))
+        .line_height(px(20.0))
+        .font_weight(W_SEMIBOLD)
+        .text_color(t.text)
+        .child(text.into())
+}
+
+/// Explanatory copy inside a dialog (12.5 px, secondary text).
+fn overlay_body(theme: &Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
+    div()
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(12.5))
+        .line_height(px(17.0))
+        .text_color(theme.repoglance.muted)
+        .whitespace_normal()
+        .child(text.into())
+}
+
+/// Tinted inline notice box (error/green/neutral surfaces).
+fn overlay_notice(background: gpui::Rgba, border: gpui::Rgba, text: gpui::Rgba) -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(OVERLAY_BOX_RADIUS))
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .font_family(REPOGLANCE_FONT_SANS)
+        .text_size(px(12.5))
+        .line_height(px(17.0))
+        .text_color(text)
+        .whitespace_normal()
+}
+
+/// Tinted status disc with its semantic glyph.
+fn overlay_status_disc(
+    theme: &Theme,
+    is_error: bool,
+    diameter: f32,
+    icon_size: crate::ui::IconSize,
+) -> gpui::Div {
+    let t = theme.repoglance;
+    let (icon_name, foreground, background) = if is_error {
+        ("alert-circle", t.diverged.fg, t.diverged.bg)
+    } else {
+        ("circle-check-big", t.ok.fg, t.ok.bg)
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .w(px(diameter))
+        .h(px(diameter))
+        .rounded_full()
+        .bg(background)
+        .child(crate::ui::icon(icon_name, icon_size, foreground))
 }
 
 /// The commit this session most recently created, so the detail pane can offer
@@ -396,6 +566,10 @@ pub struct LastCommit {
 /// Keymap context for the repository list. Plain arrows and Enter only act
 /// while the list itself owns the keyboard, never while a text field does.
 pub const REPO_LIST_KEY_CONTEXT: &str = "RepoList";
+/// Binding predicate for list navigation: the list owns the keyboard and no
+/// editable field is in the focus chain. The dashboard's key context wraps its
+/// search field too, so this keeps arrows and Enter from falling through there.
+pub const REPO_LIST_BINDING_CONTEXT: &str = "RepoList && !TextField";
 /// Every editable field carries this context, so a future global binding can
 /// exclude text entry without knowing which field is focused.
 pub const TEXT_FIELD_KEY_CONTEXT: &str = "TextField";
@@ -716,6 +890,8 @@ pub enum FieldId {
     CloneParent,
     NewRepoName,
     NewRepoParent,
+    /// The inventory search above the repository list.
+    RepoSearch,
 }
 
 impl FieldId {
@@ -742,6 +918,8 @@ enum FocusTarget {
     RepoList,
     Field(FieldId),
     Modal,
+    /// One summary filter pill above the repository list.
+    SummaryPill(SummaryFilter),
 }
 
 pub struct VantageApp {
@@ -756,6 +934,12 @@ pub struct VantageApp {
     pub settings_reset_confirm: bool,
     pub diagnostics: Option<Diagnostics>,
     pub last_auto_fetch: Option<Instant>,
+    /// When the last fetch finished with at least one repository reached.
+    /// Drives the "Last fetched: 4m ago" stamp in the status bar.
+    pub last_fetch_at: Option<Instant>,
+    /// When each repository last reached its remote (fetch, pull or push).
+    /// The overview uses it for the per-card "Fetched 2 minutes ago" label.
+    pub last_fetch_by_repo: std::collections::HashMap<String, Instant>,
     pub did_initial_fetch: bool,
     pub repos: Vec<Repository>,
     pub groups: Vec<String>,
@@ -765,6 +949,10 @@ pub struct VantageApp {
     /// Filter chosen from the summary strip above the repository list.
     pub summary_filter: Option<SummaryFilter>,
     pub selected_repo_id: Option<String>,
+    /// The repository details drawer is open over the overview. It is
+    /// transient view state (not persisted): clicking a tile opens it and the
+    /// close button, the scrim or Escape dismisses it.
+    pub repo_drawer_open: bool,
     pub is_add_modal_open: bool,
     pub is_refreshing: bool,
     pub toast: Option<Toast>,
@@ -784,6 +972,7 @@ pub struct VantageApp {
     /// Left sidebar shrunk to its 56px icon rail.
     pub sidebar_collapsed: bool,
     /// `(pointer x, starting fraction)` while the right splitter is dragged.
+    #[allow(dead_code)]
     pub right_panel_drag_start: Option<(f32, f32)>,
     /// Throttle activation-triggered background rescans.
     last_focus_refresh: Option<Instant>,
@@ -795,9 +984,11 @@ pub struct VantageApp {
 
     // Inspector
     pub inspector_tab: InspectorTab,
+    /// The workbench's Pull Requests tab: no [`InspectorTab`] variant owns it,
+    /// but the selection has to outlive a single render.
+    pub workbench_prs_tab: bool,
     pub expanded_file: Option<String>,
     pub group_menu_open: bool,
-    pub copied_path: bool,
     /// Commit message, body and amend mode for the selected repository.
     /// Inactive repositories keep their unfinished drafts here too.
     composers: ComposerStore,
@@ -863,6 +1054,7 @@ pub struct VantageApp {
     /// The pane borrows width from the list while a commit diff is open.
     pub commit_wide: bool,
     /// `(pointer x, starting width)` while the sidebar divider is dragged.
+    #[allow(dead_code)]
     pub sidebar_drag_start: Option<(f32, f32)>,
     /// Name typed for the pending create/rename.
     pub branch_field: FieldState,
@@ -901,6 +1093,25 @@ pub struct VantageApp {
     /// Owns the plain arrow/Enter bindings while the repository list is the
     /// active keyboard context. Clicking a row focuses it.
     repo_list_focus: FocusHandle,
+    /// Holds the keyboard while the workbench owns the window, so Escape can
+    /// reach the root handler even though the dashboard list is gone.
+    workbench_focus: FocusHandle,
+    /// Live inventory search. In memory only: restarting starts unfiltered.
+    pub repo_search: FieldState,
+    repo_search_focus: FocusHandle,
+    /// One focus handle per summary pill, in [`SummaryFilter::ALL`] order, so
+    /// the strip is keyboard reachable and shows a visible focus ring.
+    summary_focus: [FocusHandle; 4],
+    /// The viewport's scroll container, used to reveal the row Up/Down moved to.
+    pub(crate) repo_list_scroll: ScrollHandle,
+    /// Content-space boxes of the repository rows, keyed by id and recorded
+    /// during prepaint, so list navigation can scroll a row into view.
+    pub(crate) repo_row_bounds: std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>,
+    >,
+    /// Set by list navigation; consumed by the next render to scroll the
+    /// selected row into view.
+    pub(crate) repo_scroll_to_selection: bool,
     /// The dialog card itself: focused for dialogs without a field, and the
     /// ancestor key context that makes Escape/Tab work anywhere inside.
     pub(crate) modal_focus: FocusHandle,
@@ -963,6 +1174,10 @@ impl VantageApp {
             app.flush_state();
             async {}
         });
+        let repo_list_scroll = ScrollHandle::new();
+        let repo_row_bounds =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let summary_focus = std::array::from_fn(|_| cx.focus_handle());
 
         Self {
             theme: if settings.theme == ThemeChoice::Dark {
@@ -977,6 +1192,8 @@ impl VantageApp {
             settings_reset_confirm: false,
             diagnostics: None,
             last_auto_fetch: None,
+            last_fetch_at: None,
+            last_fetch_by_repo: std::collections::HashMap::new(),
             did_initial_fetch: false,
             // Repositories come exclusively from the engine scan; a fresh
             // install starts empty so the viewport can render its empty state.
@@ -986,6 +1203,7 @@ impl VantageApp {
             active_group: "All".to_string(),
             summary_filter: None,
             selected_repo_id: None,
+            repo_drawer_open: false,
             is_add_modal_open: false,
             is_refreshing: false,
             toast: None,
@@ -1006,9 +1224,9 @@ impl VantageApp {
             group_field_focus: cx.focus_handle(),
 
             inspector_tab: InspectorTab::Changes,
+            workbench_prs_tab: false,
             expanded_file: None,
             group_menu_open: false,
-            copied_path: false,
             composers: ComposerStore::default(),
             commit_focus: cx.focus_handle(),
 
@@ -1074,6 +1292,13 @@ impl VantageApp {
             modal_path_focus: cx.focus_handle(),
             modal_custom_group_focus: cx.focus_handle(),
             repo_list_focus: cx.focus_handle(),
+            workbench_focus: cx.focus_handle(),
+            repo_search: FieldState::new(),
+            repo_search_focus: cx.focus_handle(),
+            summary_focus,
+            repo_list_scroll,
+            repo_row_bounds,
+            repo_scroll_to_selection: false,
             modal_focus: cx.focus_handle(),
             last_main_focus: None,
             pending_focus: None,
@@ -1459,17 +1684,33 @@ impl VantageApp {
             list.retain(|r| r.needs_attention());
         }
 
+        // The search box narrows the inventory itself, so it survives section
+        // switches but never gets persisted.
+        let query = self.repo_search.value.trim().to_lowercase();
+        if !query.is_empty() {
+            list.retain(|repo| repo_matches_search(repo, &query));
+        }
+
         if let Some(filter) = self.summary_filter {
             list.retain(|repo| match filter {
                 SummaryFilter::All => true,
                 SummaryFilter::Uncommitted => !repo.uncommitted_files.is_empty(),
-                SummaryFilter::Unpushed => repo.ahead_count > 0,
+                SummaryFilter::Unpushed => {
+                    repo.ahead_count > 0
+                        || repo.behind_count > 0
+                        || !repo.has_upstream
+                        || repo.sync_state == RepoSyncState::Conflict
+                }
                 SummaryFilter::Clean => {
                     repo.uncommitted_files.is_empty()
                         && repo.ahead_count <= 0
                         && repo.behind_count <= 0
+                        && repo.has_upstream
                         && repo.sync_state != RepoSyncState::Conflict
                 }
+                SummaryFilter::NeedsAction => !repo_is_clean(repo),
+                SummaryFilter::Behind => repo.behind_count > 0,
+                SummaryFilter::Ahead => repo.ahead_count > 0,
             });
         }
 
@@ -1496,14 +1737,6 @@ impl VantageApp {
             }),
         }
         list
-    }
-
-    pub fn group_count(&self, group: &str) -> usize {
-        if group == "All" {
-            self.repos.len()
-        } else {
-            self.repos.iter().filter(|r| r.workspace == group).count()
-        }
     }
 
     pub fn selected_repo(&self) -> Option<&Repository> {
@@ -1769,7 +2002,53 @@ impl VantageApp {
 
     pub fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
         self.active_section = section;
+        // Leaving the workbench for a dashboard section drops the workspace
+        // selection, so the inventory is not drawn behind a stale repo header.
+        if section != NavSection::Changes {
+            self.selected_repo_id = None;
+            self.expanded_file = None;
+            self.workbench_prs_tab = false;
+            // The details drawer belongs to the overview; switching sections
+            // must not leave it floating over a different view.
+            self.repo_drawer_open = false;
+        }
         cx.notify();
+    }
+
+    /// The full-screen workspace workbench replaces the dashboard whenever a
+    /// repository is open in the Changes section.
+    pub fn workbench_open(&self) -> bool {
+        self.active_section == NavSection::Changes && self.selected_repo().is_some()
+    }
+
+    /// Whether the filesystem watcher is running. The overview uses this for
+    /// its "Live" indicator, so the label reflects a real service rather than
+    /// being decorative.
+    pub fn is_watching(&self) -> bool {
+        self.watcher.is_some()
+    }
+
+    /// Show the repository dashboard with no filter applied.
+    pub fn show_overview(&mut self, cx: &mut Context<Self>) {
+        self.summary_filter = None;
+        self.select_section(NavSection::Overview, cx);
+    }
+
+    /// Show the dashboard's attention view. `filtered_repos` narrows the list
+    /// to repositories that need attention; the summary filter is cleared so
+    /// it cannot hide those repositories.
+    pub fn show_attention(&mut self, cx: &mut Context<Self>) {
+        self.summary_filter = None;
+        self.select_section(NavSection::Attention, cx);
+    }
+
+    /// Open the workbench for the selected repository, or fall back to the
+    /// dashboard filtered to repositories with uncommitted changes.
+    pub fn show_changes(&mut self, cx: &mut Context<Self>) {
+        if self.selected_repo().is_none() {
+            self.summary_filter = Some(SummaryFilter::Uncommitted);
+        }
+        self.select_section(NavSection::Changes, cx);
     }
 
     pub fn select_group(&mut self, group: impl Into<String>, cx: &mut Context<Self>) {
@@ -1812,7 +2091,6 @@ impl VantageApp {
             self.expanded_file = None;
             self.context_menu = None;
             self.group_menu_open = false;
-            self.copied_path = false;
         }
         // Load this repository's own draft before the pane renders. Amend mode
         // is dropped for the repository we are leaving.
@@ -1826,6 +2104,38 @@ impl VantageApp {
             self.ensure_details_for(&repo, cx);
             self.ensure_avatars(&repo, cx);
         }
+        cx.notify();
+    }
+
+    /// Open the repository details drawer over the overview for `id`.
+    pub fn open_repo_drawer(&mut self, id: String, cx: &mut Context<Self>) {
+        self.select_repo(id, cx);
+        self.repo_drawer_open = true;
+        cx.notify();
+    }
+
+    /// Dismiss the details drawer and clear the tile selection ring.
+    pub fn close_repo_drawer(&mut self, cx: &mut Context<Self>) {
+        self.repo_drawer_open = false;
+        self.composers.leave();
+        self.selected_repo_id = None;
+        self.group_menu_open = false;
+        self.expanded_file = None;
+        cx.notify();
+    }
+
+    /// Open a repository from the workspace rail: select it and switch the
+    /// canvas to its workbench (changes column plus diff).
+    pub fn open_workspace(&mut self, id: String, cx: &mut Context<Self>) {
+        // The workbench already shows the working tree, so opening a
+        // workspace must not also force the details panel over the canvas.
+        let panel_was_open = self.settings.right_panel_open;
+        self.select_repo(id, cx);
+        if !panel_was_open {
+            self.settings.right_panel_open = false;
+            self.save_settings(cx);
+        }
+        self.active_section = NavSection::Changes;
         cx.notify();
     }
 
@@ -2352,6 +2662,21 @@ impl VantageApp {
         }
     }
 
+    /// Pull every repository that is behind its upstream, one after another.
+    /// Each pull goes through [`Self::pull_repo`], so the per-repository busy
+    /// guard, toast and rescan behave exactly like a single tile action.
+    pub fn pull_all_repos(&mut self, cx: &mut Context<Self>) {
+        let behind: Vec<Repository> = self
+            .repos
+            .iter()
+            .filter(|repo| repo.behind_count > 0)
+            .cloned()
+            .collect();
+        for repo in behind {
+            self.pull_repo(&repo, cx);
+        }
+    }
+
     pub fn fetch_all_quiet(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -2360,12 +2685,27 @@ impl VantageApp {
         if ids.is_empty() {
             return;
         }
+        let attempted = ids.len();
+        let stamp_ids = ids.clone();
         cx.spawn(async move |this, cx| {
             let failures = cx
                 .background_executor()
                 .spawn(async move { backend.fetch_all(&ids) })
                 .await;
             this.update(cx, |app, cx| {
+                // Reaching at least one remote is a real fetch; stamping when
+                // every remote failed (offline, auth) would claim freshness
+                // the branches do not have.
+                let now = Instant::now();
+                if failures.len() < attempted {
+                    app.last_fetch_at = Some(now);
+                }
+                // Only repositories the batch actually reached are fresh.
+                for id in &stamp_ids {
+                    if failures.iter().all(|(failed_id, _)| failed_id != id) {
+                        app.last_fetch_by_repo.insert(id.clone(), now);
+                    }
+                }
                 if !failures.is_empty() {
                     let failures: Vec<String> = failures
                         .into_iter()
@@ -2392,6 +2732,7 @@ impl VantageApp {
     }
 
     pub fn start_auto_fetch(&mut self, cx: &mut Context<Self>) {
+        self.start_relative_clock(cx);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(60))
@@ -2420,6 +2761,22 @@ impl VantageApp {
             if due {
                 let _ = this.update(cx, |app, cx| app.fetch_all_quiet(cx));
             }
+        })
+        .detach();
+    }
+
+    /// Repaint every 30 s while the overview is on screen, so relative fetch
+    /// labels ("2 minutes ago") stay true without any other activity.
+    pub fn start_relative_clock(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(30))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.active_section == NavSection::Overview || app.repo_drawer_open {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -2738,10 +3095,23 @@ impl VantageApp {
     ///
     /// Only staged paths are committed, so ticking a file stays the explicit
     /// decision it is in any other git client.
+    /// Whether the commit composer is on screen and can submit. The old
+    /// inspector pane and the full-screen workbench both host it.
+    fn composer_visible(&self) -> bool {
+        if self.inspector_tab != InspectorTab::Changes {
+            return false;
+        }
+        if self.workbench_open() {
+            !self.workbench_prs_tab
+        } else {
+            self.settings.right_panel_open
+        }
+    }
+
     pub fn commit_selected(&mut self, cx: &mut Context<Self>) {
-        // The composer only exists on the Changes tab of an open pane; committing
-        // from anywhere else would be an invisible action.
-        if !self.settings.right_panel_open || self.inspector_tab != InspectorTab::Changes {
+        // The composer only exists on the Changes tab of an open pane or the
+        // workbench; committing from anywhere else would be an invisible action.
+        if !self.composer_visible() {
             self.show_toast("Open a repository's Changes tab to commit", cx);
             return;
         }
@@ -2964,6 +3334,10 @@ impl VantageApp {
             ContextAction::RevealInFinder { repo_id } => self.reveal_repo(repo_id, cx),
             ContextAction::OpenInTerminal { repo_id } => self.open_repo_terminal(repo_id, cx),
             ContextAction::OpenInEditor { repo_id } => self.open_repo_editor(repo_id, cx),
+            ContextAction::CloseDetailsPanel { .. } => {
+                self.context_menu = None;
+                self.close_right_panel(cx);
+            }
             ContextAction::CheckoutBranch { repo_id, branch } => {
                 if self.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
                     self.close_file_menu(cx);
@@ -3035,10 +3409,11 @@ impl VantageApp {
         }
     }
 
-    /// Sidebar width in points while it is expanded.
+    /// Workspace rail width in points. A collapsed rail is not rendered, so it
+    /// contributes nothing to the pane geometry.
     pub fn sidebar_width(&self) -> f32 {
         if self.sidebar_collapsed {
-            56.0
+            0.0
         } else {
             self.settings.sidebar_width
         }
@@ -3069,7 +3444,7 @@ impl VantageApp {
     /// thresholds the list and inspector headers use.
     pub fn dashboard_layout(&self, window: &Window) -> crate::layout::DashboardLayout {
         crate::layout::dashboard_layout(
-            f32::from(window.viewport_size().width),
+            (f32::from(window.viewport_size().width) - crate::views::rail::RAIL_WIDTH).max(0.0),
             self.sidebar_width(),
             self.sidebar_collapsed,
             self.settings.right_panel_open,
@@ -3160,6 +3535,34 @@ impl VantageApp {
             uncommitted,
             stashes,
             with_changes,
+            from_inspector: false,
+            x,
+            y,
+        });
+        cx.notify();
+    }
+
+    /// Open the inspector header's overflow menu. It is a repository menu with
+    /// one extra row: the panel it was opened from can be closed from here
+    /// rather than from a bare × in the header.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_inspector_repo_menu(
+        &mut self,
+        repo_id: &str,
+        name: &str,
+        uncommitted: usize,
+        stashes: usize,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenu::Repo {
+            repo_id: repo_id.to_string(),
+            name: name.to_string(),
+            uncommitted,
+            stashes,
+            with_changes: false,
+            from_inspector: true,
             x,
             y,
         });
@@ -3876,11 +4279,16 @@ impl VantageApp {
 
     /// Open the repository in the platform's terminal.
     pub fn open_repo_terminal(&mut self, repo_id: &str, cx: &mut Context<Self>) {
-        self.context_menu = None;
         let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
             return;
         };
-        let path = expand_home(&repo.local_path);
+        self.open_in_terminal(repo.local_path.clone(), cx);
+    }
+
+    /// Open any repository path in the platform's terminal.
+    pub fn open_in_terminal(&mut self, path: String, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let path = expand_home(&path);
         match spawn_external(vantage_core::detect::open_terminal_at(&path)) {
             Ok(()) => cx.notify(),
             Err(error) => self.show_error_toast(format!("Could not open a terminal: {error}"), cx),
@@ -3890,11 +4298,16 @@ impl VantageApp {
     /// Open the repository in the editor the user configured, or the one the
     /// environment names.
     pub fn open_repo_editor(&mut self, repo_id: &str, cx: &mut Context<Self>) {
-        self.context_menu = None;
         let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
             return;
         };
-        let path = expand_home(&repo.local_path);
+        self.open_in_editor(repo.local_path.clone(), cx);
+    }
+
+    /// Open any repository path in the configured editor.
+    pub fn open_in_editor(&mut self, path: String, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let path = expand_home(&path);
         let preference = self.settings.editor_command.clone();
         match spawn_external(vantage_core::detect::open_editor_at(
             &path,
@@ -3903,6 +4316,36 @@ impl VantageApp {
             Ok(()) => cx.notify(),
             Err(error) => self.show_error_toast(format!("Could not open the editor: {error}"), cx),
         }
+    }
+
+    /// Open the repository's hosted remote page, when it has a web URL.
+    ///
+    /// Unlike the older context-menu entry this refuses a remote that does not
+    /// turn into an HTTP(S) page, so the quick action never hands a local path
+    /// to the browser.
+    pub fn open_repo_remote(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let id = repo_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_executor()
+                .spawn(async move { backend.origin_page(&id) })
+                .await;
+            this.update(cx, |app, cx| match page {
+                Ok(Some(url)) if url.starts_with("https://") || url.starts_with("http://") => {
+                    app.open_url(&url, cx)
+                }
+                Ok(_) => app.show_toast("This repository has no web remote to open", cx),
+                Err(error) => {
+                    app.show_error_toast(format!("Could not read the remote: {error}"), cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Move the highlighted repository up or down, without opening the pane.
@@ -3928,20 +4371,17 @@ impl VantageApp {
             self.expanded_file = None;
         }
         self.selected_repo_id = Some(id);
+        self.repo_scroll_to_selection = true;
         if let Some(repo) = self.selected_repo().cloned() {
             self.ensure_details_for(&repo, cx);
         }
         cx.notify();
     }
 
-    /// Open the highlighted repository's detail pane.
+    /// Open the highlighted repository's workbench from the dashboard list.
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = self.selected_repo().cloned() {
-            self.settings.right_panel_open = true;
-            self.save_settings(cx);
-            self.ensure_details_for(&repo, cx);
-            self.ensure_avatars(&repo, cx);
-            cx.notify();
+        if let Some(id) = self.selected_repo().map(|repo| repo.id.clone()) {
+            self.open_workspace(id, cx);
         }
     }
 
@@ -4141,6 +4581,7 @@ impl VantageApp {
     /// The stash list, with restore and drop per entry.
     fn render_stash_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
+        let t = theme.repoglance;
         let Some(modal) = self.stash_modal.clone() else {
             return div();
         };
@@ -4148,29 +4589,40 @@ impl VantageApp {
             window.focus(&self.modal_focus);
         }
 
-        let mut list = div().flex().flex_col().gap(px(2.0)).w_full();
+        let mut list = div().flex().flex_col().gap(px(4.0)).w_full();
         if modal.loading {
             list = list.child(
                 div()
-                    .py(px(10.0))
-                    .xs()
-                    .fg(theme.label_muted)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(18.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
                     .child("Loading stashes…"),
             );
         } else if let Some(error) = &modal.error {
             list = list.child(
-                div()
-                    .py(px(10.0))
-                    .xs()
-                    .fg(theme.status_red)
+                overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
                     .child(format!("Could not load stashes: {error}")),
             );
         } else if modal.entries.is_empty() {
             list = list.child(
                 div()
-                    .py(px(10.0))
-                    .xs()
-                    .fg(theme.label_muted)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(18.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
                     .child("No stashes in this repository."),
             );
         }
@@ -4181,30 +4633,33 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(12.0))
                     .w_full()
+                    .min_h(px(40.0))
                     .px(px(8.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
-                    .hover(move |s| s.bg(theme.row_hover_bg))
+                    .rounded(px(OVERLAY_ROW_RADIUS))
+                    .hover(move |s| s.bg(t.hover))
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .gap(px(2.0))
                             .flex_1()
                             .min_w(px(0.0))
                             .child(
                                 div()
-                                    .xs()
-                                    .medium()
-                                    .fg(theme.text_app)
+                                    .text_size(px(13.0))
+                                    .font_weight(W_MEDIUM)
+                                    .text_color(t.text)
                                     .truncate()
                                     .child(entry.subject.clone()),
                             )
                             .child(
                                 div()
-                                    .mono_xs()
-                                    .fg(theme.text_meta)
+                                    .font_family(REPOGLANCE_FONT_MONO)
+                                    .text_size(px(11.0))
+                                    .text_color(t.muted)
                                     .child(format!("stash@{{{index}}} \u{00b7} {}", entry.date)),
                             ),
                     )
@@ -4212,7 +4667,7 @@ impl VantageApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .flex_shrink_0()
                             .child(
                                 div()
@@ -4221,13 +4676,16 @@ impl VantageApp {
                                     .items_center()
                                     .justify_center()
                                     .h(px(crate::ui::HIT_TARGET_MIN))
-                                    .px(px(8.0))
-                                    .rounded(px(4.0))
+                                    .px(px(10.0))
+                                    .rounded(px(OVERLAY_ROW_RADIUS))
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .bg(t.tile)
                                     .cursor_pointer()
-                                    .xs()
-                                    .medium()
-                                    .fg(theme.accent_text)
-                                    .hover(move |s| s.bg(theme.nav_hover_bg))
+                                    .text_size(px(12.0))
+                                    .font_weight(W_MEDIUM)
+                                    .text_color(t.text2)
+                                    .hover(move |s| s.bg(t.hover))
                                     .child("Restore")
                                     .on_click(cx.listener(move |this, _e, _w, cx| {
                                         this.pop_stash_entry(index, cx);
@@ -4240,12 +4698,13 @@ impl VantageApp {
                                     .items_center()
                                     .justify_center()
                                     .h(px(crate::ui::HIT_TARGET_MIN))
-                                    .px(px(8.0))
-                                    .rounded(px(4.0))
+                                    .px(px(10.0))
+                                    .rounded(px(OVERLAY_ROW_RADIUS))
                                     .cursor_pointer()
-                                    .xs()
-                                    .fg(theme.text_meta)
-                                    .hover(move |s| s.fg(theme.status_red).underline())
+                                    .text_size(px(12.0))
+                                    .font_weight(W_MEDIUM)
+                                    .text_color(t.diverged.fg)
+                                    .hover(move |s| s.bg(t.diverged.bg))
                                     .child("Drop")
                                     .on_click(cx.listener(move |this, _e, _w, cx| {
                                         this.drop_stash_entry(index, cx);
@@ -4255,53 +4714,38 @@ impl VantageApp {
             );
         }
 
-        let card = div()
-            .w(px(460.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .p(px(20.0))
-            .bg(theme.panel)
-            .border_1()
-            .border_color(theme.divider)
-            .rounded(px(12.0))
-            .shadow_lg()
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(div().sm().medium().fg(theme.text_app).child("Stashes"))
-            .child(list)
-            .child(
-                div().flex().items_center().justify_end().child(
-                    crate::ui::secondary_button(&theme, "Close", None)
-                        .id("stash-close")
-                        .on_click(cx.listener(|this, _e, _w, cx| this.close_stash_modal(cx))),
-                ),
-            );
-
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme.overlay)
+        overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_stash_modal(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 460.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "Stashes"))
+                    .child(overlay_content().child(list))
+                    .child(
+                        overlay_footer(&theme).child(
+                            crate::ui::secondary_button(&theme, "Close", None)
+                                .id("stash-close")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.close_stash_modal(cx)),
+                                ),
+                        ),
+                    ),
+            )
     }
 
     /// Dialog for starting a repository: name, folder, and a starter ignore file.
     fn render_new_repo_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
+        let t = theme.repoglance;
         if !self.modal_focus.contains_focused(window, cx) {
             window.focus(&self.new_repo_name_focus);
         }
@@ -4311,8 +4755,7 @@ impl VantageApp {
         } else {
             "Create repository"
         };
-        let mut confirm = crate::ui::accent_button(&theme, label)
-            .h(px(crate::ui::HIT_TARGET_PRIMARY))
+        let mut confirm = crate::ui::primary_button(&theme, label, None)
             .id("new-repo-confirm")
             .on_click(cx.listener(|this, _e, _w, cx| this.submit_new_repo(cx)));
         if self.is_creating_repo {
@@ -4335,109 +4778,85 @@ impl VantageApp {
             )
             .child(
                 div()
-                    .xs()
-                    .fg(theme.text_body)
+                    .text_size(px(13.0))
+                    .text_color(t.text2)
                     .child("Add a starter .gitignore"),
             );
 
-        let card = div()
-            .w(px(460.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .p(px(20.0))
-            .bg(theme.panel)
-            .border_1()
-            .border_color(theme.divider)
-            .rounded(px(12.0))
-            .shadow_lg()
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(
-                div()
-                    .sm()
-                    .medium()
-                    .fg(theme.text_app)
-                    .child("New repository"),
-            )
-            .child(div().xs().fg(theme.label_muted).child(
-                "A folder is created inside the destination, initialised as a Git repository and \
-                 added to the list.",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .child(crate::ui::field_label(&theme, "Repository name"))
-                    .child(self.text_field(
-                        FieldId::NewRepoName,
-                        "Repository name",
-                        crate::ui::FieldVariant::Form,
-                        window,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .child(crate::ui::field_label(&theme, "Destination folder"))
-                    .child(self.text_field(
-                        FieldId::NewRepoParent,
-                        "Destination folder",
-                        crate::ui::FieldVariant::Form,
-                        window,
-                        cx,
-                    )),
-            )
-            .child(toggle)
-            .child(crate::ui::keyboard_hint(
-                &theme,
-                "Enter creates · Esc cancels",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        crate::ui::secondary_button(&theme, "Cancel", None)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
-                            .id("new-repo-cancel")
-                            .on_click(
-                                cx.listener(|this, _e, _w, cx| this.close_new_repo_modal(cx)),
-                            ),
-                    )
-                    .child(confirm),
-            );
-
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme.overlay)
+        overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_new_repo_modal(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 460.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "New repository"))
+                    .child(
+                        overlay_content()
+                            .child(overlay_body(
+                                &theme,
+                                "A folder is created inside the destination, initialised as a Git \
+                                 repository and added to the list.",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .child(crate::ui::field_label(&theme, "Repository name"))
+                                    .child(self.text_field(
+                                        FieldId::NewRepoName,
+                                        "Repository name",
+                                        crate::ui::FieldVariant::Form,
+                                        window,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .child(crate::ui::field_label(&theme, "Destination folder"))
+                                    .child(self.text_field(
+                                        FieldId::NewRepoParent,
+                                        "Destination folder",
+                                        crate::ui::FieldVariant::Form,
+                                        window,
+                                        cx,
+                                    )),
+                            )
+                            .child(toggle)
+                            .child(crate::ui::keyboard_hint(
+                                &theme,
+                                "Enter creates · Esc cancels",
+                            )),
+                    )
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("new-repo-cancel")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.close_new_repo_modal(cx)
+                                    })),
+                            )
+                            .child(confirm),
+                    ),
+            )
     }
 
     /// Dialog for cloning a repository: where from, and into which folder.
     fn render_clone_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
+        let t = theme.repoglance;
         let cancelling = self
             .clone_cancel
             .as_ref()
@@ -4453,8 +4872,7 @@ impl VantageApp {
         } else {
             "Clone"
         };
-        let mut confirm = crate::ui::accent_button(&theme, label)
-            .h(px(crate::ui::HIT_TARGET_PRIMARY))
+        let mut confirm = crate::ui::primary_button(&theme, label, None)
             .id("clone-confirm")
             .on_click(cx.listener(|this, _e, _w, cx| this.submit_clone(cx)));
         if self.is_cloning {
@@ -4481,33 +4899,9 @@ impl VantageApp {
                 }
             }));
 
-        let card = div()
-            .w(px(460.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .p(px(20.0))
-            .bg(theme.panel)
-            .border_1()
-            .border_color(theme.divider)
-            .rounded(px(12.0))
-            .shadow_lg()
-            .debug_selector(|| "clone-card".to_string())
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(
-                div()
-                    .sm()
-                    .medium()
-                    .fg(theme.text_app)
-                    .child("Clone a repository"),
-            )
-            .child(div().xs().fg(theme.label_muted).child(
+        let mut body = overlay_content()
+            .child(overlay_body(
+                &theme,
                 "A URL, or a GitHub shorthand like owner/repo. The folder is created inside the \
                  destination.",
             ))
@@ -4542,80 +4936,71 @@ impl VantageApp {
             .child(crate::ui::keyboard_hint(
                 &theme,
                 "Enter clones · Esc cancels",
-            ))
-            .when_some(self.clone_failure.as_ref(), |card, failure| {
-                let (background, border, text) = match failure {
-                    CloneFailure::Cancelled => (theme.subtle_bg, theme.divider, theme.text_body),
-                    CloneFailure::Failed(_) => {
-                        (theme.error_bg, theme.error_border, theme.error_text)
-                    }
-                };
-                card.child(
-                    div()
-                        .debug_selector(|| "clone-error".to_string())
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(border)
-                        .bg(background)
-                        .xs()
-                        .fg(text)
-                        .child(failure.message().to_string()),
-                )
-            })
-            .when(self.is_cloning, |card| {
-                card.child(
-                    div()
-                        .debug_selector(|| "clone-progress".to_string())
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(theme.subtle_bg)
-                        .child(crate::ui::spinner(
-                            "clone",
-                            "refresh-cw",
-                            crate::ui::IconSize::Xs,
-                            theme.accent,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .xs()
-                                .fg(theme.text_body)
-                                .truncate()
-                                .child(progress.to_string()),
-                        ),
-                )
-            })
-            .child(
+            ));
+
+        if let Some(failure) = self.clone_failure.as_ref() {
+            let (background, border, text) = match failure {
+                CloneFailure::Cancelled => (t.tile, t.line, t.text2),
+                CloneFailure::Failed(_) => {
+                    (t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
+                }
+            };
+            body = body.child(
+                overlay_notice(background, border, text)
+                    .debug_selector(|| "clone-error".to_string())
+                    .child(failure.message().to_string()),
+            );
+        }
+        if self.is_cloning {
+            body = body.child(
                 div()
+                    .debug_selector(|| "clone-progress".to_string())
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(cancel)
-                    .child(confirm),
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .child(crate::ui::spinner(
+                        "clone",
+                        "refresh-cw",
+                        crate::ui::IconSize::Xs,
+                        t.accent,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .text_color(t.text2)
+                            .truncate()
+                            .child(progress.to_string()),
+                    ),
             );
+        }
 
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme.overlay)
+        overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_clone_modal(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 460.0)
+                    .debug_selector(|| "clone-card".to_string())
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "Clone a repository"))
+                    .child(body)
+                    .child(overlay_footer(&theme).child(cancel).child(confirm)),
+            )
     }
 
     /// Small dialog for a destructive action: what will happen, and one way out.
@@ -4628,65 +5013,46 @@ impl VantageApp {
             window.focus(&self.modal_focus);
         }
 
-        let card = div()
-            .w(px(420.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .p(px(20.0))
-            .bg(theme.panel)
-            .border_1()
-            .border_color(theme.divider)
-            .rounded(px(12.0))
-            .shadow_lg()
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(div().sm().medium().fg(theme.text_app).child(prompt.title))
-            .child(div().xs().fg(theme.text_body).child(prompt.body))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        crate::ui::secondary_button(&theme, "Cancel", None)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
-                            .id("confirm-cancel")
-                            .on_click(cx.listener(|this, _e, _w, cx| this.cancel_confirm(cx))),
-                    )
-                    .child(
-                        crate::ui::destructive_button(&theme, prompt.label)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
-                            .id("confirm-ok")
-                            .on_click(cx.listener(|this, _e, _w, cx| this.submit_confirm(cx))),
-                    ),
-            );
-
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme.overlay)
+        overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.cancel_confirm(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 420.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, prompt.title))
+                    .child(overlay_content().child(overlay_body(&theme, prompt.body)))
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("confirm-cancel")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| this.cancel_confirm(cx)),
+                                    ),
+                            )
+                            .child(
+                                crate::ui::destructive_button(&theme, prompt.label)
+                                    .id("confirm-ok")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| this.submit_confirm(cx)),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     /// Small dialog for a branch action: a name to type, or a delete to confirm.
     fn render_branch_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
+        let t = theme.repoglance;
         let Some(prompt) = self.branch_prompt.clone() else {
             return div().into_any_element();
         };
@@ -4721,28 +5087,37 @@ impl VantageApp {
             .map(|repo| repo.name.clone())
             .unwrap_or_else(|| prompt.repo_id.clone());
 
-        let mut body = div().flex().flex_col().gap(px(12.0)).w_full();
+        let mut body = overlay_content();
         body = body.child(
             div()
-                .xs()
-                .fg(theme.label_muted)
+                .text_size(px(12.0))
+                .font_weight(W_MEDIUM)
+                .text_color(t.muted)
                 .child(format!("Repository: {repo_label}")),
         );
         match &prompt.kind {
             BranchPromptKind::Delete { name } => {
-                body = body.child(div().xs().fg(theme.text_body).child(format!(
-                    "{name} is removed only when every commit is merged into the current \
-                     branch or its upstream. If Git refuses because it has unmerged work, \
-                     you can confirm a force delete next."
-                )))
+                body = body.child(
+                    overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg).child(
+                        format!(
+                            "{name} is removed only when every commit is merged into the current \
+                             branch or its upstream. If Git refuses because it has unmerged work, \
+                             you can confirm a force delete next."
+                        ),
+                    ),
+                )
             }
             BranchPromptKind::ForceDelete { name } => {
-                body = body.child(div().xs().fg(theme.text_body).child(format!(
-                    "{name} has commits that are not merged into the current branch or its \
-                     upstream, so Git refused the normal delete. Force-deleting removes the \
-                     branch pointer, and commits reachable only from it may be lost. This \
-                     cannot be undone."
-                )))
+                body = body.child(
+                    overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg).child(
+                        format!(
+                            "{name} has commits that are not merged into the current branch or its \
+                             upstream, so Git refused the normal delete. Force-deleting removes the \
+                             branch pointer, and commits reachable only from it may be lost. This \
+                             cannot be undone."
+                        ),
+                    ),
+                )
             }
             _ => {
                 body = body
@@ -4764,67 +5139,43 @@ impl VantageApp {
         let confirm_button = if destructive {
             crate::ui::destructive_button(&theme, action_label)
         } else {
-            crate::ui::accent_button(&theme, action_label)
+            crate::ui::primary_button(&theme, action_label, None)
         };
         let confirm = confirm_button
-            .h(px(crate::ui::HIT_TARGET_PRIMARY))
             .id("branch-modal-confirm")
             .on_click(cx.listener(|this, _e, _w, cx| this.submit_branch_prompt(cx)));
 
-        let card = div()
-            .w(px(420.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .p(px(20.0))
-            .bg(theme.panel)
-            .border_1()
-            .border_color(theme.divider)
-            .rounded(px(12.0))
-            .shadow_lg()
-            .track_focus(&self.modal_focus)
-            .key_context(MODAL_KEY_CONTEXT)
-            .on_key_down(cx.listener(Self::handle_modal_key))
-            // A click inside the dialog is not a click on the backdrop.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-            )
-            .child(div().sm().medium().fg(theme.text_app).child(title))
-            .child(body)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        crate::ui::secondary_button(&theme, "Cancel", None)
-                            .h(px(crate::ui::HIT_TARGET_PRIMARY))
-                            .id("branch-modal-cancel")
-                            .on_click(
-                                cx.listener(|this, _e, _w, cx| this.cancel_branch_prompt(cx)),
-                            ),
-                    )
-                    .child(confirm),
-            );
-
         // One absolute layer covers the window: dim it, centre the card in it,
         // and dismiss on any press that the card itself did not take.
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme.overlay)
+        overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.cancel_branch_prompt(cx)),
             )
-            .child(card)
+            .child(
+                overlay_card(&theme, 420.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    // A click inside the dialog is not a click on the backdrop.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, title))
+                    .child(body)
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("branch-modal-cancel")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.cancel_branch_prompt(cx)
+                                    })),
+                            )
+                            .child(confirm),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -4944,6 +5295,13 @@ impl VantageApp {
                 app.busy_repos.remove(&id);
                 match result {
                     Ok(value) => {
+                        if matches!(op_kind, RepoOp::Fetch | RepoOp::Pull | RepoOp::Push) {
+                            let now = Instant::now();
+                            app.last_fetch_by_repo.insert(id.clone(), now);
+                            if op_kind == RepoOp::Fetch {
+                                app.last_fetch_at = Some(now);
+                            }
+                        }
                         if matches!(
                             op_kind,
                             RepoOp::Amend
@@ -4979,27 +5337,19 @@ impl VantageApp {
         self.busy_repos.get(repo_id).copied()
     }
 
-    pub fn copy_local_path(&mut self, path: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-        self.copied_path = true;
-        self.show_toast(format!("Copied path {path}"), cx);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1800))
-                .await;
-            this.update(cx, |this, cx| {
-                this.copied_path = false;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    /// Relative age of this repository's last successful fetch, pull or push,
+    /// if it reached its remote in this session.
+    pub fn repo_fetch_age(&self, repo_id: &str) -> Option<String> {
+        self.last_fetch_by_repo
+            .get(repo_id)
+            .map(|at| relative_fetch_age(at.elapsed()))
     }
 
     pub fn reset_filters(&mut self, cx: &mut Context<Self>) {
         self.active_group = "All".to_string();
         self.active_section = NavSection::Overview;
+        self.repo_search.clear();
+        self.repo_scroll_to_selection = false;
         cx.notify();
     }
 
@@ -5437,11 +5787,18 @@ impl VantageApp {
     ) -> Option<gpui::AnyElement> {
         let toast = self.toast.as_ref()?;
         let theme = self.theme;
+        let t = theme.repoglance;
         let is_error = toast.kind == ToastKind::Error;
         let detailed = toast.is_detailed();
         let sticky = toast.auto_hide_after().is_none();
         let preview = toast.preview();
         let max_width = toast_max_width(f32::from(window.bounds().size.width));
+        let shadow = BoxShadow {
+            color: t.shadow.into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(0.0),
+        };
 
         let mut card = div()
             .absolute()
@@ -5450,36 +5807,41 @@ impl VantageApp {
             .max_w(px(max_width))
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .px(px(14.0))
+            .gap(px(8.0))
+            .px(px(16.0))
             .py(px(10.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(if is_error {
-                theme.error_border
-            } else {
-                theme.toast_border
-            })
-            .bg(theme.toast_bg)
-            .fg(theme.toast_text)
-            .shadow_lg()
+            .rounded(px(OVERLAY_PANEL_RADIUS))
+            .bg(t.toast_bg)
+            .text_color(t.toast_fg)
+            .font_family(REPOGLANCE_FONT_SANS)
+            .text_size(px(13.0))
+            .shadow(vec![shadow])
             // Wrap long lines instead of letting them run off the window.
             .whitespace_normal()
-            .xs()
-            .medium()
             .child(
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(8.0))
-                    .when(is_error, |row| {
-                        row.child(crate::ui::icon(
-                            "alert-circle",
-                            crate::ui::IconSize::Xs,
-                            theme.error_border,
-                        ))
-                    })
-                    .child(div().flex_1().min_w(px(0.0)).child(preview)),
+                    .gap(px(10.0))
+                    .child(crate::ui::icon(
+                        if is_error {
+                            "alert-circle"
+                        } else {
+                            "circle-check-big"
+                        },
+                        crate::ui::IconSize::Xs,
+                        t.toast_fg,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
+                            .font_weight(W_MEDIUM)
+                            .text_color(t.toast_fg)
+                            .child(preview),
+                    ),
             );
 
         // Success toasts stay visually quiet; errors and toasts that will not
@@ -5488,9 +5850,10 @@ impl VantageApp {
             card = card.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_end()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(
                         toast_action(&theme, if self.toast_copied { "Copied" } else { "Copy" })
                             .id("toast-copy")
@@ -5524,6 +5887,7 @@ impl VantageApp {
         }
         let toast = self.toast.as_ref()?;
         let theme = self.theme;
+        let t = theme.repoglance;
         let title = if toast.kind == ToastKind::Error {
             "Error details"
         } else {
@@ -5531,48 +5895,53 @@ impl VantageApp {
         };
         let text = toast.copy_text().to_string();
 
-        let card = div()
-            .w(px(560.0))
+        let card = overlay_card(&theme, 560.0)
             .max_w(gpui::relative(0.92))
             .max_h(gpui::relative(0.86))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .p(px(20.0))
-            .bg(theme.panel)
-            .border_1()
-            .border_color(theme.divider)
-            .rounded(px(12.0))
-            .shadow_lg()
             // A press inside the dialog is not a press on the backdrop.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
             )
-            .child(div().sm().medium().fg(theme.text_app).child(title))
-            .child(
-                div()
-                    .id("toast-details-text")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .max_h(px(360.0))
-                    .overflow_y_scroll()
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(theme.field_bg)
-                    .border_1()
-                    .border_color(theme.field_border)
-                    .mono_xs()
-                    .whitespace_normal()
-                    .fg(theme.text_body)
-                    .child(text),
-            )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
+                    .px(px(OVERLAY_CARD_PADDING))
+                    .py(px(12.0))
+                    .bg(t.tool)
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(overlay_status_disc(
+                        &theme,
+                        toast.kind == ToastKind::Error,
+                        28.0,
+                        crate::ui::IconSize::Sm,
+                    ))
+                    .child(overlay_title(&theme, title)),
+            )
+            .child(
+                overlay_content().child(
+                    div()
+                        .id("toast-details-text")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .p(px(14.0))
+                        .rounded(px(9.0))
+                        .bg(t.field)
+                        .border_1()
+                        .border_color(t.line)
+                        .mono_xs()
+                        .whitespace_normal()
+                        .text_color(t.text2)
+                        .child(text),
+                ),
+            )
+            .child(
+                overlay_footer(&theme)
                     .child(
                         crate::ui::secondary_button(
                             &theme,
@@ -5590,15 +5959,7 @@ impl VantageApp {
             );
 
         Some(
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.overlay)
+            overlay_backdrop(&theme)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _e, _w, cx| this.close_toast_details(cx)),
@@ -5617,18 +5978,40 @@ impl VantageApp {
         }
         let warning = self.state_warning.clone()?;
         let theme = self.theme;
+        let t = theme.repoglance;
         Some(
             div()
                 .debug_selector(|| "state-recovery-banner".to_string())
                 .flex()
                 .items_start()
                 .gap(px(12.0))
-                .px(px(18.0))
-                .py(px(10.0))
+                .m(px(10.0))
+                .px(px(14.0))
+                .py(px(11.0))
                 .flex_shrink_0()
-                .border_b_1()
-                .border_color(theme.error_border)
-                .bg(theme.error_bg)
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(alpha(t.diverged.fg, 0.35))
+                .bg(t.diverged.bg)
+                .text_color(t.diverged.fg)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(alpha(t.diverged.fg, 0.35))
+                        .bg(t.win)
+                        .child(crate::ui::icon(
+                            "alert-triangle",
+                            crate::ui::IconSize::Sm,
+                            t.diverged.fg,
+                        )),
+                )
                 .child(
                     div()
                         .flex()
@@ -5638,18 +6021,24 @@ impl VantageApp {
                         .min_w(px(0.0))
                         .child(
                             div()
-                                .display_xs()
-                                .semibold()
-                                .fg(theme.error_text)
+                                .text_size(px(13.0))
+                                .font_weight(W_SEMIBOLD)
+                                .text_color(t.diverged.fg)
                                 .child("Saved state needed recovery"),
                         )
-                        .child(div().xs().fg(theme.text_body).child(warning)),
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(17.0))
+                                .text_color(t.text2)
+                                .child(warning),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .flex_shrink_0()
                         .child(
                             crate::ui::secondary_button(
@@ -5702,20 +6091,20 @@ impl VantageApp {
             || self.branch_prompt.is_some()
     }
 
-    /// The repository rows are on screen and can take list navigation.
+    /// The repository tiles are on screen and can take list navigation.
     fn repo_list_visible(&self) -> bool {
-        !self.is_refreshing
-            && !self.repos.is_empty()
-            && matches!(
-                self.active_section,
-                NavSection::Overview | NavSection::Attention
-            )
+        !self.workbench_open() && !self.is_refreshing && !self.repos.is_empty()
     }
 
     /// The commit bar (and therefore its fields) is rendered for this state.
     fn commit_bar_visible(&self) -> bool {
+        if self.inspector_tab != InspectorTab::Changes {
+            return false;
+        }
+        if self.workbench_open() {
+            return !self.workbench_prs_tab;
+        }
         self.settings.right_panel_open
-            && self.inspector_tab == InspectorTab::Changes
             && self
                 .selected_repo()
                 .is_some_and(|repo| !repo.uncommitted_files.is_empty())
@@ -5727,6 +6116,11 @@ impl VantageApp {
         }
         if handle == &self.modal_focus {
             return Some(FocusTarget::Modal);
+        }
+        for filter in SummaryFilter::ALL {
+            if handle == &self.summary_filter_focus(filter) {
+                return Some(FocusTarget::SummaryPill(filter));
+            }
         }
         for id in [
             FieldId::NewGroup,
@@ -5740,6 +6134,7 @@ impl VantageApp {
             FieldId::CloneParent,
             FieldId::NewRepoName,
             FieldId::NewRepoParent,
+            FieldId::RepoSearch,
         ] {
             if handle == &self.field_focus(id) {
                 return Some(FocusTarget::Field(id));
@@ -5753,6 +6148,7 @@ impl VantageApp {
             FocusTarget::RepoList => self.repo_list_focus.clone(),
             FocusTarget::Modal => self.modal_focus.clone(),
             FocusTarget::Field(id) => self.field_focus(id),
+            FocusTarget::SummaryPill(filter) => self.summary_filter_focus(filter),
         }
     }
 
@@ -5761,6 +6157,7 @@ impl VantageApp {
         match target {
             FocusTarget::RepoList => self.repo_list_visible(),
             FocusTarget::Modal => self.has_modal_open(),
+            FocusTarget::SummaryPill(_) => self.repo_list_visible(),
             FocusTarget::Field(id) => match id {
                 FieldId::NewGroup => self.is_adding_group,
                 FieldId::ModalPath | FieldId::ModalCustomGroup => self.is_add_modal_open,
@@ -5772,6 +6169,7 @@ impl VantageApp {
                 ),
                 FieldId::CloneUrl | FieldId::CloneParent => self.is_clone_modal_open,
                 FieldId::NewRepoName | FieldId::NewRepoParent => self.is_new_repo_modal_open,
+                FieldId::RepoSearch => self.repo_list_visible(),
             },
         }
     }
@@ -5802,18 +6200,52 @@ impl VantageApp {
             }
         }
 
-        match window
+        if let Some(target) = window
             .focused(cx)
             .and_then(|handle| self.focus_target_for(&handle))
         {
-            Some(target) if self.focus_target_visible(target) => {
+            if self.focus_target_visible(target) {
                 self.last_main_focus = Some(target);
+                return;
             }
-            _ if self.repo_list_visible() => {
-                window.focus(&self.repo_list_focus);
-                self.last_main_focus = Some(FocusTarget::RepoList);
-            }
-            _ => {}
+            // The focused control left the tree, e.g. the dashboard list was
+            // replaced by the workbench; hand focus to the new surface below.
+            window.blur();
+        }
+
+        if self.workbench_open() {
+            window.focus(&self.workbench_focus);
+        } else if self.repo_list_visible() {
+            window.focus(&self.repo_list_focus);
+            self.last_main_focus = Some(FocusTarget::RepoList);
+        }
+    }
+
+    /// Escape that no focused control claimed: close a transient menu first,
+    /// then leave the workbench for the dashboard. Dialogs and text fields
+    /// intercept Escape before it reaches the root.
+    fn handle_root_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "escape" || self.has_modal_open() {
+            return;
+        }
+        if self.context_menu.is_some() {
+            self.close_file_menu(cx);
+            cx.stop_propagation();
+        } else if self.group_menu_open {
+            self.group_menu_open = false;
+            cx.notify();
+            cx.stop_propagation();
+        } else if self.repo_drawer_open {
+            self.close_repo_drawer(cx);
+            cx.stop_propagation();
+        } else if self.workbench_open() {
+            self.select_section(NavSection::Overview, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -5826,6 +6258,33 @@ impl VantageApp {
     /// active key context.
     pub fn repo_list_focus(&self) -> FocusHandle {
         self.repo_list_focus.clone()
+    }
+
+    /// Focus handle for one summary filter pill, so it can take keyboard focus
+    /// and paint a visible ring.
+    pub fn summary_filter_focus(&self, filter: SummaryFilter) -> FocusHandle {
+        match filter.index() {
+            Some(index) => self.summary_focus[index].clone(),
+            // Overview-only chips are not part of the legacy summary strip.
+            None => self.repo_list_focus.clone(),
+        }
+    }
+
+    /// ⌘K: put the caret in the inventory search without disturbing its text.
+    pub fn focus_repo_search(&mut self, cx: &mut Context<Self>) {
+        if self.has_modal_open() {
+            return;
+        }
+        self.pending_focus = Some(FocusTarget::Field(FieldId::RepoSearch));
+        cx.notify();
+    }
+
+    /// Clear the inventory search. The keyboard stays where it is; the caller
+    /// decides whether to hand it back to the list.
+    pub fn clear_repo_search(&mut self, cx: &mut Context<Self>) {
+        self.repo_search.clear();
+        self.repo_scroll_to_selection = false;
+        cx.notify();
     }
 
     /// New Group toggles the inline field and puts the caret in it.
@@ -5898,6 +6357,7 @@ impl VantageApp {
             FieldId::CloneParent => &mut self.clone_parent,
             FieldId::NewRepoName => &mut self.new_repo_name,
             FieldId::NewRepoParent => &mut self.new_repo_parent,
+            FieldId::RepoSearch => &mut self.repo_search,
         }
     }
 
@@ -5915,6 +6375,7 @@ impl VantageApp {
             FieldId::CloneParent => &self.clone_parent,
             FieldId::NewRepoName => &self.new_repo_name,
             FieldId::NewRepoParent => &self.new_repo_parent,
+            FieldId::RepoSearch => &self.repo_search,
         }
     }
 
@@ -5932,6 +6393,7 @@ impl VantageApp {
             FieldId::CloneParent => self.clone_parent_focus.clone(),
             FieldId::NewRepoName => self.new_repo_name_focus.clone(),
             FieldId::NewRepoParent => self.new_repo_parent_focus.clone(),
+            FieldId::RepoSearch => self.repo_search_focus.clone(),
         }
     }
 
@@ -5964,6 +6426,9 @@ impl VantageApp {
             }
             FieldKey::Cancel => {
                 self.cancel_field(id, cx);
+                if id == FieldId::RepoSearch {
+                    self.focus_repo_list(window);
+                }
                 true
             }
             FieldKey::Submit => {
@@ -5975,6 +6440,12 @@ impl VantageApp {
 
     /// Escape in a field: close whichever surface owns it.
     fn cancel_field(&mut self, id: FieldId, cx: &mut Context<Self>) {
+        if id == FieldId::RepoSearch {
+            self.repo_search.clear();
+            self.repo_scroll_to_selection = false;
+            cx.notify();
+            return;
+        }
         if id == FieldId::BranchName {
             self.branch_prompt = None;
             self.branch_field.clear();
@@ -6026,6 +6497,9 @@ impl VantageApp {
             FieldId::CloneParent => self.submit_clone(cx),
             FieldId::NewRepoName => self.submit_new_repo(cx),
             FieldId::NewRepoParent => self.submit_new_repo(cx),
+            // The search field has no submit action; Enter hands the keyboard
+            // back to the list (handled by the field's own wrapper).
+            FieldId::RepoSearch => {}
         }
     }
 
@@ -6085,120 +6559,34 @@ impl Render for VantageApp {
         let theme = self.theme;
         self.sync_focus(window, cx);
 
-        let viewport = self.render_viewport(window, cx).into_any_element();
-        let inspector = self.render_inspector(window, cx);
-
-        let mut main = div()
-            .flex()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .h_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .h_full()
-                    .child(viewport),
-            );
-
-        if let Some(panel) = inspector {
-            let sidebar_width = self.sidebar_width();
-            // Invisible 4px drag target: the panel's own 1px left border is the
-            // visible divider, so the splitter does not add a thicker bar.
-            let splitter = div()
-                .id("right-panel-splitter")
-                .w(px(4.0))
-                .h_full()
-                .flex_shrink_0()
-                .cursor(gpui::CursorStyle::ResizeColumn)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _w, _cx| {
-                        this.right_panel_drag_start = Some((
-                            f32::from(event.position.x),
-                            this.settings.right_panel_fraction,
-                        ));
-                    }),
-                );
-            main = main
-                .child(splitter)
-                .child(panel)
-                .on_mouse_move(cx.listener(
-                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
-                        let Some((start_x, start_fraction)) = this.right_panel_drag_start else {
-                            return;
-                        };
-                        let content_width = f32::from(window.bounds().size.width) - sidebar_width;
-                        if content_width <= 0.0 {
-                            return;
-                        }
-                        let delta = (f32::from(event.position.x) - start_x) / content_width;
-                        this.settings.right_panel_fraction =
-                            (start_fraction - delta).clamp(0.3, 0.8);
-                        cx.notify();
-                    },
-                ))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
-                        if this.right_panel_drag_start.take().is_some() {
-                            this.save_settings(cx);
-                        }
-                    }),
-                );
-        }
-
-        let sidebar_splitter = div()
-            .id("sidebar-splitter")
-            .w(px(4.0))
-            .h_full()
-            .flex_shrink_0()
-            .cursor(gpui::CursorStyle::ResizeColumn)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _w, _cx| {
-                    this.sidebar_drag_start =
-                        Some((f32::from(event.position.x), this.settings.sidebar_width));
-                }),
-            );
-
-        let content = div()
-            .flex()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .child(self.render_sidebar(window, cx))
-            .when(!self.sidebar_collapsed, |d| d.child(sidebar_splitter))
-            .child(main)
-            .on_mouse_move(
-                cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
-                    let Some((start_x, start_width)) = this.sidebar_drag_start else {
-                        return;
-                    };
-                    let delta = f32::from(event.position.x) - start_x;
-                    this.settings.sidebar_width = (start_width + delta).clamp(200.0, 360.0);
-                    let _ = window;
-                    cx.notify();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
-                    if this.sidebar_drag_start.take().is_some() {
-                        this.save_settings(cx);
-                    }
-                }),
-            );
+        let base = if self.workbench_open() {
+            let workbench_focus = self.workbench_focus.clone();
+            div()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .track_focus(&workbench_focus)
+                .child(self.render_workbench(window, cx))
+                .into_any_element()
+        } else {
+            let list_focus = self.repo_list_focus();
+            div()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .track_focus(&list_focus)
+                .key_context(REPO_LIST_KEY_CONTEXT)
+                .child(self.render_repo_tiles_dashboard(window, cx))
+                .into_any_element()
+        };
 
         let mut root = div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .bg(theme.bg_app)
             .fg(theme.text_app)
             .font_family(crate::theme::FONT_SANS)
@@ -6206,13 +6594,21 @@ impl Render for VantageApp {
                 crate::theme::TEXT_SM,
                 crate::theme::TextArea::Interface,
             ))
-            .line_height(crate::theme::LH_SM)
-            .child(self.render_top_bar(window, cx));
+            .line_height(crate::theme::LH_SM);
         if let Some(notice) = self.render_state_recovery(cx) {
             root = root.child(notice);
         }
         let mut root = root
-            .child(content)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .child(base),
+            )
             // Any press a text field did not claim drops focus, so clicking into
             // empty space leaves the commit box blurred instead of still taking
             // keystrokes.
@@ -6225,7 +6621,8 @@ impl Render for VantageApp {
                     window.blur();
                     cx.notify();
                 }),
-            );
+            )
+            .on_key_down(cx.listener(Self::handle_root_key));
 
         // A transparent full-window catcher behind the deferred group menu:
         // any press outside the menu closes it. The menu itself is painted in
@@ -6248,9 +6645,8 @@ impl Render for VantageApp {
         // A right-click menu: a press anywhere else dismisses it, and the panel
         // paints above everything in the deferred layer.
         if let Some(menu) = self.context_menu.clone() {
+            let t = theme.repoglance;
             let bounds = window.bounds();
-            let width = 200.0;
-            let height = 260.0;
             let (anchor_x, anchor_y, title) = match &menu {
                 ContextMenu::File { path, x, y, .. } => {
                     let name = path
@@ -6270,6 +6666,8 @@ impl Render for VantageApp {
                 } => (*x, *y, format!("{short}  {subject}")),
             };
             let items = menu.rows();
+            let width = CONTEXT_MENU_WIDTH;
+            let height = 56.0 + OVERLAY_ROW_HEIGHT * items.len() as f32;
             let x = anchor_x
                 .min(f32::from(bounds.size.width) - width - 8.0)
                 .max(8.0);
@@ -6284,46 +6682,51 @@ impl Render for VantageApp {
                 .w(px(width))
                 .flex()
                 .flex_col()
-                .p(px(4.0))
-                .bg(theme.panel)
+                .p(px(6.0))
+                .bg(t.win)
+                .text_color(t.text)
+                .font_family(REPOGLANCE_FONT_SANS)
+                .text_size(px(13.0))
                 .border_1()
-                .border_color(theme.divider)
-                .rounded(px(8.0))
-                .shadow_lg()
+                .border_color(t.line)
+                .rounded(px(OVERLAY_PANEL_RADIUS))
+                .shadow(vec![overlay_shadow(&theme)])
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .xs()
-                        .fg(theme.label_muted)
+                        .px(px(10.0))
+                        .pt(px(4.0))
+                        .pb(px(6.0))
+                        .text_size(px(11.5))
+                        .font_weight(W_SEMIBOLD)
+                        .text_color(t.muted)
                         .truncate()
                         .child(title),
                 )
-                .child(div().h(px(1.0)).my(px(4.0)).bg(theme.divider));
+                .child(div().h(px(1.0)).mx(px(2.0)).my(px(4.0)).bg(t.line));
 
             for (label, action, destructive) in items {
-                panel = panel.child(
-                    div()
-                        .id(gpui::SharedString::from(format!("ctx-{label}")))
-                        .flex()
-                        .items_center()
-                        .px(px(8.0))
-                        .py(px(8.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .xs()
-                        .medium()
-                        .fg(if destructive {
-                            theme.status_red
-                        } else {
-                            theme.text_soft
-                        })
-                        .hover(move |s| s.bg(theme.row_hover_bg))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _e, _w, cx| {
-                            this.run_context_action(&action, cx);
-                        })),
-                );
+                let row = div()
+                    .id(gpui::SharedString::from(format!("ctx-{label}")))
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .min_h(px(OVERLAY_ROW_HEIGHT))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(OVERLAY_ROW_RADIUS))
+                    .cursor_pointer()
+                    .text_size(px(13.0))
+                    .text_color(if destructive { t.diverged.fg } else { t.text })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.run_context_action(&action, cx);
+                    }));
+                let row = if destructive {
+                    row.hover(move |s| s.bg(t.diverged.bg))
+                } else {
+                    row.hover(move |s| s.bg(t.hover))
+                };
+                panel = panel.child(row);
             }
 
             root = root
@@ -6666,6 +7069,8 @@ pub enum ContextMenu {
         /// Opened from the Changes header: stash/discard belong there; the
         /// repository menu itself only carries repository actions.
         with_changes: bool,
+        /// Opened from the inspector header, which adds the panel-close row.
+        from_inspector: bool,
         x: f32,
         y: f32,
     },
@@ -6725,6 +7130,7 @@ impl ContextMenu {
                 uncommitted,
                 stashes,
                 with_changes,
+                from_inspector,
                 ..
             } => {
                 // One menu, one subject: the working tree where it was opened
@@ -6768,6 +7174,11 @@ impl ContextMenu {
                         repo_id: repo_id.clone(),
                     });
                     actions.push(ContextAction::OpenInEditor {
+                        repo_id: repo_id.clone(),
+                    });
+                }
+                if *from_inspector {
+                    actions.push(ContextAction::CloseDetailsPanel {
                         repo_id: repo_id.clone(),
                     });
                 }
@@ -6899,6 +7310,9 @@ pub enum ContextAction {
     OpenInEditor {
         repo_id: String,
     },
+    CloseDetailsPanel {
+        repo_id: String,
+    },
     CheckoutBranch {
         repo_id: String,
         branch: String,
@@ -6954,6 +7368,7 @@ impl ContextAction {
             Self::RevealInFinder { .. } => "Reveal in Finder",
             Self::OpenInTerminal { .. } => "Open in Terminal",
             Self::OpenInEditor { .. } => "Open in editor",
+            Self::CloseDetailsPanel { .. } => "Close details panel",
             Self::CheckoutBranch { .. } => "Checkout branch",
             Self::MergeBranch { .. } => "Merge into current branch",
             Self::CompareWithCurrent { .. } => "Compare with current",
@@ -6992,6 +7407,7 @@ impl ContextAction {
             | Self::RevealInFinder { repo_id }
             | Self::OpenInTerminal { repo_id }
             | Self::OpenInEditor { repo_id }
+            | Self::CloseDetailsPanel { repo_id }
             | Self::CheckoutBranch { repo_id, .. }
             | Self::MergeBranch { repo_id, .. }
             | Self::CompareWithCurrent { repo_id, .. }
@@ -7012,6 +7428,31 @@ pub enum SummaryFilter {
     Uncommitted,
     Unpushed,
     Clean,
+    /// The RepoGlance overview's "Needs action" chip: everything that is not
+    /// fully clean and in sync.
+    NeedsAction,
+    /// Repositories with commits to pull.
+    Behind,
+    /// Repositories with local commits to push.
+    Ahead,
+}
+
+impl SummaryFilter {
+    /// Pills in the legacy summary strip, in rendering order; also the order
+    /// their focus handles are stored.
+    pub const ALL: [Self; 4] = [Self::All, Self::Uncommitted, Self::Unpushed, Self::Clean];
+
+    /// Position in the legacy summary strip, if this filter has a pill there.
+    /// The overview-only chips are rendered by the dashboard instead.
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::All => Some(0),
+            Self::Uncommitted => Some(1),
+            Self::Unpushed => Some(2),
+            Self::Clean => Some(3),
+            Self::NeedsAction | Self::Behind | Self::Ahead => None,
+        }
+    }
 }
 
 /// Repository counts shown above the list.
@@ -7129,6 +7570,15 @@ fn repo_is_clean(repo: &Repository) -> bool {
         && repo.sync_state != RepoSyncState::Conflict
 }
 
+/// Case-insensitive match for the inventory search. `query` is already
+/// lowercased. Name, path and group all count: the group is the closest thing
+/// a repository has to a tag.
+fn repo_matches_search(repo: &Repository, query: &str) -> bool {
+    repo.name.to_lowercase().contains(query)
+        || repo.local_path.to_lowercase().contains(query)
+        || repo.workspace.to_lowercase().contains(query)
+}
+
 /// Resolve which files a commit includes: the user's tick wins over the flag the
 /// last scan reported, so a rescan landing between a tick and the commit cannot
 /// drop that file from the commit.
@@ -7217,6 +7667,26 @@ fn undo_offer(record: Option<&LastCommit>, repo: &Repository) -> Option<UndoOffe
         just_now: false,
         unpushed: repo.ahead_count as u32,
     })
+}
+
+/// Relative fetch age in the overview's words: "just now", "1 minute ago",
+/// "3 hours ago", "2 days ago".
+pub(crate) fn relative_fetch_age(elapsed: Duration) -> String {
+    let minutes = elapsed.as_secs() / 60;
+    match minutes {
+        0 => "just now".to_string(),
+        1..=59 => ago(minutes, "minute"),
+        60..=1_439 => ago(minutes / 60, "hour"),
+        _ => ago(minutes / 1_440, "day"),
+    }
+}
+
+fn ago(count: u64, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun} ago")
+    } else {
+        format!("{count} {noun}s ago")
+    }
 }
 
 /// Run a platform launch command and flatten both detection and spawn errors
@@ -8074,7 +8544,8 @@ mod tests {
         window.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 app.selected_repo_id = Some("repo-1".to_string());
-                app.settings.right_panel_open = true;
+                app.active_section = NavSection::Changes;
+                app.settings.right_panel_open = false;
                 cx.notify();
             });
         });
@@ -8163,14 +8634,19 @@ mod tests {
         assert_eq!(selected(window, &app), Some("repo-1".to_string()));
 
         window.simulate_keystrokes("enter");
+        draw(window);
         assert!(
-            window.update(|_window, cx| app.read(cx).settings.right_panel_open),
-            "Enter opens the highlighted repository"
+            window.update(|_window, cx| app.read(cx).workbench_open()),
+            "Enter opens the highlighted repository's workbench"
+        );
+        assert!(
+            window.debug_bounds("workbench").is_some(),
+            "the workbench replaces the dashboard"
         );
     }
 
     #[gpui::test]
-    fn clicking_a_row_establishes_the_list_keyboard_context(cx: &mut TestAppContext) {
+    fn clicking_a_tile_opens_the_workbench(cx: &mut TestAppContext) {
         let (app, window) = open_test_window(
             cx,
             vec![
@@ -8181,25 +8657,555 @@ mod tests {
         );
         draw(window);
 
-        let selector: &'static str = Box::leak(format!("repo-row-{}", "repo-2").into_boxed_str());
-        let row = window
-            .debug_bounds(selector)
-            .expect("the second row is drawn");
-        window.simulate_click(row.center(), Modifiers::none());
+        let name = window
+            .debug_bounds("repo-tile-name-repo-2")
+            .expect("the second tile's name is drawn");
+        window.simulate_click(name.center(), Modifiers::none());
+        draw(window);
 
         assert_eq!(selected(window, &app), Some("repo-2".to_string()));
+        assert!(
+            window.update(|_window, cx| app.read(cx).workbench_open()),
+            "clicking a tile's identity header opens the full-screen workbench"
+        );
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the tile click must not open the details drawer"
+        );
+        assert!(
+            window.debug_bounds("workbench").is_some(),
+            "the workbench replaces the dashboard"
+        );
+        assert!(
+            window.debug_bounds("repo-drawer-overlay").is_none(),
+            "no drawer shell paints over the workbench"
+        );
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).workbench_open()),
+            "Escape leaves the workbench"
+        );
+        assert!(
+            window.debug_bounds("repo-tiles-dashboard").is_some(),
+            "Escape returns to the overview"
+        );
+        assert_eq!(selected(window, &app), None);
+
+        let detail = window
+            .debug_bounds("repo-tile-detail-repo-2")
+            .expect("the second tile's detail row is drawn");
+        window.simulate_click(detail.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).workbench_open()),
+            "clicking the lower part of a tile must not open the workbench"
+        );
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "clicking the lower part of a tile must not open the drawer"
+        );
+        assert_eq!(
+            selected(window, &app),
+            None,
+            "the card body around the controls no longer selects or opens the repository"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_a_tile_footer_icon_opens_the_details_drawer(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(
+            cx,
+            vec![
+                list_repo("repo-1", "alpha", 0),
+                list_repo("repo-2", "beta", 1),
+            ],
+        );
+        draw(window);
+
+        let icon = window
+            .debug_bounds("repo-tile-workspace-repo-2")
+            .expect("the second tile's panel icon is drawn");
+        window.simulate_click(icon.center(), Modifiers::none());
+        draw(window);
+
+        assert_eq!(selected(window, &app), Some("repo-2".to_string()));
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the footer panel icon opens the details drawer"
+        );
+        assert!(
+            !window.update(|_window, cx| app.read(cx).workbench_open()),
+            "the drawer must not switch the dashboard to the Changes workbench"
+        );
+        assert!(
+            window.debug_bounds("repo-drawer-overlay").is_some(),
+            "the drawer shell paints over the tile grid"
+        );
+        assert!(
+            window.debug_bounds("repo-tile-grid").is_some(),
+            "the overview stays behind the drawer"
+        );
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "Escape dismisses the drawer"
+        );
+        assert_eq!(
+            selected(window, &app),
+            None,
+            "the selection ring is cleared with the drawer"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_the_scrim_outside_the_drawer_dismisses_it(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(
+            cx,
+            vec![
+                list_repo("repo-1", "alpha", 0),
+                list_repo("repo-2", "beta", 1),
+            ],
+        );
+        draw(window);
+
+        let icon = window
+            .debug_bounds("repo-tile-workspace-repo-2")
+            .expect("the second tile's panel icon is drawn");
+        window.simulate_click(icon.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the footer panel icon opens the drawer"
+        );
+
+        // The first tile sits under the scrim, left of the drawer: the scrim
+        // must dismiss the drawer instead of letting the press reach the
+        // dashboard underneath.
+        let outside = window
+            .debug_bounds("repo-tile-repo-1")
+            .expect("the first tile is drawn")
+            .center();
+        let drawer = window
+            .debug_bounds("repo-drawer")
+            .expect("the drawer card is drawn");
+        let window_bounds = window.update(|window, _cx| window.bounds());
+        assert_eq!(
+            drawer.origin.y, window_bounds.origin.y,
+            "the drawer is flush with the window top"
+        );
+        assert_eq!(
+            drawer.origin.x + drawer.size.width,
+            window_bounds.origin.x + window_bounds.size.width,
+            "the drawer is flush with the window right"
+        );
+        assert_eq!(
+            drawer.origin.y + drawer.size.height,
+            window_bounds.origin.y + window_bounds.size.height,
+            "the drawer is flush with the window bottom"
+        );
+        assert!(
+            !drawer.contains(&outside),
+            "the click point must be clearly outside the drawer"
+        );
+
+        window.simulate_click(outside, Modifiers::none());
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "clicking the scrim outside the drawer dismisses it"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_inside_the_drawer_keeps_it_open(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        draw(window);
+
+        let icon = window
+            .debug_bounds("repo-tile-workspace-repo-1")
+            .expect("the tile's panel icon is drawn");
+        window.simulate_click(icon.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the footer panel icon opens the drawer"
+        );
+
+        // Header padding: inside the card but not on any control.
+        let drawer = window
+            .debug_bounds("repo-drawer")
+            .expect("the drawer card is drawn");
+        let header_padding = drawer.origin + point(px(6.0), px(6.0));
+        assert!(drawer.contains(&header_padding));
+        window.simulate_click(header_padding, Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "a click on the drawer's own background must not dismiss it"
+        );
+
+        // The body (a scroll area over non-interactive rows) is inside the
+        // card too, and must not fall through to the scrim either.
+        window.simulate_click(drawer.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "a click on the drawer body keeps the drawer open"
+        );
+
+        // Close is the one in-drawer control that dismisses it. It is a 30x30
+        // button in the header's top-right corner (16px padding), and the
+        // drawer has no debug selector of its own on that button.
+        let close = point(
+            drawer.origin.x + drawer.size.width - px(31.0),
+            drawer.origin.y + px(31.0),
+        );
+        window.simulate_click(close, Modifiers::none());
+        draw(window);
+        assert!(
+            !window.update(|_window, cx| app.read(cx).repo_drawer_open),
+            "the close button dismisses the drawer"
+        );
+    }
+
+    #[gpui::test]
+    fn right_clicking_a_tile_opens_the_repo_menu_without_opening_the_drawer(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha-service", 0)]);
+        draw(window);
+
+        let tile = window
+            .debug_bounds("repo-tile-repo-1")
+            .expect("the tile is drawn");
+        window.simulate_mouse_down(tile.center(), MouseButton::Right, Modifiers::none());
+        draw(window);
+
+        let (menu_open, drawer_open, workbench_open) = window.update(|_window, cx| {
+            let app = app.read(cx);
+            (
+                matches!(app.context_menu, Some(crate::app::ContextMenu::Repo { .. })),
+                app.repo_drawer_open,
+                app.workbench_open(),
+            )
+        });
+        assert!(menu_open, "right-click opens the repository menu");
+        assert!(!drawer_open, "the menu is not a tile click");
+        assert!(!workbench_open, "the menu must not open the workbench");
+    }
+
+    #[gpui::test]
+    fn repository_tiles_show_their_repository_name(cx: &mut TestAppContext) {
+        let (_app, window) = open_test_window(
+            cx,
+            vec![
+                list_repo("repo-1", "alpha-service", 0),
+                list_repo(
+                    "repo-2",
+                    "a-really-long-repository-name-that-must-truncate-in-the-tile",
+                    1,
+                ),
+            ],
+        );
+        draw(window);
+
+        for id in ["repo-1", "repo-2"] {
+            let tile_selector: &'static str = Box::leak(format!("repo-tile-{id}").into_boxed_str());
+            let name_selector: &'static str =
+                Box::leak(format!("repo-tile-name-{id}").into_boxed_str());
+            let text_selector: &'static str =
+                Box::leak(format!("repo-tile-name-text-{id}").into_boxed_str());
+            let tile = window
+                .debug_bounds(tile_selector)
+                .unwrap_or_else(|| panic!("the tile for {id} is drawn"));
+            let name = window
+                .debug_bounds(name_selector)
+                .unwrap_or_else(|| panic!("the name for {id} is drawn"));
+            let text = window
+                .debug_bounds(text_selector)
+                .unwrap_or_else(|| panic!("the name text for {id} is drawn"));
+
+            assert!(
+                name.size.width > px(0.0) && name.size.height > px(0.0),
+                "the repository name must have visible bounds, got {name:?}"
+            );
+            assert!(
+                text.size.width > px(0.0) && text.size.height > px(0.0),
+                "the repository name text must have visible bounds, got {text:?}"
+            );
+            for (label, bounds) in [("name", name), ("name text", text)] {
+                assert!(
+                    bounds.origin.x >= tile.origin.x
+                        && bounds.origin.y >= tile.origin.y
+                        && bounds.origin.x + bounds.size.width <= tile.origin.x + tile.size.width
+                        && bounds.origin.y + bounds.size.height <= tile.origin.y + tile.size.height,
+                    "the {label} {bounds:?} must sit inside its tile {tile:?}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_overview_offers_pull_all_only_when_several_repos_are_behind(cx: &mut TestAppContext) {
+        let mut one = list_repo("repo-1", "alpha", 0);
+        one.behind_count = 2;
+        let (app, window) = open_test_window(cx, vec![one]);
+        draw(window);
+        assert!(
+            window.debug_bounds("overview-pull-all").is_none(),
+            "one behind repository already has its own Pull button"
+        );
+
+        let mut two = list_repo("repo-2", "beta", 1);
+        two.behind_count = 1;
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos.push(two);
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("overview-pull-all").is_some(),
+            "two behind repositories offer a batch pull"
+        );
+    }
+
+    #[gpui::test]
+    fn cmd_k_focuses_the_inventory_search_and_typing_filters_rows(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(
+            cx,
+            vec![
+                list_repo("repo-1", "alpha-service", 0),
+                list_repo("repo-2", "beta-ui", 1),
+            ],
+        );
+        draw(window);
+
+        let search = window.update(|_window, cx| app.read(cx).field_focus(FieldId::RepoSearch));
+        window.simulate_keystrokes("cmd-k");
+        draw(window);
+        assert!(focused(window, &search), "⌘K focuses the inventory search");
+        assert!(
+            window.debug_bounds("repo-tiles-dashboard").is_some(),
+            "the dashboard is the active surface"
+        );
+
+        window.simulate_keystrokes("b e t a");
+        let matches = window.update(|_window, cx| {
+            app.read(cx)
+                .filtered_repos()
+                .iter()
+                .map(|repo| repo.id.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(matches, vec!["repo-2".to_string()]);
+
+        window.simulate_keystrokes("cmd-a z e t a");
+        draw(window);
+        assert!(
+            window.debug_bounds("repo-tiles-no-matches").is_some(),
+            "a query that matches nothing shows the search empty state"
+        );
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).repo_search.value.clone()),
+            "",
+            "Escape clears the search"
+        );
         let list = window.update(|_window, cx| app.read(cx).repo_list_focus());
         assert!(
             focused(window, &list),
-            "clicking a row makes the list the active keyboard context"
+            "Escape hands the keyboard back to the list"
+        );
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).filtered_repos().len()),
+            2,
+            "clearing the search restores both rows"
+        );
+    }
+
+    #[gpui::test]
+    fn filter_tabs_toggle_the_filter_and_all_clears_it(cx: &mut TestAppContext) {
+        let mut clean = list_repo("repo-2", "beta-ui", 1);
+        clean.uncommitted_files.clear();
+        let (app, window) =
+            open_test_window(cx, vec![list_repo("repo-1", "alpha-service", 0), clean]);
+        draw(window);
+
+        let changes = window
+            .debug_bounds("tile-filter-changes")
+            .expect("the Changes tab is drawn");
+        window.simulate_click(changes.center(), Modifiers::none());
+        draw(window);
+        let (filter, ids) = window.update(|_window, cx| {
+            let app = app.read(cx);
+            (
+                app.summary_filter,
+                app.filtered_repos()
+                    .iter()
+                    .map(|repo| repo.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(filter, Some(SummaryFilter::Uncommitted));
+        assert_eq!(ids, vec!["repo-1".to_string()]);
+
+        let all = window
+            .debug_bounds("tile-filter-all")
+            .expect("the All tab is drawn");
+        window.simulate_click(all.center(), Modifiers::none());
+        draw(window);
+        let (filter, len) = window.update(|_window, cx| {
+            let app = app.read(cx);
+            (app.summary_filter, app.filtered_repos().len())
+        });
+        assert_eq!(filter, None, "All clears the summary filter");
+        assert_eq!(len, 2, "the full list returns");
+    }
+
+    #[gpui::test]
+    fn arrow_navigation_walks_the_repository_tiles(cx: &mut TestAppContext) {
+        let repos: Vec<Repository> = (0..20)
+            .map(|index| {
+                list_repo(
+                    &format!("repo-{index}"),
+                    &format!("repository-{index:02}"),
+                    index,
+                )
+            })
+            .collect();
+        let (app, window) = open_test_window(cx, repos);
+        draw(window);
+
+        for _ in 0..20 {
+            window.simulate_keystrokes("down");
+        }
+        draw(window);
+
+        assert_eq!(selected(window, &app), Some("repo-19".to_string()));
+        let list = window.update(|_window, cx| app.read(cx).repo_list_focus());
+        assert!(
+            focused(window, &list),
+            "the tile grid keeps the list keyboard context"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_a_workspace_shows_the_workbench_without_the_details_panel(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        draw(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.open_workspace("repo-1".to_string(), cx));
+        });
+        draw(window);
+
+        assert!(
+            window.debug_bounds("workbench").is_some(),
+            "the ruleset replaces the inventory table"
+        );
+        assert!(window.debug_bounds("workbench-changes").is_some());
+        assert!(window.debug_bounds("workbench-empty-canvas").is_some());
+        assert!(
+            !window.update(|_window, cx| app.read(cx).settings.right_panel_open),
+            "the workbench owns the canvas, so the details panel stays closed"
         );
 
-        window.simulate_keystrokes("down");
+        let row: &'static str =
+            Box::leak(format!("workbench-file-{}", "src/lib.rs").into_boxed_str());
+        let bounds = window
+            .debug_bounds(row)
+            .expect("the changed file is listed in the index column");
+        window.simulate_click(bounds.center(), Modifiers::none());
+        draw(window);
+
         assert_eq!(
-            selected(window, &app),
-            Some("repo-3".to_string()),
-            "the list keeps working after a row click"
+            window.update(|_window, cx| app.read(cx).expanded_file.clone()),
+            Some("src/lib.rs".to_string())
         );
+        assert!(
+            window.debug_bounds("workbench-canvas").is_some(),
+            "selecting a file swaps the empty state for its patch"
+        );
+    }
+
+    #[gpui::test]
+    fn escape_leaves_the_workbench_for_the_dashboard(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        draw(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.open_workspace("repo-1".to_string(), cx));
+        });
+        draw(window);
+        assert!(window.debug_bounds("workbench").is_some());
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+
+        assert!(!window.update(|_window, cx| app.read(cx).workbench_open()));
+        assert!(
+            window.debug_bounds("repo-tiles-dashboard").is_some(),
+            "Esc returns to the dashboard"
+        );
+        assert_eq!(selected(window, &app), None);
+    }
+
+    #[gpui::test]
+    fn menu_section_actions_follow_the_dashboard_and_workbench_model(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(
+            cx,
+            vec![
+                list_repo("repo-1", "alpha", 0),
+                list_repo("repo-2", "beta", 1),
+            ],
+        );
+        draw(window);
+
+        window.dispatch_action(crate::menu::SectionChanges);
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).active_section),
+            NavSection::Changes
+        );
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).summary_filter),
+            Some(SummaryFilter::Uncommitted),
+            "Changes with no selected repo filters the dashboard to local changes"
+        );
+        assert!(window.debug_bounds("repo-tiles-dashboard").is_some());
+
+        window.dispatch_action(crate::menu::SectionOverview);
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).summary_filter),
+            None,
+            "Overview clears the filter"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.open_workspace("repo-1".to_string(), cx));
+            app.update(cx, |app, cx| app.show_changes(cx));
+        });
+        draw(window);
+        assert!(window.update(|_window, cx| app.read(cx).workbench_open()));
+        assert!(window.debug_bounds("workbench").is_some());
+
+        window.dispatch_action(crate::menu::SectionAttention);
+        draw(window);
+        assert!(!window.update(|_window, cx| app.read(cx).workbench_open()));
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).active_section),
+            NavSection::Attention
+        );
+        assert!(window.debug_bounds("repo-tiles-dashboard").is_some());
     }
 
     #[gpui::test]
@@ -8298,22 +9304,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn toolbar_opens_the_add_dialog_with_the_path_focused(cx: &mut TestAppContext) {
-        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
-        draw(window);
-
-        let button = window
-            .debug_bounds("add-repository")
-            .expect("toolbar button");
-        window.simulate_click(button.center(), Modifiers::none());
-        draw(window);
-
-        let path = window.update(|_window, cx| app.read(cx).field_focus(FieldId::ModalPath));
-        assert!(window.update(|_window, cx| app.read(cx).is_add_modal_open));
-        assert!(focused(window, &path));
-    }
-
-    #[gpui::test]
     fn menu_action_opens_the_add_dialog_with_the_path_focused(cx: &mut TestAppContext) {
         let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
         draw(window);
@@ -8378,7 +9368,8 @@ mod tests {
         window.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 app.selected_repo_id = Some("repo-1".to_string());
-                app.settings.right_panel_open = true;
+                app.active_section = NavSection::Changes;
+                app.settings.right_panel_open = false;
                 cx.notify();
             });
         });
@@ -8426,7 +9417,8 @@ mod tests {
         window.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 app.selected_repo_id = Some("repo-1".to_string());
-                app.settings.right_panel_open = true;
+                app.active_section = NavSection::Changes;
+                app.settings.right_panel_open = false;
                 app.composers
                     .active_mut()
                     .message
@@ -8579,6 +9571,20 @@ mod tests {
             uncommitted,
             stashes,
             with_changes,
+            from_inspector: false,
+            x: 20.0,
+            y: 40.0,
+        }
+    }
+
+    fn inspector_repo_menu() -> ContextMenu {
+        ContextMenu::Repo {
+            repo_id: "repo-1".to_string(),
+            name: "fixture".to_string(),
+            uncommitted: 0,
+            stashes: 0,
+            with_changes: false,
+            from_inspector: true,
             x: 20.0,
             y: 40.0,
         }
@@ -8630,6 +9636,7 @@ mod tests {
             file_menu(),
             repo_menu(true, 2, 1),
             repo_menu(false, 0, 1),
+            inspector_repo_menu(),
             branch_menu(false, false),
             branch_menu(true, false),
             branch_menu(false, true),
@@ -8745,6 +9752,25 @@ mod tests {
                 repo_id: "repo-1".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn the_inspector_menu_carries_the_panel_close_row() {
+        let menu = inspector_repo_menu();
+        assert_eq!(
+            styled_labels(&menu).last(),
+            Some(&("Close details panel", false))
+        );
+        assert_eq!(
+            action_rows(&menu).last(),
+            Some(&ContextAction::CloseDetailsPanel {
+                repo_id: "repo-1".to_string(),
+            })
+        );
+        // The repository's own menu elsewhere must not offer a panel action.
+        assert!(!styled_labels(&repo_menu(false, 0, 1))
+            .iter()
+            .any(|(label, _)| *label == "Close details panel"));
     }
 
     #[test]
@@ -9019,5 +10045,85 @@ mod tests {
         let partial = scan_failure_message(2, &failures[..1]);
         assert!(partial.starts_with("Added 2 of 3 repositories."));
         assert!(partial.contains("a: not a repository"));
+    }
+
+    #[test]
+    fn fetch_ages_read_in_words() {
+        assert_eq!(relative_fetch_age(Duration::from_secs(0)), "just now");
+        assert_eq!(relative_fetch_age(Duration::from_secs(59)), "just now");
+        assert_eq!(relative_fetch_age(Duration::from_secs(60)), "1 minute ago");
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(2 * 60)),
+            "2 minutes ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(59 * 60)),
+            "59 minutes ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(60 * 60)),
+            "1 hour ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(3 * 3_600)),
+            "3 hours ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(24 * 3_600)),
+            "1 day ago"
+        );
+        assert_eq!(
+            relative_fetch_age(Duration::from_secs(2 * 24 * 3_600)),
+            "2 days ago"
+        );
+    }
+
+    #[test]
+    fn inventory_search_matches_name_path_and_group() {
+        let mut repo = repo_with(Vec::new());
+        repo.name = "Vantage".to_string();
+        repo.local_path = "/Users/me/Projects/Vantage".to_string();
+        repo.workspace = "Client Work".to_string();
+
+        assert!(repo_matches_search(&repo, "vantage"));
+        assert!(repo_matches_search(&repo, "projects"));
+        assert!(repo_matches_search(&repo, "client"));
+        assert!(!repo_matches_search(&repo, "github"));
+    }
+
+    #[gpui::test]
+    fn search_narrows_the_inventory_and_survives_section_switches(cx: &mut TestAppContext) {
+        let app = cx.new(VantageApp::new);
+        app.update(cx, |app, cx| {
+            let mut second = repo_with(Vec::new());
+            second.id = "repo-2".to_string();
+            second.name = "notes".to_string();
+            second.local_path = "/tmp/notes".to_string();
+            second.workspace = "Personal".to_string();
+            app.repos = vec![repo_with(vec![file("src/lib.rs", false)]), second];
+            app.selected_repo_id = None;
+            app.repo_search.set("fix");
+
+            assert_eq!(app.filtered_repos().len(), 1);
+            assert_eq!(app.filtered_repos()[0].id, "repo-1");
+
+            app.active_section = NavSection::Attention;
+            assert_eq!(
+                app.repo_search.value, "fix",
+                "the query outlives a section switch"
+            );
+            assert_eq!(app.filtered_repos().len(), 1);
+
+            app.repo_search.set("nothing-matches");
+            assert!(app.filtered_repos().is_empty());
+
+            app.repo_search.clear();
+            assert_eq!(
+                app.filtered_repos().len(),
+                1,
+                "clearing the search reveals the attention list again"
+            );
+            cx.notify();
+        });
     }
 }
