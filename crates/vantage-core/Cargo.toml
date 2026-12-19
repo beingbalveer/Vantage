@@ -24,7 +24,7 @@ tokio = { version = "1", features = [
 ] }
 similar = { version = "2", features = ["inline"] }
 chrono = { version = "0.4", features = ["serde"] }
-dirs = "5"
+dirs = "6"
 dunce = "1.0"
 uuid = { version = "1", features = ["v4", "serde"] }
 which = "6"
