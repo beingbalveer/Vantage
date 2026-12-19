@@ -1,0 +1,96 @@
+---
+name: PR Checks
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+    branches: [main, staging]
+
+permissions:
+  contents: read
+
+# A newer title or push supersedes an in-flight check for the same PR.
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    name: pr-title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Validate PR title and branch name
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          failed=0
+          types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+          title_pattern="^(${types})(\([a-zA-Z0-9._/-]+\))?!?: .+"
+          prefixes='feat|fix|chore|docs|refactor|perf|test|ci|build|hotfix|release'
+          branch_pattern="^(${prefixes})/|^(dependabot/|release-please--)|^website$"
+
+          {
+            echo "## PR checks"
+            echo
+            echo "- Base branch: \`${BASE_REF}\`"
+            echo "- Head branch: \`${HEAD_REF}\`"
+            echo "- Title: \`${PR_TITLE}\`"
+            echo
+          } >>"$summary"
+
+          if ! [[ "$PR_TITLE" =~ $title_pattern ]]; then
+            failed=1
+            echo "::error title=Conventional PR title::Invalid PR title: $PR_TITLE"
+            {
+              echo "### PR title failed"
+              echo
+              echo "The title must match:"
+              echo "\`type(scope)!: description\` — scope and \`!\` are optional."
+              echo
+              echo "Allowed types: feat, fix, docs, style, refactor, perf, test,"
+              echo "build, ci, chore, revert."
+              echo
+              echo "Examples: \`feat(ui): add repo filter\`, \`fix: handle empty state\`,"
+              echo "\`chore(main): release 0.7.0\`."
+              echo
+              echo "Rename the PR to fix this check."
+              echo
+            } >>"$summary"
+          fi
+
+          if [ "$BASE_REF" = "staging" ] || [ "$BASE_REF" = "main" ]; then
+            if ! [[ "$HEAD_REF" =~ $branch_pattern ]]; then
+              failed=1
+              echo "::error title=Branch naming::Invalid head branch: $HEAD_REF"
+              {
+                echo "### Branch name failed"
+                echo
+                echo "Rename the branch to start with one of:"
+                echo "\`feat/\`, \`fix/\`, \`chore/\`, \`docs/\`, \`refactor/\`,"
+                echo "\`perf/\`, \`test/\`, \`ci/\`, \`build/\`, \`hotfix/\`,"
+                echo "\`release/\`, \`dependabot/\`, \`release-please--\`,"
+                echo "or the legacy branch \`website\`."
+                echo
+                echo "For example: \`feat/repo-filter\`."
+                echo
+              } >>"$summary"
+            fi
+          fi
+
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+          {
+            echo "### Passed"
+            echo
+            echo "PR title and branch name are valid."
+            echo
+          } >>"$summary"

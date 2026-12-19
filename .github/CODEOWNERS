@@ -1,0 +1,8 @@
+# Default owner for every path.
+* @beingbalveer
+
+# Areas with explicit ownership so future maintainers can be added per area.
+/.github/ @beingbalveer
+/scripts/ @beingbalveer
+/Cargo.toml @beingbalveer
+/docs/ @beingbalveer

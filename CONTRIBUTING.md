@@ -57,6 +57,28 @@ stable identity (Developer ID), which is a separate signing/notarization setup.
 
 ---
 
+## Branching & Workflow
+
+`main` is production and `staging` is the integration branch. Never commit or push directly to either; start each task on a short-lived branch and land it through a pull request.
+
+```bash
+# One-time per clone: install the local Git hooks
+scripts/install-hooks.sh
+
+# Start a branch from origin/staging (or origin/main for hotfix/<slug>)
+scripts/task-start.sh feat add-repo-drawer
+
+# Make changes, commit using Conventional Commits, then validate
+scripts/ci-local.sh
+
+# Push, open a PR and enable auto-merge (squash + delete branch)
+scripts/task-finish.sh --title "feat(ui): add repo drawer shortcut"
+```
+
+`scripts/task-finish.sh` runs `scripts/ci-local.sh` before pushing and targets `main` for `hotfix/*` branches, otherwise `staging`. To promote `staging` to `main`, run `scripts/promote.sh`. See `docs/WORKFLOW.md` for the full branch model, hooks, bypass variables, hotfix back-merges and promotion flow, and `docs/RELEASING.md` for the release process.
+
+---
+
 ## Testing & Quality Checks
 
 Before submitting a pull request, please ensure all checks pass:
@@ -109,10 +131,18 @@ pinned to that DMG's checksum.
 Releases are universal (arm64 + x86_64) signed DMGs, published from a tag by
 `.github/workflows/release.yml`.
 
+Releases are automated with release-please from Conventional Commits merged to
+`main`; see `docs/RELEASING.md` for the full automated flow, configuration and
+release PR process. The manual tag process below remains available as a
+fallback.
+
+### Manual release fallback
+
 1. Bump `version` in the workspace `Cargo.toml`. Both crates inherit it, so
    there is exactly one number to change.
 2. Update the README if the install story changed, and commit.
-3. Merge `staging` into `main` and push; wait for CI to go green.
+3. Open and merge the `staging` → `main` promotion PR with `scripts/promote.sh`,
+   and wait for CI to go green.
 4. Tag and push:
 
    ```bash
