@@ -615,6 +615,7 @@ pub struct Theme {
     pub is_dark: bool,
 
     /// Repository tiles dashboard palette.
+    #[allow(dead_code)]
     pub tiles: TilesTokens,
 
     /// RepoGlance Overview v2 foundation tokens.
@@ -630,14 +631,16 @@ pub struct Theme {
     pub border_strong: Rgba, // border-slate-300       / dark:border-slate-700
 
     // Sidebar navigation
-    pub nav_active_bg: Rgba,   // bg-slate-100        / dark:bg-slate-800
+    pub nav_active_bg: Rgba, // bg-slate-100        / dark:bg-slate-800
+    #[allow(dead_code)]
     pub nav_active_text: Rgba, // text-slate-900      / dark:text-slate-100
-    pub nav_idle_text: Rgba,   // text-slate-550      / dark:text-slate-400
-    pub nav_hover_bg: Rgba,    // hover:bg-slate-50   / dark:hover:bg-slate-800/50
-    pub nav_hover_text: Rgba,  // hover:text-slate-900 / dark:hover:text-slate-100
-    pub icon_idle: Rgba,       // text-slate-400      / dark:text-slate-500
-    pub label_muted: Rgba,     // text-slate-550      / dark:text-slate-300
-    pub subtle_bg: Rgba,       // bg-slate-50         / dark:bg-slate-800/70
+    pub nav_idle_text: Rgba, // text-slate-550      / dark:text-slate-400
+    pub nav_hover_bg: Rgba,  // hover:bg-slate-50   / dark:hover:bg-slate-800/50
+    #[allow(dead_code)]
+    pub nav_hover_text: Rgba, // hover:text-slate-900 / dark:hover:text-slate-100
+    pub icon_idle: Rgba,     // text-slate-400      / dark:text-slate-500
+    pub label_muted: Rgba,   // text-slate-550      / dark:text-slate-300
+    pub subtle_bg: Rgba,     // bg-slate-50         / dark:bg-slate-800/70
 
     // Accent
     pub accent: Rgba,      // text-blue-600 / blue-400
@@ -645,17 +648,21 @@ pub struct Theme {
     pub accent_soft: Rgba, // bg-blue-50/60 / bg-blue-950/30
 
     // Buttons
-    pub primary_bg: Rgba,         // bg-slate-900   / dark:bg-blue-600
-    pub primary_bg_hover: Rgba,   // bg-slate-800   / dark:bg-blue-500
-    pub primary_text: Rgba,       // text-white
-    pub secondary_bg: Rgba,       // bg-white       / dark:bg-slate-800
+    pub primary_bg: Rgba,       // bg-slate-900   / dark:bg-blue-600
+    pub primary_bg_hover: Rgba, // bg-slate-800   / dark:bg-blue-500
+    pub primary_text: Rgba,     // text-white
+    #[allow(dead_code)]
+    pub secondary_bg: Rgba, // bg-white       / dark:bg-slate-800
+    #[allow(dead_code)]
     pub secondary_bg_hover: Rgba, // bg-slate-50    / dark:bg-slate-700
-    pub secondary_border: Rgba,   // border-slate-200 / dark:border-slate-700
-    pub secondary_text: Rgba,     // text-slate-700 / dark:text-slate-200
+    #[allow(dead_code)]
+    pub secondary_border: Rgba, // border-slate-200 / dark:border-slate-700
+    pub secondary_text: Rgba,   // text-slate-700 / dark:text-slate-200
     /// Face and label of a button that cannot run. Disabled controls are exempt
     /// from WCAG 1.4.3, but a disabled button still shows its word, so the pair
     /// is measured: it clears AA in both appearances and reads as unavailable
     /// rather than merely faded.
+    #[allow(dead_code)]
     pub disabled_bg: Rgba,
     pub disabled_text: Rgba,
 
@@ -684,10 +691,14 @@ pub struct Theme {
     pub del_text: Rgba,     // text-red-700     / dark:text-red-400
 
     // Form fields
-    pub field_bg: Rgba,     // bg-slate-50    / dark:bg-slate-950
+    #[allow(dead_code)]
+    pub field_bg: Rgba, // bg-slate-50    / dark:bg-slate-950
+    #[allow(dead_code)]
     pub field_border: Rgba, // border-slate-200 / dark:border-slate-700
-    pub field_text: Rgba,   // text-slate-900 / dark:text-slate-100
-    pub placeholder: Rgba,  // placeholder:text-slate-400
+    #[allow(dead_code)]
+    pub field_text: Rgba, // text-slate-900 / dark:text-slate-100
+    #[allow(dead_code)]
+    pub placeholder: Rgba, // placeholder:text-slate-400
 
     // Diff block: background, gutter, and the three line kinds.
     pub diff_bg: Rgba,
@@ -697,10 +708,12 @@ pub struct Theme {
     pub diff_hunk: Rgba,
 
     // Overlays
-    pub overlay: Rgba,      // bg-slate-950/35 … /40
+    #[allow(dead_code)]
+    pub overlay: Rgba, // bg-slate-950/35 … /40
     pub error_bg: Rgba,     // bg-red-50 / dark:bg-red-950/40
     pub error_border: Rgba, // border-red-200 / dark:border-red-900
     pub error_text: Rgba,   // text-red-700 / dark:text-red-400
+    #[allow(dead_code)]
     pub selection_handle: Rgba,
     /// Visible keyboard-focus ring. Non-text UI needs 3:1; this pair is well
     /// above that in both appearances.

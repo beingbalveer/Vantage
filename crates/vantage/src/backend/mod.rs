@@ -393,7 +393,10 @@ impl Backend {
     /// The oldest asynchronous persistence problem, if any. The UI polls this
     /// so a failed debounced write still becomes a visible toast.
     pub fn take_state_notice(&self) -> Option<String> {
-        repos::take_state_notice()
+        match &self.persistence {
+            Some(persistence) => persistence.take_notice(),
+            None => repos::take_state_notice(),
+        }
     }
 
     /// Absolute path of the workspace state file, from the cached handle.

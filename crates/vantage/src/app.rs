@@ -25,6 +25,7 @@ use crate::theme::{
     alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
+use crate::update_check::{UpdateOutcome, UpdateState};
 use crate::views::diff_search::{diff_scroll_offset, find_diff_matches, next_match_index};
 use vantage_core::git::refs::{RebaseOutcome, SquashMergePlan, TagInfo};
 use vantage_core::git::worktrees::{
@@ -1033,6 +1034,11 @@ pub struct VantageApp {
     pub settings_section: SettingsSection,
     pub settings_reset_confirm: bool,
     pub diagnostics: Option<Diagnostics>,
+    /// Result of the most recent GitHub Releases update check.
+    pub update_state: UpdateState,
+    /// The update dialog is open over the app (and over Settings if it is up).
+    pub update_dialog_open: bool,
+    did_initial_update_check: bool,
     pub last_auto_fetch: Option<Instant>,
     /// When the last fetch finished with at least one repository reached.
     /// Drives the "Last fetched: 4m ago" stamp in the status bar.
@@ -1338,6 +1344,9 @@ impl VantageApp {
             settings_section: SettingsSection::General,
             settings_reset_confirm: false,
             diagnostics: None,
+            update_state: UpdateState::Idle,
+            update_dialog_open: false,
+            did_initial_update_check: false,
             last_auto_fetch: None,
             last_fetch_at: None,
             last_fetch_by_repo: std::collections::HashMap::new(),
@@ -2812,6 +2821,119 @@ impl VantageApp {
         cx.notify();
     }
 
+    pub fn set_check_for_updates_on_launch(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.check_for_updates_on_launch = enabled;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    /// Manual "Check for Updates" from the app menu or Settings -> About.
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Checking) {
+            return;
+        }
+        self.start_update_check(true, cx);
+    }
+
+    fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.update_state = UpdateState::Checking;
+        self.update_dialog_open = false;
+        if manual {
+            self.show_toast("Checking for updates…", cx);
+        } else {
+            cx.notify();
+        }
+        let current = crate::settings::current_version();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::update_check::check_for_update(&current) })
+                .await;
+            this.update(cx, |app, cx| {
+                app.apply_update_check_result(result, manual, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Apply a finished background check. Kept separate so tests can exercise
+    /// the dialog, toast and timestamp paths without touching the network.
+    pub(crate) fn apply_update_check_result(
+        &mut self,
+        result: Result<UpdateOutcome, String>,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        self.settings.last_update_check = Some(checked_at);
+        self.save_settings(cx);
+        match result {
+            Ok(UpdateOutcome::UpToDate { latest, .. }) => {
+                self.update_state = UpdateState::UpToDate {
+                    latest_version: latest.version.to_string(),
+                };
+                self.update_dialog_open = false;
+                if manual {
+                    self.show_toast(
+                        format!(
+                            "Vantage {} is up to date",
+                            crate::settings::current_version()
+                        ),
+                        cx,
+                    );
+                }
+            }
+            Ok(UpdateOutcome::Available { release, .. }) => {
+                self.update_state = UpdateState::Available(release);
+                if self.toast.is_some() {
+                    self.dismiss_toast(cx);
+                }
+                self.update_dialog_open = true;
+            }
+            Err(error) => {
+                self.update_state = UpdateState::Failed(error.clone());
+                self.update_dialog_open = false;
+                if manual {
+                    self.show_error_toast(format!("Could not check for updates: {error}"), cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn maybe_check_for_updates_on_launch(&mut self, cx: &mut Context<Self>) {
+        if self.did_initial_update_check {
+            return;
+        }
+        self.did_initial_update_check = true;
+        if self.settings.check_for_updates_on_launch {
+            self.start_update_check(false, cx);
+        }
+    }
+
+    pub fn open_update_dialog(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Available(_)) {
+            self.update_dialog_open = true;
+            cx.notify();
+        }
+    }
+
+    pub fn close_update_dialog(&mut self, cx: &mut Context<Self>) {
+        self.update_dialog_open = false;
+        cx.notify();
+    }
+
+    pub fn open_update_download(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Available(release) = &self.update_state else {
+            return;
+        };
+        let url = release.html_url.clone();
+        self.update_dialog_open = false;
+        self.open_url(&url, cx);
+        cx.notify();
+    }
+
     pub fn set_pull_strategy(
         &mut self,
         strategy: vantage_core::git::refs::PullStrategy,
@@ -3139,6 +3261,7 @@ impl VantageApp {
         if self.settings.fetch_on_launch {
             self.fetch_all_quiet(cx);
         }
+        self.maybe_check_for_updates_on_launch(cx);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -8630,6 +8753,110 @@ impl VantageApp {
             .map(|name| name.to_string_lossy().into_owned())
     }
 
+    /// Modal shown when GitHub Releases has a newer Vantage. It names the
+    /// version, shows the release notes and links to the download page; it
+    /// never downloads or installs anything itself.
+    fn render_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let UpdateState::Available(release) = &self.update_state else {
+            return div();
+        };
+        let release = release.clone();
+        if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.modal_focus);
+        }
+        let current = crate::settings::current_version();
+        let notes = if release.notes.is_empty() {
+            "No release notes were provided.".to_string()
+        } else {
+            release.notes.clone()
+        };
+        let title = match &release.name {
+            Some(name) => format!("Update available — {name}"),
+            None => format!("Update available — v{}", release.version),
+        };
+
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx)),
+            )
+            .child(
+                overlay_card(&theme, 520.0)
+                    .debug_selector(|| "update-modal".to_string())
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, title))
+                    .child(
+                        overlay_content()
+                            .child(overlay_body(
+                                &theme,
+                                format!(
+                                    "Vantage v{} is available. You're currently on v{current}.",
+                                    release.version
+                                ),
+                            ))
+                            .child(
+                                div()
+                                    .id("update-notes")
+                                    .max_h(px(240.0))
+                                    .overflow_y_scroll()
+                                    .p(px(12.0))
+                                    .rounded(px(OVERLAY_BOX_RADIUS))
+                                    .bg(t.field)
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .font_family(REPOGLANCE_FONT_SANS)
+                                    .text_size(px(12.5))
+                                    .line_height(px(18.0))
+                                    .text_color(t.text2)
+                                    .whitespace_normal()
+                                    .child(notes),
+                            )
+                            .child(
+                                div()
+                                    .font_family(REPOGLANCE_FONT_MONO)
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.0))
+                                    .text_color(t.muted)
+                                    .truncate()
+                                    .child(release.html_url.clone()),
+                            ),
+                    )
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Later", None)
+                                    .debug_selector(|| "update-later".to_string())
+                                    .id("update-later")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.close_update_dialog(cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                crate::ui::primary_button(
+                                    &theme,
+                                    "Open download page",
+                                    Some("external-link"),
+                                )
+                                .debug_selector(|| "update-download".to_string())
+                                .id("update-download")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.open_update_download(cx)),
+                                ),
+                            ),
+                    ),
+            )
+    }
+
     pub fn render_toast(
         &self,
         window: &Window,
@@ -8932,7 +9159,8 @@ impl VantageApp {
 
     /// Whether any dialog currently owns the screen.
     pub fn has_modal_open(&self) -> bool {
-        self.is_settings_open
+        self.update_dialog_open
+            || self.is_settings_open
             || self.is_add_modal_open
             || self.is_clone_modal_open
             || self.is_new_repo_modal_open
@@ -9191,7 +9419,9 @@ impl VantageApp {
     /// Escape closes the topmost dialog, whatever control inside it has focus.
     pub fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
         // Topmost first: this mirrors the order dialogs are painted in `render`.
-        if self.is_settings_open {
+        if self.update_dialog_open {
+            self.close_update_dialog(cx);
+        } else if self.is_settings_open {
             self.close_settings(cx);
         } else if self.is_add_modal_open {
             self.close_add_modal(cx);
@@ -9781,6 +10011,10 @@ impl Render for VantageApp {
         }
         if self.is_settings_open {
             root = root.child(self.render_settings_modal(window, cx));
+        }
+        if self.update_dialog_open {
+            let modal = self.render_update_modal(window, cx);
+            root = root.child(deferred(modal));
         }
         if let Some(toast) = self.render_toast(window, cx) {
             root = root.child(toast);
@@ -11807,6 +12041,193 @@ mod tests {
         assert!(
             toast.contains("not saved") && toast.contains("save the workspace state"),
             "the failed save must be visible: {toast}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_release(version: &str) -> crate::update_check::ReleaseInfo {
+        crate::update_check::ReleaseInfo {
+            version: crate::update_check::SemVer::parse(version).unwrap(),
+            tag: format!("v{version}"),
+            name: Some(format!("Vantage {version}")),
+            notes: "## Features\n\n- A newer release".to_string(),
+            html_url: format!("https://github.com/beingbalveer/Vantage/releases/tag/v{version}"),
+        }
+    }
+
+    #[gpui::test]
+    fn an_available_update_opens_the_download_dialog_and_records_the_check(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = temp_state_dir("update_available");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        let release = sample_release("9.9.9");
+        let outcome = UpdateOutcome::Available {
+            current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+            release,
+        };
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(Ok(outcome), true, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+        });
+
+        assert!(cx.update(|_window, cx| app.read(cx).update_dialog_open));
+        assert!(matches!(
+            cx.read(|cx| app.read(cx).update_state.clone()),
+            UpdateState::Available(release) if release.version.to_string() == "9.9.9"
+        ));
+        assert!(
+            cx.debug_bounds("update-modal").is_some(),
+            "a newer release must open the update dialog"
+        );
+        assert!(
+            cx.debug_bounds("update-download").is_some(),
+            "the dialog must offer Open download page"
+        );
+        let last_checked = cx.read(|cx| app.read(cx).settings.last_update_check.clone());
+        assert!(
+            last_checked.is_some(),
+            "a completed check must persist its timestamp"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn an_up_to_date_check_toasts_without_opening_the_dialog(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("update_current");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        let latest = sample_release("0.0.1");
+        let outcome = UpdateOutcome::UpToDate {
+            current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+            latest,
+        };
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(Ok(outcome), true, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(!cx.update(|_window, cx| app.read(cx).update_dialog_open));
+        let toast = cx
+            .read(|cx| {
+                app.read(cx)
+                    .toast
+                    .as_ref()
+                    .map(|toast| toast.message.clone())
+            })
+            .unwrap_or_default();
+        assert!(
+            toast.contains("up to date"),
+            "expected an up-to-date toast: {toast}"
+        );
+        assert!(cx.read(|cx| app.read(cx).settings.last_update_check.is_some()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn a_follow_up_check_clears_a_stale_open_update_dialog(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("update_stale_dialog");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        let available = UpdateOutcome::Available {
+            current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+            release: sample_release("9.9.9"),
+        };
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(Ok(available), true, cx)
+            });
+        });
+        assert!(cx.read(|cx| app.read(cx).update_dialog_open));
+
+        let current = UpdateOutcome::UpToDate {
+            current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+            latest: sample_release("0.0.1"),
+        };
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(Ok(current), true, cx)
+            });
+        });
+        assert!(
+            !cx.read(|cx| app.read(cx).update_dialog_open),
+            "a newer result must not leave an invisible modal blocking the app"
+        );
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(
+                    Ok(UpdateOutcome::Available {
+                        current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+                        release: sample_release("9.9.9"),
+                    }),
+                    true,
+                    cx,
+                )
+            });
+        });
+        assert!(cx.read(|cx| app.read(cx).update_dialog_open));
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(Err("offline".to_string()), true, cx)
+            });
+        });
+        assert!(!cx.read(|cx| app.read(cx).update_dialog_open));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn a_manual_update_failure_is_reported_as_an_error_toast(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("update_failed");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(
+                    Err("curl: (6) Could not resolve host".to_string()),
+                    true,
+                    cx,
+                )
+            });
+        });
+
+        assert!(matches!(
+            cx.read(|cx| app.read(cx).update_state.clone()),
+            UpdateState::Failed(_)
+        ));
+        let toast = cx
+            .read(|cx| {
+                app.read(cx)
+                    .toast
+                    .as_ref()
+                    .map(|toast| (toast.kind, toast.message.clone()))
+            })
+            .expect("a failure toast");
+        assert_eq!(toast.0, ToastKind::Error);
+        assert!(
+            toast.1.contains("Could not check for updates"),
+            "{}",
+            toast.1
         );
 
         std::fs::remove_dir_all(&dir).ok();

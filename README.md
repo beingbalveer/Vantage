@@ -77,7 +77,7 @@ Vantage watches each repository and re-reads only the working trees that changed
   sizes for the interface, commit list, and code/diff.
 - **Git** — pull strategy, auto-fetch interval, fetch on launch, default branch for empty repos.
 - **Data** — state-file location, reveal the state file, reset preferences.
-- **About** — version, build, Git, system and architecture diagnostics, plus copyable diagnostics and links.
+- **About** — version, build, Git, system and architecture diagnostics, manual and optional launch-time update checks against GitHub Releases (with a link to the download page; no in-app installer), plus copyable diagnostics and links.
 
 Sidebar state is remembered automatically. Preferences are stored separately from the legacy v1 settings, which remain untouched.
 
