@@ -3220,6 +3220,7 @@ impl VantageApp {
 
     pub fn dismiss_lfs_prompt(&mut self, cx: &mut Context<Self>) {
         self.lfs_prompt = None;
+        self.restore_focus = true;
         cx.notify();
     }
 
@@ -3228,6 +3229,7 @@ impl VantageApp {
         let Some(prompt) = self.lfs_prompt.take() else {
             return;
         };
+        self.restore_focus = true;
         cx.notify();
         if let Some(repo) = self
             .repos
@@ -6356,6 +6358,7 @@ impl VantageApp {
             || self.is_new_repo_modal_open
             || self.stash_modal.is_some()
             || self.confirm.is_some()
+            || self.lfs_prompt.is_some()
             || self.branch_prompt.is_some()
     }
 
@@ -6577,6 +6580,8 @@ impl VantageApp {
             self.close_add_modal(cx);
         } else if self.branch_prompt.is_some() {
             self.cancel_branch_prompt(cx);
+        } else if self.lfs_prompt.is_some() {
+            self.dismiss_lfs_prompt(cx);
         } else if self.confirm.is_some() {
             self.cancel_confirm(cx);
         } else if self.is_clone_modal_open {
@@ -8473,13 +8478,18 @@ mod tests {
             cx.debug_bounds("lfs-prompt-card").is_some(),
             "an LFS repository must offer initialization in a dialog"
         );
+        assert!(
+            cx.read(|cx| app.read(cx).has_modal_open()),
+            "the LFS prompt is a dialog that owns the keyboard"
+        );
 
         cx.update(|window, cx| {
-            app.update(cx, |app, cx| app.dismiss_lfs_prompt(cx));
+            app.update(cx, |app, cx| app.dismiss_modal(cx));
             window.draw(cx).clear();
         });
         assert!(cx.read(|cx| app.read(cx).lfs_prompt.is_none()));
         assert!(cx.debug_bounds("lfs-prompt-card").is_none());
+        assert!(!cx.read(|cx| app.read(cx).has_modal_open()));
 
         std::fs::remove_dir_all(&dir).ok();
     }

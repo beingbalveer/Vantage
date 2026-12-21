@@ -2718,12 +2718,21 @@ pub(crate) fn preview_is_submodule_pointer(lines: &[crate::model::PreviewLine]) 
 
 /// Whether a patch preview shows the text of an LFS pointer file.
 pub(crate) fn preview_is_lfs_pointer(lines: &[crate::model::PreviewLine]) -> bool {
-    let joined = lines
-        .iter()
-        .map(|line| line.text.trim_start_matches(['+', '-', ' ']).trim())
-        .collect::<Vec<_>>()
-        .join("\n");
-    vantage_core::git::lfs::is_lfs_pointer_text(&joined)
+    let mut pointer_lines: Vec<&str> = Vec::new();
+    for line in lines {
+        if matches!(line.kind, crate::model::PreviewKind::Hunk) {
+            continue;
+        }
+        let text = line.text.trim_start_matches(['+', '-', ' ']).trim();
+        if text.is_empty() || text.starts_with("@@") {
+            continue;
+        }
+        pointer_lines.push(text);
+    }
+    if pointer_lines.is_empty() {
+        return false;
+    }
+    vantage_core::git::lfs::is_lfs_pointer_text(&pointer_lines.join("\n"))
 }
 
 /// A short, human relative time for tooltips ("4m ago", "2h ago").
@@ -2772,6 +2781,19 @@ mod tests {
         ];
         assert!(super::preview_is_lfs_pointer(&lfs));
         assert!(!super::preview_is_submodule_pointer(&lfs));
+
+        let mut hunk = vec![PreviewLine {
+            kind: PreviewKind::Hunk,
+            old_line: None,
+            new_line: None,
+            text: "@@ -1,3 +1,3 @@".to_string(),
+        }];
+        hunk.extend(lfs.clone());
+        assert!(
+            super::preview_is_lfs_pointer(&hunk),
+            "the hunk header must not hide an LFS pointer preview"
+        );
+        assert!(!super::preview_is_submodule_pointer(&hunk));
     }
 
     #[test]
