@@ -1581,7 +1581,11 @@ impl VantageApp {
 
     /// One commit, opened: a thin header, one scrolling row of files, and the
     /// patch filling whatever height is left.
-    fn render_commit_detail(&self, view: &crate::app::CommitView, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_commit_detail(
+        &self,
+        view: &crate::app::CommitView,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = self.theme;
 
         let back = div()
@@ -1630,7 +1634,7 @@ impl VantageApp {
                     .flex_shrink_0()
                     .child(view.sha.clone()),
             )
-            .when(!view.comparing, |d| {
+            .when(!view.comparing && !view.range, |d| {
                 d.child(crate::ui::avatar(
                     &theme,
                     &view.author,
@@ -1785,6 +1789,8 @@ impl VantageApp {
             None if view.loading => {
                 let label = if view.comparing {
                     "Loading the comparison…"
+                } else if view.range {
+                    "Loading the changes…"
                 } else {
                     "Loading the commit…"
                 };
@@ -1800,6 +1806,8 @@ impl VantageApp {
             None if view.error.is_some() => {
                 let label = if view.comparing {
                     "Could not load this comparison"
+                } else if view.range {
+                    "Could not load these changes"
                 } else {
                     "Could not load this commit"
                 };
@@ -1819,7 +1827,11 @@ impl VantageApp {
                 .justify_center()
                 .xs()
                 .fg(theme.label_muted)
-                .child("This commit has no textual changes."),
+                .child(if view.range {
+                    "These commits have no textual changes."
+                } else {
+                    "This commit has no textual changes."
+                }),
         };
 
         div()
@@ -1967,6 +1979,12 @@ impl VantageApp {
 
         for (index, commit) in repo.recent_commits.iter().enumerate() {
             let short_sha: String = commit.sha.chars().take(7).collect();
+            let selected = self.commit_is_selected(repo, &commit.full_sha);
+            let select_repo = repo.clone();
+            let select_sha = commit.full_sha.clone();
+            let toggle_repo = repo.clone();
+            let toggle_sha = commit.full_sha.clone();
+            let debug_sha = short_sha.clone();
             let message = crate::text::ellipsize(
                 cx,
                 &commit.message,
@@ -1981,13 +1999,18 @@ impl VantageApp {
             list = list.child(
                 div()
                     .id(gpui::SharedString::from(format!("commit-{}", commit.sha)))
+                    .debug_selector(move || format!("inspector-commit-{debug_sha}"))
                     .flex()
                     .items_center()
                     .gap(px(12.0))
                     .px(px(16.0))
                     .py(px(12.0))
                     .w_full()
-                    .bg(theme.panel)
+                    .bg(if selected {
+                        theme.accent_soft
+                    } else {
+                        theme.panel
+                    })
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
@@ -2003,13 +2026,25 @@ impl VantageApp {
                     .when(index > 0, |d| d.border_t_1().border_color(theme.row_border))
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.row_hover_bg))
-                    .on_click(cx.listener({
-                        let open_repo = repo.clone();
-                        let open_commit = commit.clone();
-                        move |this, _e, _w, cx| {
-                            this.open_commit_view(&open_repo, &open_commit, cx);
-                        }
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                        this.select_commit(&select_repo, &select_sha, event.modifiers().shift, cx);
                     }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .flex_shrink_0()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _e, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_commit_selected(&toggle_repo, &toggle_sha, cx);
+                                }),
+                            )
+                            .child(checkbox(&theme, selected)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2160,7 +2195,11 @@ impl VantageApp {
             }
         }
 
-        list.into_any_element()
+        let mut container = div().flex().flex_col().w_full().gap(px(10.0));
+        if let Some(bar) = self.render_commit_selection_bar(repo, cx) {
+            container = container.child(bar);
+        }
+        container.child(list).into_any_element()
     }
 
     /// The branch list: every branch row carries its upstream, divergence and

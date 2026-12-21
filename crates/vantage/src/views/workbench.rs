@@ -99,7 +99,6 @@ impl VantageApp {
             px(16.0)
         };
         let operation_banner = self.render_operation_banner(&repo, cx);
-
         div()
             .debug_selector(|| "workbench".to_string())
             .flex()
@@ -2712,6 +2711,25 @@ impl VantageApp {
 
     fn render_commits_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.repoglance;
+        if let Some(view) = self
+            .commit_view
+            .as_ref()
+            .filter(|view| view.repo_id == repo.id)
+            .cloned()
+        {
+            return div()
+                .debug_selector(|| "workbench-commit-detail".to_string())
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .w_full()
+                .bg(t.win)
+                .p(px(20.0))
+                .child(self.render_commit_detail(&view, cx))
+                .into_any_element();
+        }
         match self.details_state(&repo.id) {
             DetailsState::Loading => {
                 return self
@@ -2783,6 +2801,18 @@ impl VantageApp {
             groups = groups.child(self.render_commit_group(repo, "History", &pushed, None, cx));
         }
 
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_w(px(920.0))
+            .mx_auto()
+            .gap(px(16.0));
+        if let Some(bar) = self.render_commit_selection_bar(repo, cx) {
+            content = content.child(bar);
+        }
+        content = content.child(groups);
+
         div()
             .debug_selector(|| "workbench-commits".to_string())
             .flex()
@@ -2796,7 +2826,7 @@ impl VantageApp {
             .pt(px(20.0))
             .px(px(24.0))
             .pb(px(32.0))
-            .child(groups)
+            .child(content)
             .into_any_element()
     }
 
@@ -2847,6 +2877,11 @@ impl VantageApp {
 
         for (index, commit) in commits.iter().enumerate() {
             let short_sha: String = commit.sha.chars().take(7).collect();
+            let selected = self.commit_is_selected(repo, &commit.full_sha);
+            let select_repo = repo.clone();
+            let select_sha = commit.full_sha.clone();
+            let toggle_repo = repo.clone();
+            let toggle_sha = commit.full_sha.clone();
             let menu_repo = repo.id.clone();
             let menu_commit = (*commit).clone();
             let is_local = repo.commit_is_local_only(commit);
@@ -2873,7 +2908,12 @@ impl VantageApp {
                 .px(px(14.0))
                 .py(px(8.0))
                 .when(index > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                .when(selected, |d| d.bg(t.row_selected))
                 .hover(move |s| s.bg(t.row_hover))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                    this.select_commit(&select_repo, &select_sha, event.modifiers().shift, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
@@ -2885,6 +2925,23 @@ impl VantageApp {
                             cx,
                         );
                     }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.0))
+                        .h(px(30.0))
+                        .flex_shrink_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                cx.stop_propagation();
+                                this.toggle_commit_selected(&toggle_repo, &toggle_sha, cx);
+                            }),
+                        )
+                        .child(crate::ui::checkbox(&theme, selected)),
                 )
                 .child(avatar)
                 .child(

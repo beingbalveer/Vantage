@@ -25,7 +25,9 @@ use vantage_core::git::config::{self, GitConfig};
 use vantage_core::git::identity::{self as git_identity, GitIdentity, IdentityScope};
 use vantage_core::git::lfs::{self, LfsInfo};
 use vantage_core::git::ops;
-pub use vantage_core::git::ops::{ConflictEntry, ConflictSide};
+pub use vantage_core::git::ops::{
+    CherryPickOutcome, CherryPickTarget, ConflictEntry, ConflictSide,
+};
 use vantage_core::git::patch::SelectedLine;
 use vantage_core::git::refs::{
     checkout_target, commit_exists, create_branch_with_changes, create_tag, delete_branch,
@@ -933,6 +935,39 @@ impl Backend {
         )?)
     }
 
+    /// Combined diff for an inclusive oldest..newest commit range.
+    pub fn commit_range(
+        &self,
+        repo_id: &str,
+        oldest: &str,
+        newest: &str,
+    ) -> Result<Vec<crate::model::CommitFile>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(details::commit_range_files(
+            &self.runtime,
+            &self.runner,
+            &repo_path,
+            oldest,
+            newest,
+        )?)
+    }
+
+    /// Cherry-pick commits onto the current branch, another branch, or a new
+    /// branch. A conflict is returned as an outcome with `conflicted = true`
+    /// and the operation left in progress for Continue/Abort.
+    pub fn cherry_pick(
+        &self,
+        repo_id: &str,
+        shas: &[String],
+        target: CherryPickTarget,
+    ) -> Result<CherryPickOutcome> {
+        let repo_path = self.known_path(repo_id)?;
+        let shas = shas.to_vec();
+        Ok(self
+            .runtime
+            .block_on(ops::cherry_pick(&self.runner, &repo_path, &shas, target))?)
+    }
+
     /// Merge `target` into the checked-out branch. Returns whether git stopped
     /// on conflicts, in which case the tree is left for the user to resolve.
     pub fn merge(&self, repo_id: &str, target: &str) -> Result<bool> {
@@ -1706,6 +1741,8 @@ impl Backend {
     /// [`query_repo_overview`]: vantage_core::git::status::query_repo_overview
     fn map_entry(&self, entry: &RepoEntry, group: String) -> Result<Repository, String> {
         let path = PathBuf::from(&entry.path);
+        // The full snapshot includes the in-progress operation marker, which
+        // drives the merge/cherry-pick Continue/Abort banner.
         let snapshot = self.runtime.block_on(query_repo_status_snapshot(
             &self.runner,
             &entry.id,
