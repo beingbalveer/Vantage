@@ -1399,7 +1399,7 @@ fn overview_row_height(window_height: f32, visible_count: usize, cols: u16) -> O
         return None;
     }
     let cols = usize::from(cols);
-    let rows = (visible_count + cols - 1) / cols;
+    let rows = visible_count.div_ceil(cols);
     let row_height = (window_height
         - HEADER_MIN_HEIGHT
         - HEADER_BORDER
