@@ -21,6 +21,7 @@ actions!(
         RefreshStatus,
         FetchOrigin,
         PullBranch,
+        PullWithRebase,
         PushBranch,
         CommitStaged,
         ToggleSidebar,
@@ -59,6 +60,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
         KeyBinding::new("cmd-r", RefreshStatus, None),
         KeyBinding::new("cmd-shift-f", FetchOrigin, None),
         KeyBinding::new("cmd-shift-p", PullBranch, None),
+        KeyBinding::new("cmd-alt-p", PullWithRebase, None),
         KeyBinding::new("cmd-p", PushBranch, None),
         KeyBinding::new("cmd-enter", CommitStaged, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
@@ -148,6 +150,12 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
         let app = app.clone();
         move |_: &PullBranch, cx: &mut App| {
             app.update(cx, |app, cx| app.pull_selected(cx));
+        }
+    });
+    cx.on_action({
+        let app = app.clone();
+        move |_: &PullWithRebase, cx: &mut App| {
+            app.update(cx, |app, cx| app.pull_selected_with_rebase(cx));
         }
     });
     cx.on_action({
@@ -281,6 +289,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::separator(),
                 MenuItem::action("Refresh Status", RefreshStatus),
                 MenuItem::action("Pull", PullBranch),
+                MenuItem::action("Pull with Rebase", PullWithRebase),
                 MenuItem::action("Push", PushBranch),
                 MenuItem::action("Fetch Origin", FetchOrigin),
                 MenuItem::separator(),

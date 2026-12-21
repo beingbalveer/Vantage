@@ -526,7 +526,12 @@ pub struct StashPushResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckoutResult {
+    /// Stash entry holding changes parked before the switch, when any.
     pub stash: Option<StashEntry>,
+    /// True when uncommitted changes were present and Git's native checkout
+    /// carried them onto the target ref.
+    #[serde(default)]
+    pub carried_changes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

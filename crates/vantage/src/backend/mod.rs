@@ -25,11 +25,11 @@ use vantage_core::git::ops;
 pub use vantage_core::git::ops::{ConflictEntry, ConflictSide};
 use vantage_core::git::patch::SelectedLine;
 use vantage_core::git::refs::{
-    checkout_branch, commit_exists, create_branch, create_tag, delete_branch, delete_tag,
-    force_push_with_lease, has_upstream, list_branches, list_tags, merge_into_current,
+    checkout_target, commit_exists, create_branch_with_changes, create_tag, delete_branch,
+    delete_tag, force_push_with_lease, has_upstream, list_branches, list_tags, merge_into_current,
     prepare_squash_merge, push_all_tags, push_requires_force, push_tag, rebase_onto, rename_branch,
     squash_merge, squash_merge_abort, squash_merge_continue, sync_fetch, sync_pull, sync_push,
-    PullStrategy, RebaseOutcome, SquashMergePlan, TagInfo,
+    DirtyAction, PullStrategy, RebaseOutcome, SquashMergePlan, TagInfo,
 };
 pub use vantage_core::git::refs::{BranchDeleteOutcome, TagDeleteOutcome};
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
@@ -424,13 +424,24 @@ impl Backend {
         }
     }
 
-    /// Check out `branch` in one repo. The caller re-reads the row with
-    /// [`Backend::refresh`] once this returns.
-    pub fn checkout(&self, repo_id: &str, branch: &str) -> Result<()> {
+    /// Check out `branch`, applying `dirty_action` to any uncommitted changes.
+    /// Reports whether a stash was left behind or changes were carried along.
+    pub fn checkout_with(
+        &self,
+        repo_id: &str,
+        branch: &str,
+        dirty_action: DirtyAction,
+        include_untracked: bool,
+    ) -> Result<vantage_core::state::CheckoutResult> {
         let path = self.known_path(repo_id)?;
-        self.runtime
-            .block_on(checkout_branch(&self.runner, &path, branch))?;
-        Ok(())
+        Ok(self.runtime.block_on(checkout_target(
+            &self.runner,
+            &path,
+            branch,
+            dirty_action,
+            None,
+            include_untracked,
+        ))?)
     }
 
     /// Check out a commit directly, leaving HEAD detached at it.
@@ -463,17 +474,27 @@ impl Backend {
             .map_err(Into::into)
     }
 
-    /// Create `name` at `start_point` and check it out.
-    pub fn create_branch(&self, repo_id: &str, name: &str, start_point: &str) -> Result<()> {
+    /// Create `name` at `start_point`, check it out, and apply `dirty_action`
+    /// to any uncommitted changes in the working tree.
+    pub fn create_branch_with(
+        &self,
+        repo_id: &str,
+        name: &str,
+        start_point: &str,
+        dirty_action: DirtyAction,
+        include_untracked: bool,
+    ) -> Result<vantage_core::state::CheckoutResult> {
         let repo_path = self.known_path(repo_id)?;
-        self.runtime.block_on(create_branch(
+        Ok(self.runtime.block_on(create_branch_with_changes(
             &self.runner,
             &repo_path,
             name,
             Some(start_point),
             true,
-        ))?;
-        Ok(())
+            dirty_action,
+            None,
+            include_untracked,
+        ))?)
     }
 
     /// Rename the current branch.
@@ -1918,7 +1939,9 @@ mod tests {
             "a SHA outside the repository must not exist"
         );
 
-        backend.checkout(&row.id, "main").unwrap();
+        backend
+            .checkout_with(&row.id, "main", DirtyAction::Bring, false)
+            .unwrap();
         assert_eq!(repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
         assert_eq!(
             std::fs::read_to_string(repo.path.join("a.txt")).unwrap(),

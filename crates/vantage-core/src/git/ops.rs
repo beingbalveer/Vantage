@@ -1138,18 +1138,25 @@ pub fn undo_success_message(short: &str, subject: &str) -> String {
 ///
 /// A merge/rebase/cherry-pick/revert in progress is refused first: checking
 /// out mid-operation would strand its state. Dirty-tree handling is git's own
-/// (`"leave"`): changes are carried across when git can, and when they would
-/// be overwritten git's message is surfaced as [`AppError::Dirty`] without
-/// discarding anything.
+/// ([`DirtyAction::Bring`]): changes are carried across when git can, and when
+/// they would be overwritten git's message is surfaced as [`AppError::Dirty`]
+/// without discarding anything.
 pub async fn checkout_commit(
     runner: &GitRunner,
     repo_path: &Path,
     sha: &str,
 ) -> Result<(), AppError> {
     ensure_no_operation_in_progress(runner, repo_path).await?;
-    crate::git::refs::checkout_target(runner, repo_path, sha, Some("leave"), None, false)
-        .await
-        .map(|_| ())
+    crate::git::refs::checkout_target(
+        runner,
+        repo_path,
+        sha,
+        crate::git::refs::DirtyAction::Bring,
+        None,
+        false,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// `reset --soft HEAD~1`: move the branch back one commit while keeping the

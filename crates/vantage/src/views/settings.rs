@@ -7,6 +7,8 @@ use gpui::{
 
 use vantage_core::git::refs::PullStrategy;
 
+use crate::settings::CheckoutDefault;
+
 use crate::app::{FieldId, VantageApp};
 use crate::icons::icon;
 use crate::settings::{
@@ -525,6 +527,30 @@ impl VantageApp {
             );
         }
 
+        let current_checkout = self.settings.checkout_default;
+        let mut checkout_choices = div().flex().flex_wrap().gap(px(8.0));
+        for (index, choice) in [
+            CheckoutDefault::Ask,
+            CheckoutDefault::Leave,
+            CheckoutDefault::Bring,
+            CheckoutDefault::Stash,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            checkout_choices = checkout_choices.child(
+                crate::ui::choice_button(
+                    &theme,
+                    choice.label(),
+                    current_checkout == choice,
+                    format!("settings-checkout-{index}"),
+                )
+                .on_click(
+                    cx.listener(move |this, _e, _w, cx| this.set_checkout_default(choice, cx)),
+                ),
+            );
+        }
+
         vec![
             setting_row(
                 &theme,
@@ -547,6 +573,16 @@ impl VantageApp {
                  branch instead. Merge and Rebase apply to the branch each repository has \
                  checked out.",
                 pull_choices,
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
+                "Switching branches",
+                "What happens to uncommitted changes when you switch branches or create one \
+                 from another. Bring uses Git's native carry and stops if the target has \
+                 conflicting files. Leave and Stash park the changes in the stash list so you \
+                 can restore them later.",
+                checkout_choices,
             )
             .into_any_element(),
             setting_row(
