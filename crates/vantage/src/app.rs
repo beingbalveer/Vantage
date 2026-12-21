@@ -15,7 +15,7 @@ use gpui::{
 use crate::backend::details::RepoDetails;
 use crate::backend::{Backend, BranchDeleteOutcome};
 use crate::model::{
-    ChangedFile, FileChangeStatus, NavSection, PreviewLine, RepoSyncState, Repository,
+    ChangedFile, CommitEntry, FileChangeStatus, NavSection, PreviewLine, RepoSyncState, Repository,
 };
 use crate::settings::{
     DefaultView, Diagnostics, SettingsSection, SortOrder, ThemeChoice, UiSettings,
@@ -50,6 +50,7 @@ pub enum RepoOp {
     Stash,
     Revert,
     Merge,
+    Rewrite,
 }
 
 impl RepoOp {
@@ -64,6 +65,7 @@ impl RepoOp {
             Self::Stash => "Stashing…",
             Self::Revert => "Reverting…",
             Self::Merge => "Merging…",
+            Self::Rewrite => "Rewriting history…",
             Self::Pull => "Pulling…",
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
@@ -885,6 +887,8 @@ pub enum FieldId {
     SettingsEditor,
     CommitMessage,
     CommitBody,
+    SquashSummary,
+    SquashBody,
     BranchName,
     CloneUrl,
     CloneParent,
@@ -903,6 +907,8 @@ impl FieldId {
             Self::ModalPath
                 | Self::ModalCustomGroup
                 | Self::SettingsBranch
+                | Self::SquashSummary
+                | Self::SquashBody
                 | Self::BranchName
                 | Self::CloneUrl
                 | Self::CloneParent
@@ -1027,6 +1033,13 @@ pub struct VantageApp {
     pub branch_prompt: Option<BranchPrompt>,
     /// A destructive action waiting for its confirm.
     pub confirm: Option<ConfirmPrompt>,
+    /// The squash dialog: which repository and range it will rewrite.
+    pub squash_prompt: Option<SquashPrompt>,
+    /// Editable squash message fields, prefilled from the selected commits.
+    pub squash_summary: FieldState,
+    pub squash_body: FieldState,
+    squash_summary_focus: FocusHandle,
+    squash_body_focus: FocusHandle,
     /// Stash list dialog: repository and its entries.
     pub stash_modal: Option<StashModal>,
     /// Clone dialog: url, destination and whether git is running.
@@ -1254,6 +1267,11 @@ impl VantageApp {
             commit_body_focus: cx.focus_handle(),
             branch_prompt: None,
             confirm: None,
+            squash_prompt: None,
+            squash_summary: FieldState::new(),
+            squash_body: FieldState::new(),
+            squash_summary_focus: cx.focus_handle(),
+            squash_body_focus: cx.focus_handle(),
             stash_modal: None,
             is_clone_modal_open: false,
             is_new_repo_modal_open: false,
@@ -3288,6 +3306,9 @@ impl VantageApp {
         subject: &str,
         body: &str,
         is_tip: bool,
+        can_squash: bool,
+        can_move_up: bool,
+        can_move_down: bool,
         x: f32,
         y: f32,
         cx: &mut Context<Self>,
@@ -3298,6 +3319,9 @@ impl VantageApp {
             subject: subject.to_string(),
             body: body.to_string(),
             is_tip,
+            can_squash,
+            can_move_up,
+            can_move_down,
             x,
             y,
         });
@@ -3405,6 +3429,15 @@ impl VantageApp {
             }
             ContextAction::ResetBranchHere { repo_id, sha } => {
                 self.ask_reset_commit(repo_id, sha, cx);
+            }
+            ContextAction::SquashCommits { repo_id, sha } => {
+                self.ask_squash_commits(repo_id, sha, cx);
+            }
+            ContextAction::MoveCommitUp { repo_id, sha } => {
+                self.ask_move_commit(repo_id, sha, true, cx);
+            }
+            ContextAction::MoveCommitDown { repo_id, sha } => {
+                self.ask_move_commit(repo_id, sha, false, cx);
             }
         }
     }
@@ -3693,6 +3726,23 @@ impl VantageApp {
                     move |backend, id| backend.reset_to(id, &sha),
                 );
             }
+            ConfirmAction::MoveCommit { repo_id, sha, up } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let short: String = sha.chars().take(7).collect();
+                let direction = if up { "up" } else { "down" };
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Rewrite,
+                    RepoOpReport::new(
+                        format!("Moved {short} {direction}"),
+                        format!("Could not move {short} {direction}"),
+                    ),
+                    move |backend, id| backend.move_commit(id, &sha, up).map(|_| ()),
+                );
+            }
             ConfirmAction::ForgetRepository { repo_id } => {
                 let Some(backend) = self.backend.clone() else {
                     return;
@@ -3909,6 +3959,159 @@ impl VantageApp {
             action: ConfirmAction::ResetToCommit {
                 repo_id: repo_id.to_string(),
                 sha: sha.to_string(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Open the squash dialog for the range from HEAD back through `sha`.
+    ///
+    /// Refuses cleanly before opening when the range is already known to be
+    /// invalid (pushed, merge, root, dirty); the engine re-checks under the
+    /// repository lock when the dialog is submitted.
+    pub fn ask_squash_commits(&mut self, repo_id: &str, sha: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let Some(index) = repo
+            .recent_commits
+            .iter()
+            .position(|commit| commit.sha == sha || commit.full_sha == sha)
+        else {
+            self.show_error_toast(
+                format!("Commit {sha} is no longer in the recent history."),
+                cx,
+            );
+            return;
+        };
+        let range = &repo.recent_commits[..=index];
+        if let Some(refusal) = squash_refusal(&repo, range) {
+            self.show_error_toast(refusal, cx);
+            return;
+        }
+        let (summary, body) = squash_message_prefill(range);
+        self.squash_summary.set(summary);
+        self.squash_body.set(body);
+        self.squash_prompt = Some(SquashPrompt {
+            repo_id: repo_id.to_string(),
+            up_to: range[index].full_sha.clone(),
+            count: range.len(),
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_squash_prompt(&mut self, cx: &mut Context<Self>) {
+        self.squash_prompt = None;
+        self.squash_summary.clear();
+        self.squash_body.clear();
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    /// Submit the squash dialog: validate the message and run the rewrite.
+    pub fn submit_squash_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.squash_prompt.clone() else {
+            return;
+        };
+        let summary = self.squash_summary.value.trim().to_string();
+        let body = self.squash_body.value.trim().to_string();
+        if summary.is_empty() {
+            if let Some(prompt) = self.squash_prompt.as_mut() {
+                prompt.error = Some("Commit summary cannot be empty.".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned()
+        else {
+            self.cancel_squash_prompt(cx);
+            self.show_toast(
+                "The repository for this squash is no longer in the workspace. Nothing was changed.",
+                cx,
+            );
+            return;
+        };
+        let Some(index) = repo
+            .recent_commits
+            .iter()
+            .position(|commit| commit.full_sha == prompt.up_to || commit.sha == prompt.up_to)
+        else {
+            if let Some(prompt) = self.squash_prompt.as_mut() {
+                prompt.error =
+                    Some("The selected commits are no longer in the recent history.".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        if let Some(refusal) = squash_refusal(&repo, &repo.recent_commits[..=index]) {
+            if let Some(prompt) = self.squash_prompt.as_mut() {
+                prompt.error = Some(refusal);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.squash_prompt = None;
+        self.squash_summary.clear();
+        self.squash_body.clear();
+        self.restore_focus = true;
+        let count = prompt.count;
+        let up_to = prompt.up_to;
+        let body = (!body.is_empty()).then_some(body);
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::Rewrite,
+            RepoOpReport::new(
+                format!("Squashed {count} commits into one"),
+                "Could not squash the commits".to_string(),
+            ),
+            move |backend, id| {
+                backend
+                    .squash_commits(id, &up_to, &summary, body.as_deref())
+                    .map(|_| ())
+            },
+        );
+    }
+
+    /// Ask before moving one commit one place up (newer) or down (older).
+    pub fn ask_move_commit(&mut self, repo_id: &str, sha: &str, up: bool, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let Some(index) = repo
+            .recent_commits
+            .iter()
+            .position(|commit| commit.sha == sha || commit.full_sha == sha)
+        else {
+            self.show_error_toast(
+                format!("Commit {sha} is no longer in the recent history."),
+                cx,
+            );
+            return;
+        };
+        if let Some(refusal) = move_refusal(&repo, index, up) {
+            self.show_error_toast(refusal, cx);
+            return;
+        }
+        let full = repo.recent_commits[index].full_sha.clone();
+        let short = repo.recent_commits[index].sha.clone();
+        let direction = if up { "up" } else { "down" };
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Move {short} {direction}?"),
+            body: move_confirmation_body(&short, up),
+            label: "Move commit",
+            action: ConfirmAction::MoveCommit {
+                repo_id: repo_id.to_string(),
+                sha: full,
+                up,
             },
         });
         cx.notify();
@@ -5179,6 +5382,100 @@ impl VantageApp {
             .into_any_element()
     }
 
+    /// Dialog for squashing the newest commits into one: the prepared message
+    /// is editable in the summary and description fields before confirming.
+    fn render_squash_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let Some(prompt) = self.squash_prompt.clone() else {
+            return div().into_any_element();
+        };
+        if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.squash_summary_focus);
+        }
+        let title = format!("Squash {} commits?", prompt.count);
+        let mut body = overlay_content()
+            .child(overlay_body(
+                &theme,
+                "Combines the newest commits into one with the message below. Only local \
+                 commits can be squashed; a backup ref is kept first and the working tree \
+                 must stay clean.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .child(crate::ui::field_label(&theme, "Commit summary"))
+                    .child(self.text_field(
+                        FieldId::SquashSummary,
+                        "Commit summary",
+                        crate::ui::FieldVariant::Form,
+                        window,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .child(crate::ui::field_label(&theme, "Description"))
+                    .child(self.text_field(
+                        FieldId::SquashBody,
+                        "Optional description",
+                        crate::ui::FieldVariant::Form,
+                        window,
+                        cx,
+                    )),
+            );
+        if let Some(error) = &prompt.error {
+            body = body.child(
+                overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
+                    .child(error.clone()),
+            );
+        }
+        body = body.child(crate::ui::keyboard_hint(
+            &theme,
+            "Enter squashes · Esc cancels",
+        ));
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.cancel_squash_prompt(cx)),
+            )
+            .child(
+                overlay_card(&theme, 460.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, title))
+                    .child(body)
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("squash-cancel")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.cancel_squash_prompt(cx)
+                                    })),
+                            )
+                            .child(
+                                crate::ui::primary_button(&theme, "Squash commits", None)
+                                    .id("squash-confirm")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.submit_squash_prompt(cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Rewrite the tip commit instead of making a new one: both message fields
     /// are pre-filled from the commit so an untouched amend keeps its body.
     pub fn begin_amend(&mut self, subject: &str, body: &str, cx: &mut Context<Self>) {
@@ -5310,6 +5607,7 @@ impl VantageApp {
                                 | RepoOp::Merge
                                 | RepoOp::Pull
                                 | RepoOp::Revert
+                                | RepoOp::Rewrite
                                 | RepoOp::Stash
                                 | RepoOp::Undo
                         ) {
@@ -6088,6 +6386,7 @@ impl VantageApp {
             || self.is_new_repo_modal_open
             || self.stash_modal.is_some()
             || self.confirm.is_some()
+            || self.squash_prompt.is_some()
             || self.branch_prompt.is_some()
     }
 
@@ -6129,6 +6428,8 @@ impl VantageApp {
             FieldId::SettingsBranch,
             FieldId::CommitMessage,
             FieldId::CommitBody,
+            FieldId::SquashSummary,
+            FieldId::SquashBody,
             FieldId::BranchName,
             FieldId::CloneUrl,
             FieldId::CloneParent,
@@ -6163,6 +6464,7 @@ impl VantageApp {
                 FieldId::ModalPath | FieldId::ModalCustomGroup => self.is_add_modal_open,
                 FieldId::SettingsBranch | FieldId::SettingsEditor => self.is_settings_open,
                 FieldId::CommitMessage | FieldId::CommitBody => self.commit_bar_visible(),
+                FieldId::SquashSummary | FieldId::SquashBody => self.squash_prompt.is_some(),
                 FieldId::BranchName => matches!(
                     self.branch_prompt.as_ref().map(|prompt| &prompt.kind),
                     Some(BranchPromptKind::Create { .. } | BranchPromptKind::Rename { .. })
@@ -6307,6 +6609,8 @@ impl VantageApp {
             self.close_add_modal(cx);
         } else if self.branch_prompt.is_some() {
             self.cancel_branch_prompt(cx);
+        } else if self.squash_prompt.is_some() {
+            self.cancel_squash_prompt(cx);
         } else if self.confirm.is_some() {
             self.cancel_confirm(cx);
         } else if self.is_clone_modal_open {
@@ -6351,6 +6655,8 @@ impl VantageApp {
             FieldId::SettingsBranch => &mut self.settings_branch_field,
             FieldId::CommitMessage => &mut self.composers.active_mut().message,
             FieldId::CommitBody => &mut self.composers.active_mut().body,
+            FieldId::SquashSummary => &mut self.squash_summary,
+            FieldId::SquashBody => &mut self.squash_body,
             FieldId::SettingsEditor => &mut self.settings_editor_field,
             FieldId::BranchName => &mut self.branch_field,
             FieldId::CloneUrl => &mut self.clone_url,
@@ -6369,6 +6675,8 @@ impl VantageApp {
             FieldId::SettingsBranch => &self.settings_branch_field,
             FieldId::CommitMessage => &self.composers.active().message,
             FieldId::CommitBody => &self.composers.active().body,
+            FieldId::SquashSummary => &self.squash_summary,
+            FieldId::SquashBody => &self.squash_body,
             FieldId::SettingsEditor => &self.settings_editor_field,
             FieldId::BranchName => &self.branch_field,
             FieldId::CloneUrl => &self.clone_url,
@@ -6388,6 +6696,8 @@ impl VantageApp {
             FieldId::SettingsEditor => self.settings_editor_focus.clone(),
             FieldId::CommitMessage => self.commit_focus.clone(),
             FieldId::CommitBody => self.commit_body_focus.clone(),
+            FieldId::SquashSummary => self.squash_summary_focus.clone(),
+            FieldId::SquashBody => self.squash_body_focus.clone(),
             FieldId::BranchName => self.branch_focus.clone(),
             FieldId::CloneUrl => self.clone_url_focus.clone(),
             FieldId::CloneParent => self.clone_parent_focus.clone(),
@@ -6452,6 +6762,10 @@ impl VantageApp {
             cx.notify();
             return;
         }
+        if matches!(id, FieldId::SquashSummary | FieldId::SquashBody) {
+            self.cancel_squash_prompt(cx);
+            return;
+        }
         if id == FieldId::CommitMessage && self.composer().amending {
             self.cancel_amend(cx);
             return;
@@ -6493,6 +6807,7 @@ impl VantageApp {
             FieldId::CommitMessage => self.commit_selected(cx),
             FieldId::BranchName => self.submit_branch_prompt(cx),
             FieldId::CommitBody => self.commit_selected(cx),
+            FieldId::SquashSummary | FieldId::SquashBody => self.submit_squash_prompt(cx),
             FieldId::CloneUrl => self.submit_clone(cx),
             FieldId::CloneParent => self.submit_clone(cx),
             FieldId::NewRepoName => self.submit_new_repo(cx),
@@ -6764,6 +7079,10 @@ impl Render for VantageApp {
             let modal = self.render_branch_modal(window, cx);
             root = root.child(deferred(modal));
         }
+        if self.squash_prompt.is_some() {
+            let modal = self.render_squash_modal(window, cx);
+            root = root.child(deferred(modal));
+        }
         if self.is_add_modal_open {
             root = root.child(self.render_add_repo_modal(window, cx));
         }
@@ -6892,13 +7211,41 @@ pub struct ConfirmPrompt {
     pub action: ConfirmAction,
 }
 
+/// A squash waiting for its editable message.
+#[derive(Clone, Debug)]
+pub struct SquashPrompt {
+    pub repo_id: String,
+    /// Full SHA of the oldest commit in the range (the clicked row).
+    pub up_to: String,
+    pub count: usize,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
-    DiscardRepository { repo_id: String, paths: Vec<String> },
-    ForgetRepository { repo_id: String },
-    MergeBranch { repo_id: String, target: String },
-    UpdateFromDefault { repo_id: String },
-    ResetToCommit { repo_id: String, sha: String },
+    DiscardRepository {
+        repo_id: String,
+        paths: Vec<String>,
+    },
+    ForgetRepository {
+        repo_id: String,
+    },
+    MergeBranch {
+        repo_id: String,
+        target: String,
+    },
+    UpdateFromDefault {
+        repo_id: String,
+    },
+    ResetToCommit {
+        repo_id: String,
+        sha: String,
+    },
+    MoveCommit {
+        repo_id: String,
+        sha: String,
+        up: bool,
+    },
 }
 
 /// A commit opened in the detail view: its files, and which one is on screen.
@@ -7099,6 +7446,12 @@ pub enum ContextMenu {
         body: String,
         /// The tip commit is the only one that can be amended.
         is_tip: bool,
+        /// At least one newer commit exists to squash into this one.
+        can_squash: bool,
+        /// A newer commit exists to swap with.
+        can_move_up: bool,
+        /// This commit has a parent to swap with.
+        can_move_down: bool,
         x: f32,
         y: f32,
     },
@@ -7230,10 +7583,13 @@ impl ContextMenu {
                 subject,
                 body,
                 is_tip,
+                can_squash,
+                can_move_up,
+                can_move_down,
                 ..
             } => {
-                // Only the tip commit can be rewritten, and only while it is
-                // still local.
+                // Only the tip commit can be amended; squash and reorder are
+                // offered from the position flags the row carries.
                 let mut actions = vec![
                     ContextAction::RevertCommit {
                         repo_id: repo_id.clone(),
@@ -7249,6 +7605,24 @@ impl ContextMenu {
                         repo_id: repo_id.clone(),
                         subject: subject.clone(),
                         body: body.clone(),
+                    });
+                }
+                if *can_squash {
+                    actions.push(ContextAction::SquashCommits {
+                        repo_id: repo_id.clone(),
+                        sha: short.clone(),
+                    });
+                }
+                if *can_move_up {
+                    actions.push(ContextAction::MoveCommitUp {
+                        repo_id: repo_id.clone(),
+                        sha: short.clone(),
+                    });
+                }
+                if *can_move_down {
+                    actions.push(ContextAction::MoveCommitDown {
+                        repo_id: repo_id.clone(),
+                        sha: short.clone(),
                     });
                 }
                 actions
@@ -7350,6 +7724,18 @@ pub enum ContextAction {
         repo_id: String,
         sha: String,
     },
+    SquashCommits {
+        repo_id: String,
+        sha: String,
+    },
+    MoveCommitUp {
+        repo_id: String,
+        sha: String,
+    },
+    MoveCommitDown {
+        repo_id: String,
+        sha: String,
+    },
 }
 
 impl ContextAction {
@@ -7378,6 +7764,9 @@ impl ContextAction {
             Self::AmendCommit { .. } => "Amend commit",
             Self::RevertCommit { .. } => "Revert commit",
             Self::ResetBranchHere { .. } => "Reset branch here",
+            Self::SquashCommits { .. } => "Squash commits up to here",
+            Self::MoveCommitUp { .. } => "Move commit up",
+            Self::MoveCommitDown { .. } => "Move commit down",
         }
     }
 
@@ -7389,6 +7778,9 @@ impl ContextAction {
                 | Self::RemoveFromList { .. }
                 | Self::DeleteBranch { .. }
                 | Self::ResetBranchHere { .. }
+                | Self::SquashCommits { .. }
+                | Self::MoveCommitUp { .. }
+                | Self::MoveCommitDown { .. }
         )
     }
 
@@ -7416,7 +7808,10 @@ impl ContextAction {
             | Self::DeleteBranch { repo_id, .. }
             | Self::AmendCommit { repo_id, .. }
             | Self::RevertCommit { repo_id, .. }
-            | Self::ResetBranchHere { repo_id, .. } => repo_id,
+            | Self::ResetBranchHere { repo_id, .. }
+            | Self::SquashCommits { repo_id, .. }
+            | Self::MoveCommitUp { repo_id, .. }
+            | Self::MoveCommitDown { repo_id, .. } => repo_id,
         }
     }
 }
@@ -7602,6 +7997,175 @@ fn ticked_paths(
 /// the message, so it is valid on a clean tree.
 fn commit_needs_selected_paths(amending: bool) -> bool {
     !amending
+}
+
+/// Refuse a squash range from the row model, before opening the dialog.
+///
+/// The engine repeats every check under the repository lock; this only avoids
+/// showing a dialog for a range git would immediately reject.
+fn squash_refusal(repo: &Repository, range: &[CommitEntry]) -> Option<String> {
+    if range.len() < 2 {
+        return Some("Select at least two commits to squash.".to_string());
+    }
+    if !repo.uncommitted_files.is_empty() {
+        let count = repo.uncommitted_files.len();
+        let noun = if count == 1 { "change" } else { "changes" };
+        return Some(format!(
+            "Cannot squash commits: {count} uncommitted {noun} in the working tree. \
+             Commit or discard them first."
+        ));
+    }
+    if let Some(merge) = range.iter().find(|commit| commit.is_merge) {
+        return Some(format!(
+            "Cannot squash a range that includes merge commit {}.",
+            merge.sha
+        ));
+    }
+    if let Some(oldest) = range.last() {
+        if !oldest.has_parent {
+            return Some(
+                "The range includes the initial commit; squashing it is not supported.".to_string(),
+            );
+        }
+    }
+    if let Some(pushed) = range.iter().find(|commit| commit_pushed(repo, commit)) {
+        return Some(format!(
+            "Commit {} is already on the remote. Squashing published history is not allowed; \
+             revert it instead.",
+            pushed.sha
+        ));
+    }
+    None
+}
+
+/// The prepared, editable squash message: newest commit's subject as the
+/// summary, plus an oldest-to-newest list of the squashed commits as body.
+fn squash_message_prefill(range: &[CommitEntry]) -> (String, String) {
+    let summary = range
+        .first()
+        .map(|commit| commit.message.clone())
+        .unwrap_or_default();
+    let mut body = String::from("Squashed commits:");
+    for commit in range.iter().rev() {
+        body.push_str(&format!("\n- {} {}", commit.sha, commit.message));
+    }
+    (summary, body)
+}
+
+/// Whether a row is known to be reachable from a remote branch.
+fn commit_pushed(repo: &Repository, commit: &CommitEntry) -> bool {
+    repo.has_remote && !repo.commit_is_local_only(commit)
+}
+
+/// Which history-rewrite actions a commit row offers in its context menu,
+/// derived from its position in the loaded newest-first history.
+pub(crate) fn commit_menu_flags(repo: &Repository, index: usize) -> (bool, bool, bool) {
+    let Some(commit) = repo.recent_commits.get(index) else {
+        return (false, false, false);
+    };
+    let can_squash = index > 0
+        && commit.has_parent
+        && !repo.recent_commits[..=index]
+            .iter()
+            .any(|entry| entry.is_merge);
+    let can_move_up = index > 0
+        && commit.has_parent
+        && !commit.is_merge
+        && !repo.recent_commits[index - 1].is_merge;
+    let can_move_down = commit.has_parent
+        && !commit.is_merge
+        && repo
+            .recent_commits
+            .get(index + 1)
+            .is_none_or(|neighbor| !neighbor.is_merge && neighbor.has_parent);
+    (can_squash, can_move_up, can_move_down)
+}
+
+/// Refuse a reorder from the row model, before opening the confirmation.
+fn move_refusal(repo: &Repository, index: usize, up: bool) -> Option<String> {
+    let Some(commit) = repo.recent_commits.get(index) else {
+        return Some("The commit is no longer in the recent history.".to_string());
+    };
+    if !repo.uncommitted_files.is_empty() {
+        let count = repo.uncommitted_files.len();
+        let noun = if count == 1 { "change" } else { "changes" };
+        return Some(format!(
+            "Cannot reorder commits: {count} uncommitted {noun} in the working tree. \
+             Commit or discard them first."
+        ));
+    }
+    if commit.is_merge {
+        return Some(format!("Cannot reorder merge commit {}.", commit.sha));
+    }
+    if up {
+        if index == 0 {
+            return Some("The newest commit is already at the top and cannot move up.".to_string());
+        }
+        if !commit.has_parent {
+            return Some("The initial commit cannot be moved up.".to_string());
+        }
+        let neighbor = &repo.recent_commits[index - 1];
+        if neighbor.is_merge {
+            return Some(format!(
+                "Cannot move a commit across merge commit {}.",
+                neighbor.sha
+            ));
+        }
+        for involved in [commit, neighbor] {
+            if commit_pushed(repo, involved) {
+                return Some(format!(
+                    "Commit {} is already on the remote. Reordering published history is not \
+                     allowed; revert it instead.",
+                    involved.sha
+                ));
+            }
+        }
+        None
+    } else {
+        if !commit.has_parent {
+            return Some("The initial commit cannot be moved down.".to_string());
+        }
+        if let Some(neighbor) = repo.recent_commits.get(index + 1) {
+            if neighbor.is_merge {
+                return Some(format!(
+                    "Cannot move a commit across merge commit {}.",
+                    neighbor.sha
+                ));
+            }
+            if !neighbor.has_parent {
+                return Some("A commit cannot be moved below the initial commit.".to_string());
+            }
+            if commit_pushed(repo, neighbor) {
+                return Some(format!(
+                    "Commit {} is already on the remote. Reordering published history is not \
+                     allowed; revert it instead.",
+                    neighbor.sha
+                ));
+            }
+        }
+        if commit_pushed(repo, commit) {
+            return Some(format!(
+                "Commit {} is already on the remote. Reordering published history is not \
+                 allowed; revert it instead.",
+                commit.sha
+            ));
+        }
+        None
+    }
+}
+
+/// What the reorder confirmation tells the user before rewriting history.
+fn move_confirmation_body(short: &str, up: bool) -> String {
+    let direction = if up {
+        "one place up (newer)"
+    } else {
+        "one place down (older)"
+    };
+    format!(
+        "Moves {short} {direction} by swapping it with its neighboring commit. This rewrites \
+         local history: pushed commits, merge commits and a dirty working tree are refused, \
+         and a backup ref of the current tip is kept first."
+    )
 }
 
 /// The contract shown before a reset: the branch and the tracked working tree
@@ -7977,6 +8541,8 @@ mod tests {
                 author: "QA".to_string(),
                 author_email: "qa@example.com".to_string(),
                 relative_time: "just now".to_string(),
+                is_merge: false,
+                has_parent: true,
             })
             .collect();
         repo
@@ -8481,6 +9047,70 @@ mod tests {
                     toast.contains("no longer in the workspace"),
                     "expected a target error, got {toast:?}"
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn squash_and_move_prompts_prefill_validate_and_refuse_bad_rows(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut repo = repo_with_commits(&["aaa1111", "bbb2222", "ccc3333"]);
+                repo.has_remote = false;
+                app.repos = vec![repo];
+                app.selected_repo_id = Some("repo-1".to_string());
+
+                // Squash opens with the newest subject and a list of the range.
+                app.ask_squash_commits("repo-1", "bbb2222", cx);
+                assert!(app.squash_prompt.is_some(), "the squash dialog opens");
+                assert_eq!(app.squash_summary.value, "subject of aaa1111");
+                assert_eq!(
+                    app.squash_body.value,
+                    "Squashed commits:\n- bbb2222 subject of bbb2222\n- aaa1111 subject of aaa1111"
+                );
+
+                // An empty summary keeps the dialog open with an inline error.
+                app.squash_summary.set("   ");
+                app.submit_squash_prompt(cx);
+                assert!(app.busy_repos.is_empty(), "nothing runs with no summary");
+                let error = app
+                    .squash_prompt
+                    .as_ref()
+                    .and_then(|prompt| prompt.error.clone())
+                    .unwrap_or_default();
+                assert!(
+                    error.contains("empty"),
+                    "expected an inline error, got {error:?}"
+                );
+
+                app.cancel_squash_prompt(cx);
+                assert!(app.squash_prompt.is_none());
+                assert!(app.squash_summary.value.is_empty());
+                assert!(app.squash_body.value.is_empty());
+
+                // Move opens a confirmation for a local middle commit.
+                app.ask_move_commit("repo-1", "bbb2222", true, cx);
+                let confirm = app.confirm.as_ref().expect("move confirm opens");
+                assert!(confirm.title.contains("bbb2222"));
+                assert!(matches!(
+                    confirm.action,
+                    ConfirmAction::MoveCommit { up: true, .. }
+                ));
+                app.cancel_confirm(cx);
+
+                // The newest commit cannot move up; it is refused before a
+                // confirmation is shown.
+                app.ask_move_commit("repo-1", "aaa1111", true, cx);
+                assert!(app.confirm.is_none());
+                let toast = app
+                    .toast
+                    .as_ref()
+                    .map(|toast| toast.message.clone())
+                    .unwrap_or_default();
+                assert!(toast.contains("cannot move up"), "toast: {toast}");
             });
         });
     }
@@ -9601,16 +10231,28 @@ mod tests {
         }
     }
 
-    fn commit_menu(is_tip: bool) -> ContextMenu {
+    fn commit_menu_with(
+        is_tip: bool,
+        can_squash: bool,
+        can_move_up: bool,
+        can_move_down: bool,
+    ) -> ContextMenu {
         ContextMenu::Commit {
             repo_id: "repo-1".to_string(),
             short: "abc1234".to_string(),
             subject: "Tighten the menu".to_string(),
             body: "The original description.".to_string(),
             is_tip,
+            can_squash,
+            can_move_up,
+            can_move_down,
             x: 20.0,
             y: 40.0,
         }
+    }
+
+    fn commit_menu(is_tip: bool) -> ContextMenu {
+        commit_menu_with(is_tip, !is_tip, !is_tip, true)
     }
 
     fn action_rows(menu: &ContextMenu) -> Vec<ContextAction> {
@@ -9852,7 +10494,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_menu_appends_amend_for_the_tip() {
+    fn commit_menu_appends_amend_for_the_tip_and_rewrite_rows_by_position() {
         let tip = commit_menu(true);
         assert_eq!(
             styled_labels(&tip),
@@ -9860,6 +10502,7 @@ mod tests {
                 ("Revert commit", false),
                 ("Reset branch here", true),
                 ("Amend commit", false),
+                ("Move commit down", true),
             ]
         );
         assert_eq!(
@@ -9878,10 +10521,24 @@ mod tests {
                     subject: "Tighten the menu".to_string(),
                     body: "The original description.".to_string(),
                 },
+                ContextAction::MoveCommitDown {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234".to_string(),
+                },
             ]
         );
 
         let older = commit_menu(false);
+        assert_eq!(
+            styled_labels(&older),
+            vec![
+                ("Revert commit", false),
+                ("Reset branch here", true),
+                ("Squash commits up to here", true),
+                ("Move commit up", true),
+                ("Move commit down", true),
+            ]
+        );
         assert_eq!(
             action_rows(&older),
             vec![
@@ -9893,8 +10550,169 @@ mod tests {
                     repo_id: "repo-1".to_string(),
                     sha: "abc1234".to_string(),
                 },
+                ContextAction::SquashCommits {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234".to_string(),
+                },
+                ContextAction::MoveCommitUp {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234".to_string(),
+                },
+                ContextAction::MoveCommitDown {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234".to_string(),
+                },
             ]
         );
+
+        let root = commit_menu_with(false, false, false, false);
+        assert_eq!(
+            styled_labels(&root),
+            vec![("Revert commit", false), ("Reset branch here", true)]
+        );
+    }
+
+    #[test]
+    fn commit_menu_flags_follow_position_and_merge_parentage() {
+        let mut repo = repo_with_commits(&["tip0001", "mid0002", "old0003"]);
+        repo.has_remote = false;
+        assert_eq!(commit_menu_flags(&repo, 0), (false, false, true));
+        assert_eq!(commit_menu_flags(&repo, 1), (true, true, true));
+        // The oldest loaded row may still have older commits beyond the page;
+        // the engine refuses the root commit itself.
+        assert_eq!(commit_menu_flags(&repo, 2), (true, true, true));
+
+        // A merge in the range hides squash and blocks moving past it.
+        repo.recent_commits[1].is_merge = true;
+        assert_eq!(commit_menu_flags(&repo, 0), (false, false, false));
+        assert_eq!(commit_menu_flags(&repo, 1), (false, false, false));
+        assert_eq!(commit_menu_flags(&repo, 2), (false, false, true));
+
+        // The root commit has no parent, so it offers no rewrite actions.
+        repo.recent_commits[1].is_merge = false;
+        repo.recent_commits[2].has_parent = false;
+        assert_eq!(commit_menu_flags(&repo, 2), (false, false, false));
+    }
+
+    #[test]
+    fn squash_prefill_uses_newest_subject_and_lists_the_range() {
+        let repo = repo_with_commits(&["aaa1111", "bbb2222", "ccc3333"]);
+        let range = &repo.recent_commits[..2];
+        let (summary, body) = squash_message_prefill(range);
+        assert_eq!(summary, "subject of aaa1111");
+        assert_eq!(
+            body,
+            "Squashed commits:\n- bbb2222 subject of bbb2222\n- aaa1111 subject of aaa1111"
+        );
+        assert!(!body.contains("ccc3333"));
+    }
+
+    #[test]
+    fn squash_refusal_reports_dirty_pushed_merge_and_root_ranges() {
+        let mut repo = repo_with_commits(&["tip0001", "mid0002", "old0003"]);
+        repo.has_remote = false;
+        let range = repo.recent_commits[..2].to_vec();
+        assert!(squash_refusal(&repo, &range).is_none());
+        assert!(squash_refusal(&repo, &repo.recent_commits[..1])
+            .unwrap()
+            .contains("two commits"));
+
+        repo.uncommitted_files.push(ChangedFile {
+            path: "src/lib.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            staged: false,
+            additions: 1,
+            deletions: 0,
+            diff_preview: Vec::new(),
+            preview_truncated: false,
+            orig_path: None,
+        });
+        assert!(squash_refusal(&repo, &range)
+            .unwrap()
+            .contains("uncommitted"));
+        repo.uncommitted_files.clear();
+
+        let mut merge = repo.clone();
+        merge.recent_commits[0].is_merge = true;
+        assert!(squash_refusal(&merge, &merge.recent_commits[..2])
+            .unwrap()
+            .contains("merge commit"));
+
+        let mut root = repo.clone();
+        root.recent_commits[1].has_parent = false;
+        assert!(squash_refusal(&root, &root.recent_commits[..2])
+            .unwrap()
+            .contains("initial commit"));
+
+        repo.has_remote = true;
+        repo.local_only_commits.clear();
+        assert!(squash_refusal(&repo, &range)
+            .unwrap()
+            .contains("already on the remote"));
+        for commit in &repo.recent_commits {
+            repo.local_only_commits.insert(commit.full_sha.clone());
+        }
+        assert!(squash_refusal(&repo, &range).is_none());
+    }
+
+    #[test]
+    fn move_refusal_reports_boundaries_pushed_and_merge_neighbors() {
+        let mut repo = repo_with_commits(&["tip0001", "mid0002", "old0003"]);
+        repo.has_remote = false;
+        assert!(move_refusal(&repo, 0, true)
+            .unwrap()
+            .contains("cannot move up"));
+        assert!(move_refusal(&repo, 1, true).is_none());
+        assert!(move_refusal(&repo, 1, false).is_none());
+
+        repo.recent_commits[2].has_parent = false;
+        assert!(move_refusal(&repo, 1, false)
+            .unwrap()
+            .contains("below the initial commit"));
+        assert!(move_refusal(&repo, 2, false)
+            .unwrap()
+            .contains("initial commit"));
+        assert!(move_refusal(&repo, 2, true)
+            .unwrap()
+            .contains("initial commit"));
+        repo.recent_commits[2].has_parent = true;
+
+        repo.recent_commits[0].is_merge = true;
+        assert!(move_refusal(&repo, 1, true)
+            .unwrap()
+            .contains("merge commit"));
+        repo.recent_commits[0].is_merge = false;
+
+        repo.uncommitted_files.push(ChangedFile {
+            path: "src/lib.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            staged: false,
+            additions: 1,
+            deletions: 0,
+            diff_preview: Vec::new(),
+            preview_truncated: false,
+            orig_path: None,
+        });
+        assert!(move_refusal(&repo, 1, true)
+            .unwrap()
+            .contains("uncommitted"));
+        repo.uncommitted_files.clear();
+
+        repo.has_remote = true;
+        repo.local_only_commits.clear();
+        assert!(move_refusal(&repo, 1, true)
+            .unwrap()
+            .contains("already on the remote"));
+        for commit in &repo.recent_commits {
+            repo.local_only_commits.insert(commit.full_sha.clone());
+        }
+        assert!(move_refusal(&repo, 1, true).is_none());
+
+        let body = move_confirmation_body("abc1234", true);
+        assert!(body.contains("abc1234"));
+        assert!(body.contains("up (newer)"));
+        assert!(body.contains("backup ref"));
+        assert!(move_confirmation_body("abc1234", false).contains("down (older)"));
     }
 
     #[test]

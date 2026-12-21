@@ -1,4 +1,5 @@
 mod recovery;
+mod rewrite;
 
 use crate::error::AppError;
 use crate::git::identity::{ensure_commit_identity, CommitAuthor};
@@ -12,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use recovery::{list_backups, prune_old_backups, restore_backup};
+pub use rewrite::{move_commit, squash_commits, MoveDirection};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4738,6 +4740,486 @@ mod tests {
             err.message.contains("no merge") || err.message.contains("No merge"),
             "message: {}",
             err.message
+        );
+    }
+
+    async fn commit_test_file(
+        runner: &GitRunner,
+        repo_path: &Path,
+        file: &str,
+        contents: &str,
+        message: &str,
+    ) -> String {
+        fs::write(repo_path.join(file), contents).unwrap();
+        runner
+            .run_write(repo_path, &["add", file], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(repo_path, &["commit", "-m", message], 10)
+            .await
+            .unwrap();
+        runner
+            .run_read(repo_path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    async fn subjects(runner: &GitRunner, repo_path: &Path) -> Vec<String> {
+        runner
+            .run_read(repo_path, &["log", "--format=%s"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    async fn tree_sha(runner: &GitRunner, repo_path: &Path, rev: &str) -> String {
+        runner
+            .run_read(repo_path, &["rev-parse", &format!("{rev}^{{tree}}")])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_squash_commits_into_one_with_message_and_backup() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        commit_test_file(&runner, &repo.path, "a.txt", "a\n", "first").await;
+        let c2 = commit_test_file(&runner, &repo.path, "b.txt", "b\n", "second").await;
+        let c3 = commit_test_file(&runner, &repo.path, "c.txt", "c\n", "third").await;
+        let tree_before = tree_sha(&runner, &repo.path, "HEAD").await;
+
+        let squashed = squash_commits(
+            &runner,
+            &repo.path,
+            &c2,
+            "Combined work",
+            Some("Includes second and third"),
+        )
+        .await
+        .expect("squash should succeed");
+        assert_eq!(squashed.subject, "Combined work");
+        assert_eq!(squashed.body, "Includes second and third");
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["Combined work", "first"]
+        );
+        assert_eq!(
+            tree_sha(&runner, &repo.path, "HEAD").await,
+            tree_before,
+            "squash must preserve the final tree"
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            "",
+            "working tree must stay clean"
+        );
+
+        let backups = list_backups(&runner, &repo.path).await.unwrap();
+        let backup = backups
+            .iter()
+            .find(|b| b.kind == "squash")
+            .expect("a squash backup must be recorded");
+        // Recovery restores the exact pre-squash history.
+        restore_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        let restored = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(restored, c3);
+    }
+
+    #[tokio::test]
+    async fn test_squash_refuses_dirty_pushed_merge_and_initial_ranges() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        // Root commit only: squashing down to it is refused.
+        let root = commit_test_file(&runner, &repo.path, "a.txt", "a\n", "root").await;
+        fs::write(repo.path.join("b.txt"), "b\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "b.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "second"], 10)
+            .await
+            .unwrap();
+        let second = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        commit_test_file(&runner, &repo.path, "c.txt", "c\n", "third").await;
+        let root_err = squash_commits(&runner, &repo.path, &root, "combined", None)
+            .await
+            .unwrap_err();
+        assert!(
+            root_err.message.contains("initial commit"),
+            "message: {}",
+            root_err.message
+        );
+
+        // Dirty tree is refused before any backup or move.
+        fs::write(repo.path.join("a.txt"), "dirty\n").unwrap();
+        let dirty_err = squash_commits(&runner, &repo.path, &second, "combined", None)
+            .await
+            .unwrap_err();
+        assert_eq!(dirty_err.code, "Dirty");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+        fs::write(repo.path.join("a.txt"), "a\n").unwrap();
+
+        // A commit reachable from a remote branch is refused.
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "refs/remotes/origin/main", &second],
+                10,
+            )
+            .await
+            .unwrap();
+        let pushed_err = squash_commits(&runner, &repo.path, &second, "combined", None)
+            .await
+            .unwrap_err();
+        assert!(
+            pushed_err.message.contains("already on the remote"),
+            "message: {}",
+            pushed_err.message
+        );
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "-d", "refs/remotes/origin/main"],
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "refusals must not leave backup refs"
+        );
+
+        // A merge commit in the range is refused.
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "side"], 10)
+            .await
+            .unwrap();
+        commit_test_file(&runner, &repo.path, "side.txt", "s\n", "side work").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-"], 10)
+            .await
+            .unwrap();
+        commit_test_file(&runner, &repo.path, "main.txt", "m\n", "main work").await;
+        runner
+            .run_write(
+                &repo.path,
+                &["merge", "--no-ff", "side", "-m", "merge side"],
+                10,
+            )
+            .await
+            .unwrap();
+        let merge_err = squash_commits(&runner, &repo.path, &second, "combined", None)
+            .await
+            .unwrap_err();
+        assert!(
+            merge_err.message.contains("merge commit"),
+            "message: {}",
+            merge_err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_squash_refuses_in_progress_operation() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        commit_test_file(&runner, &repo.path, "a.txt", "a\n", "first").await;
+        let second = commit_test_file(&runner, &repo.path, "b.txt", "b\n", "second").await;
+
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        fs::write(git_dir.join("MERGE_HEAD"), format!("{second}\n")).unwrap();
+        let err = squash_commits(&runner, &repo.path, &second, "combined", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "Conflict");
+        assert!(
+            err.message.contains("in progress"),
+            "message: {}",
+            err.message
+        );
+        let err = move_commit(&runner, &repo.path, &second, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "Conflict");
+    }
+
+    #[tokio::test]
+    async fn test_move_commit_up_and_down_swap_adjacent_history() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        commit_test_file(&runner, &repo.path, "a.txt", "a\n", "init").await;
+        let _a = commit_test_file(&runner, &repo.path, "b.txt", "b\n", "A").await;
+        let b = commit_test_file(&runner, &repo.path, "c.txt", "c\n", "B").await;
+        commit_test_file(&runner, &repo.path, "d.txt", "d\n", "C").await;
+        let old_head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        let old_tree = tree_sha(&runner, &repo.path, "HEAD").await;
+
+        // Move B up past C: newest-first becomes B, C, A, init.
+        move_commit(&runner, &repo.path, &b, MoveDirection::Up)
+            .await
+            .expect("move up should succeed");
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["B", "C", "A", "init"]
+        );
+        assert_eq!(
+            tree_sha(&runner, &repo.path, "HEAD").await,
+            old_tree,
+            "reordering must preserve the final tree"
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            "",
+            "working tree must stay clean after a reorder"
+        );
+        let backups = list_backups(&runner, &repo.path).await.unwrap();
+        let backup = backups
+            .iter()
+            .find(|b| b.kind == "reorder")
+            .expect("a reorder backup must be recorded");
+        restore_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["C", "B", "A", "init"]
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["rev-parse", "HEAD"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim()
+                .to_string(),
+            old_head
+        );
+
+        // Move B down past A: newest-first becomes C, A, B, init.
+        move_commit(&runner, &repo.path, &b, MoveDirection::Down)
+            .await
+            .expect("move down should succeed");
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["C", "A", "B", "init"]
+        );
+        assert_eq!(tree_sha(&runner, &repo.path, "HEAD").await, old_tree);
+        // Move the rewritten A up past C using its current SHA.
+        let a_now = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD~1"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        move_commit(&runner, &repo.path, &a_now, MoveDirection::Up)
+            .await
+            .expect("move up uses the rewritten SHA");
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["A", "C", "B", "init"]
+        );
+        assert_eq!(tree_sha(&runner, &repo.path, "HEAD").await, old_tree);
+    }
+
+    #[tokio::test]
+    async fn test_move_commit_refuses_boundaries_pushed_and_conflict() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let root = commit_test_file(&runner, &repo.path, "a.txt", "base\n", "init").await;
+        let a = commit_test_file(&runner, &repo.path, "a.txt", "A\n", "A").await;
+        let b = commit_test_file(&runner, &repo.path, "a.txt", "B\n", "B").await;
+
+        // Dirty tree refused, nothing changed.
+        fs::write(repo.path.join("untracked.txt"), "x\n").unwrap();
+        let dirty = move_commit(&runner, &repo.path, &b, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert_eq!(dirty.code, "Dirty");
+        fs::remove_file(repo.path.join("untracked.txt")).unwrap();
+
+        // HEAD cannot move up; the initial commit cannot move either way.
+        let head_up = move_commit(&runner, &repo.path, &b, MoveDirection::Up)
+            .await
+            .unwrap_err();
+        assert!(
+            head_up.message.contains("cannot move up"),
+            "{}",
+            head_up.message
+        );
+        let initial_down = move_commit(&runner, &repo.path, &root, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            initial_down.message.contains("initial commit"),
+            "{}",
+            initial_down.message
+        );
+        let initial_up = move_commit(&runner, &repo.path, &root, MoveDirection::Up)
+            .await
+            .unwrap_err();
+        assert!(
+            initial_up.message.contains("initial commit"),
+            "{}",
+            initial_up.message
+        );
+
+        // Pushed neighbor refuses the reorder.
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "refs/remotes/origin/main", &a],
+                10,
+            )
+            .await
+            .unwrap();
+        let pushed = move_commit(&runner, &repo.path, &b, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            pushed.message.contains("already on the remote"),
+            "{}",
+            pushed.message
+        );
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "-d", "refs/remotes/origin/main"],
+                10,
+            )
+            .await
+            .unwrap();
+
+        // Swapping A and B conflicts on a.txt; the original history is
+        // restored and no rebase or backup is left behind.
+        let conflict = move_commit(&runner, &repo.path, &a, MoveDirection::Up)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, "Conflict", "message: {}", conflict.message);
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["rev-parse", "HEAD"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim()
+                .to_string(),
+            b
+        );
+        assert_eq!(fs::read_to_string(repo.path.join("a.txt")).unwrap(), "B\n");
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            ""
+        );
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert!(operation_in_progress(&git_dir).is_none());
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "a conflicted reorder must clean up its backup ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_move_commit_refuses_merge_commit_and_history_off_branch() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        commit_test_file(&runner, &repo.path, "base.txt", "base\n", "init").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "side"], 10)
+            .await
+            .unwrap();
+        let side = commit_test_file(&runner, &repo.path, "side.txt", "s\n", "side").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-"], 10)
+            .await
+            .unwrap();
+        commit_test_file(&runner, &repo.path, "main.txt", "m\n", "main").await;
+        runner
+            .run_write(
+                &repo.path,
+                &["merge", "--no-ff", "side", "-m", "merge side"],
+                10,
+            )
+            .await
+            .unwrap();
+        let merge_sha = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        let merge_err = move_commit(&runner, &repo.path, &merge_sha, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            merge_err.message.contains("merge commit"),
+            "{}",
+            merge_err.message
+        );
+
+        // A commit only reachable through the second parent of a merge is not
+        // on the first-parent chain and cannot be reordered here.
+        let side_err = move_commit(&runner, &repo.path, &side, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            side_err.message.contains("first-parent"),
+            "{}",
+            side_err.message
         );
     }
 }

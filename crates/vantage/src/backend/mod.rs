@@ -772,6 +772,53 @@ impl Backend {
         Ok(())
     }
 
+    /// Squash every commit from HEAD back through `up_to` (inclusive) into one
+    /// commit with the given message. Returns the new commit's short SHA.
+    ///
+    /// The engine refuses dirty trees, in-progress operations, merge commits,
+    /// the initial commit, published commits and non-linear ranges.
+    pub fn squash_commits(
+        &self,
+        repo_id: &str,
+        up_to: &str,
+        summary: &str,
+        body: Option<&str>,
+    ) -> Result<String> {
+        let repo_path = self.known_path(repo_id)?;
+        let up_to = up_to.to_string();
+        let summary = summary.to_string();
+        let body = body
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let squashed = self.runtime.block_on(ops::squash_commits(
+            &self.runner,
+            &repo_path,
+            &up_to,
+            &summary,
+            body.as_deref(),
+        ))?;
+        Ok(squashed.short)
+    }
+
+    /// Move one local commit one place up (newer) or down (older) in the
+    /// current branch's linear history. Returns the new tip's short SHA.
+    ///
+    /// Runs a non-interactive `git rebase -i` sequence edit; conflicts abort
+    /// and restore the original history.
+    pub fn move_commit(&self, repo_id: &str, sha: &str, up: bool) -> Result<String> {
+        let repo_path = self.known_path(repo_id)?;
+        let direction = if up {
+            ops::MoveDirection::Up
+        } else {
+            ops::MoveDirection::Down
+        };
+        let moved =
+            self.runtime
+                .block_on(ops::move_commit(&self.runner, &repo_path, sha, direction))?;
+        Ok(moved.short)
+    }
+
     /// Stage or unstage every path in one repository, in a single git call.
     ///
     /// "Select all" goes through this instead of looping over

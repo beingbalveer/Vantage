@@ -50,6 +50,10 @@ pub async fn list_backups(
                     "amend"
                 } else if r_ref.contains("undo") {
                     "undo"
+                } else if r_ref.contains("squash") {
+                    "squash"
+                } else if r_ref.contains("reorder") {
+                    "reorder"
                 } else {
                     "backup"
                 };
@@ -130,10 +134,14 @@ pub async fn restore_backup(
                         .await;
                 }
             }
-        } else if record.kind == "amend" || record.kind == "undo" {
-            // Put HEAD back on the pre-amend / pre-undo commit. The rewritten
-            // (amend) or removed (undo) commit's changes are contained in this
-            // commit, so a hard reset restores the exact prior state.
+        } else if record.kind == "amend"
+            || record.kind == "undo"
+            || record.kind == "squash"
+            || record.kind == "reorder"
+        {
+            // Put HEAD back on the pre-rewrite commit. The squashed/reordered
+            // commits' changes are contained in that commit, so a hard reset
+            // restores the exact prior state.
             if let Some(ref head) = record.head_sha {
                 let out = runner
                     .run_write(repo_path, &["reset", "--hard", head], 30)
@@ -207,6 +215,8 @@ pub async fn restore_backup(
     } else if backup_ref.contains("reset")
         || backup_ref.contains("amend")
         || backup_ref.contains("undo")
+        || backup_ref.contains("squash")
+        || backup_ref.contains("reorder")
     {
         let out = runner
             .run_write(repo_path, &["reset", "--hard", backup_ref], 30)

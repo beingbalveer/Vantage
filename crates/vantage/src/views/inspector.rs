@@ -1730,6 +1730,8 @@ impl VantageApp {
             let menu_subject = commit.message.clone();
             let menu_body = commit.body.clone();
             let can_amend = index == 0 && repo.commit_is_local_only(commit);
+            let (can_squash, can_move_up, can_move_down) =
+                crate::app::commit_menu_flags(repo, index);
             list = list.child(
                 div()
                     .id(gpui::SharedString::from(format!("commit-{}", commit.sha)))
@@ -1749,6 +1751,9 @@ impl VantageApp {
                                 &menu_subject,
                                 &menu_body,
                                 can_amend,
+                                can_squash,
+                                can_move_up,
+                                can_move_down,
                                 f32::from(event.position.x),
                                 f32::from(event.position.y),
                                 cx,

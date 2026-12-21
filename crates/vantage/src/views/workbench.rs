@@ -1895,6 +1895,13 @@ impl VantageApp {
                     .recent_commits
                     .first()
                     .is_some_and(|first| first.full_sha == commit.full_sha);
+            let global_index = repo
+                .recent_commits
+                .iter()
+                .position(|entry| entry.full_sha == commit.full_sha)
+                .unwrap_or(index);
+            let (can_squash, can_move_up, can_move_down) =
+                crate::app::commit_menu_flags(repo, global_index);
             let avatar = crate::ui::avatar(
                 &theme,
                 &commit.author,
@@ -1926,6 +1933,9 @@ impl VantageApp {
                             &menu_subject,
                             &menu_body,
                             is_tip,
+                            can_squash,
+                            can_move_up,
+                            can_move_down,
                             f32::from(event.position.x),
                             f32::from(event.position.y),
                             cx,
