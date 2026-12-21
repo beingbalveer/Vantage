@@ -8063,17 +8063,17 @@ pub(crate) fn commit_menu_flags(repo: &Repository, index: usize) -> (bool, bool,
     let Some(commit) = repo.recent_commits.get(index) else {
         return (false, false, false);
     };
-    let can_squash = index > 0
-        && commit.has_parent
-        && !repo.recent_commits[..=index]
+    let no_merge_upto = |end: usize| {
+        !repo
+            .recent_commits
             .iter()
-            .any(|entry| entry.is_merge);
-    let can_move_up = index > 0
-        && commit.has_parent
-        && !commit.is_merge
-        && !repo.recent_commits[index - 1].is_merge;
+            .take(end + 1)
+            .any(|entry| entry.is_merge)
+    };
+    let can_squash = index > 0 && commit.has_parent && no_merge_upto(index);
+    let can_move_up = index > 0 && commit.has_parent && no_merge_upto(index);
     let can_move_down = commit.has_parent
-        && !commit.is_merge
+        && no_merge_upto(index)
         && repo
             .recent_commits
             .get(index + 1)
@@ -8111,6 +8111,17 @@ fn move_refusal(repo: &Repository, index: usize, up: bool) -> Option<String> {
                 neighbor.sha
             ));
         }
+        if let Some(merge) = repo
+            .recent_commits
+            .iter()
+            .take(index + 1)
+            .find(|entry| entry.is_merge)
+        {
+            return Some(format!(
+                "Cannot reorder commits while merge commit {} is in the rewritten history.",
+                merge.sha
+            ));
+        }
         for involved in [commit, neighbor] {
             if commit_pushed(repo, involved) {
                 return Some(format!(
@@ -8124,6 +8135,22 @@ fn move_refusal(repo: &Repository, index: usize, up: bool) -> Option<String> {
     } else {
         if !commit.has_parent {
             return Some("The initial commit cannot be moved down.".to_string());
+        }
+        let rewrite_end = if repo.recent_commits.get(index + 1).is_some() {
+            index + 1
+        } else {
+            index
+        };
+        if let Some(merge) = repo
+            .recent_commits
+            .iter()
+            .take(rewrite_end + 1)
+            .find(|entry| entry.is_merge)
+        {
+            return Some(format!(
+                "Cannot reorder commits while merge commit {} is in the rewritten history.",
+                merge.sha
+            ));
         }
         if let Some(neighbor) = repo.recent_commits.get(index + 1) {
             if neighbor.is_merge {
@@ -10582,11 +10609,11 @@ mod tests {
         // the engine refuses the root commit itself.
         assert_eq!(commit_menu_flags(&repo, 2), (true, true, true));
 
-        // A merge in the range hides squash and blocks moving past it.
+        // A merge in the rewritten range hides every reorder/squash action.
         repo.recent_commits[1].is_merge = true;
         assert_eq!(commit_menu_flags(&repo, 0), (false, false, false));
         assert_eq!(commit_menu_flags(&repo, 1), (false, false, false));
-        assert_eq!(commit_menu_flags(&repo, 2), (false, false, true));
+        assert_eq!(commit_menu_flags(&repo, 2), (false, false, false));
 
         // The root commit has no parent, so it offers no rewrite actions.
         repo.recent_commits[1].is_merge = false;
@@ -10682,6 +10709,11 @@ mod tests {
             .unwrap()
             .contains("merge commit"));
         repo.recent_commits[0].is_merge = false;
+        repo.recent_commits[1].is_merge = true;
+        assert!(move_refusal(&repo, 2, false)
+            .unwrap()
+            .contains("merge commit"));
+        repo.recent_commits[1].is_merge = false;
 
         repo.uncommitted_files.push(ChangedFile {
             path: "src/lib.rs".to_string(),

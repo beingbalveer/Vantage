@@ -5187,6 +5187,7 @@ mod tests {
             .await
             .unwrap();
         commit_test_file(&runner, &repo.path, "main.txt", "m\n", "main").await;
+        let main_tip = commit_test_file(&runner, &repo.path, "main2.txt", "m2\n", "main 2").await;
         runner
             .run_write(
                 &repo.path,
@@ -5220,6 +5221,39 @@ mod tests {
             side_err.message.contains("first-parent"),
             "{}",
             side_err.message
+        );
+
+        // Reordering a commit below a merge would replay the merge through a
+        // linear rebase, which flattens it; refuse and leave history intact.
+        let below_merge_err = move_commit(&runner, &repo.path, &main_tip, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            below_merge_err.message.contains("merge commit"),
+            "{}",
+            below_merge_err.message
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["rev-parse", "HEAD"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            merge_sha
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            ""
+        );
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "a refused reorder must not leave a backup ref"
         );
     }
 }

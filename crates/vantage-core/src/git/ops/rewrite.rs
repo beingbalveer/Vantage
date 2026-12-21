@@ -437,6 +437,28 @@ pub async fn move_commit(
     require_not_pushed(runner, repo_path, &older, "Reordering").await?;
     require_not_pushed(runner, repo_path, &newer, "Reordering").await?;
 
+    // The interactive rebase replays every commit from `base` to HEAD, not
+    // just the swapped pair. Default rebase flattens merge commits in that
+    // range, so refuse any merge above the pair instead of dropping it.
+    let range = format!("{base}..{old_head}");
+    let merges = runner
+        .run_read(repo_path, &["rev-list", "--min-parents=2", &range])
+        .await?;
+    if !merges.success() {
+        return Err(AppError::other(merges.stderr.trim().to_string()));
+    }
+    if let Some(merge_sha) = merges
+        .stdout_string()
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    {
+        return Err(AppError::other(format!(
+            "Cannot reorder commits while merge commit {} is in the rewritten history.",
+            short_sha(merge_sha)
+        )));
+    }
+
     let git_dir = get_real_git_dir(runner, repo_path).await?;
     let script_path = git_dir.join(format!(
         "vantage-reorder-{}.sh",
@@ -468,7 +490,21 @@ pub async fn move_commit(
         ("VANTAGE_SWAP_B", newer.as_str()),
     ];
     let rebase = runner
-        .run_env(Some(repo_path), &["rebase", "-i", &base], 120, true, &envs)
+        .run_env(
+            Some(repo_path),
+            &[
+                "-c",
+                "rebase.autoSquash=false",
+                "-c",
+                "rebase.updateRefs=false",
+                "rebase",
+                "-i",
+                &base,
+            ],
+            120,
+            true,
+            &envs,
+        )
         .await;
     let _ = fs::remove_file(&script_path);
 
