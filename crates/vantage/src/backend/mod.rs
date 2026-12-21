@@ -810,40 +810,85 @@ impl Backend {
         })
     }
 
-    /// Commit `paths` with `summary` as the message, using the repository's own
-    /// git identity.
+    /// Commit with the composer's extras: co-authors, trailer lines
+    /// (`Signed-off-by` and friends) and the empty-commit opt-in.
     ///
-    /// Returns the short SHA so the UI can name the commit it just created. The
-    /// engine does the staging, identity validation and conflict checks; this
-    /// adapter only moves the call off the UI thread.
-    pub fn commit(
+    /// Returns the short SHA so the UI can name the commit it just created.
+    /// The engine does the staging, identity validation and conflict checks;
+    /// this adapter only moves the call off the UI thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_extended(
         &self,
         repo_id: &str,
         paths: &[String],
         summary: &str,
         body: Option<&str>,
+        co_authors: &[String],
+        trailers: &[String],
+        allow_empty: bool,
     ) -> Result<String> {
         let repo_path = self.known_path(repo_id)?;
         let summary = summary.to_string();
         let body = body.map(str::to_string);
         let paths = paths.to_vec();
+        let co_authors = co_authors.to_vec();
+        let extras = ops::CommitExtras {
+            trailers: trailers.to_vec(),
+            allow_empty,
+        };
         let committed = self.runtime.block_on(async {
             // Assert the index from the caller's list before committing. Each
             // tick stage runs as its own git process, so one can still be in
             // flight when the commit starts; without this the engine would see
             // that path as unselected and silently leave it behind.
-            ops::stage_paths(&self.runner, &repo_path, &paths).await?;
-            ops::commit(
+            if !paths.is_empty() {
+                ops::stage_paths(&self.runner, &repo_path, &paths).await?;
+            }
+            ops::commit_with_extras(
                 &self.runner,
                 &repo_path,
                 &paths,
                 &summary,
                 body.as_deref(),
-                &[],
+                &co_authors,
+                None,
+                &extras,
             )
             .await
         })?;
         Ok(committed.short)
+    }
+
+    /// Effective Git identity for one repository, with the config layer each
+    /// value came from (repo, global, system or unset).
+    pub fn identity(&self, repo_id: &str) -> Result<vantage_core::git::identity::GitIdentity> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(vantage_core::git::identity::read_identity(
+                &self.runner,
+                Some(&repo_path),
+            ))?)
+    }
+
+    /// Set (or clear, with `None`) the repository-local `user.name` and
+    /// `user.email`. The global identity is never touched.
+    pub fn set_repo_identity(
+        &self,
+        repo_id: &str,
+        name: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(vantage_core::git::identity::write_identity(
+                &self.runner,
+                Some(&repo_path),
+                vantage_core::git::identity::IdentityScope::Repo,
+                name,
+                email,
+            ))?;
+        Ok(())
     }
 
     /// Stage or unstage one file, addressed by its repository-relative path.

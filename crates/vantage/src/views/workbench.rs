@@ -1112,7 +1112,8 @@ impl VantageApp {
         let committing = matches!(running, Some(RepoOp::Commit) | Some(RepoOp::Amend));
         let message_ready = !self.composer().message.value.trim().is_empty();
         let amending = self.composer().amending;
-        let can_commit = !busy && message_ready && (amending || staged > 0);
+        let allow_empty = self.composer().allow_empty;
+        let can_commit = !busy && message_ready && (amending || staged > 0 || allow_empty);
         let dirty = !repo.uncommitted_files.is_empty();
 
         let label = if committing {
@@ -1131,7 +1132,11 @@ impl VantageApp {
                 format!("Amend {staged} staged files")
             }
         } else if staged == 0 {
-            "Commit".to_string()
+            if allow_empty {
+                "Commit (empty)".to_string()
+            } else {
+                "Commit".to_string()
+            }
         } else if staged == 1 {
             "Commit 1 staged file".to_string()
         } else {
@@ -1300,6 +1305,7 @@ impl VantageApp {
             })
             .child(div().w_full().child(summary_field))
             .child(div().w_full().child(body_field))
+            .child(self.render_commit_extras(repo, window, cx))
             .child(
                 div()
                     .flex()
