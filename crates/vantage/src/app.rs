@@ -3829,19 +3829,21 @@ impl VantageApp {
                     return;
                 };
                 let repo_for_cleanup = repo_id.clone();
-                let squash = self
-                    .pending_squash_merges
-                    .get(&repo_id)
-                    .map(|pending| pending.message.clone());
-                let (label, op): (String, BranchAction) = match squash {
-                    Some(_) => (
+                // An actual merge/rebase/cherry-pick/revert owns the tree; the
+                // squash bookkeeping is only consulted when none is running,
+                // matching the banner's precedence.
+                let squash =
+                    repo.operation.is_none() && self.pending_squash_merges.contains_key(&repo_id);
+                let (label, op): (String, BranchAction) = if squash {
+                    (
                         "Aborted the squash merge".to_string(),
                         Box::new(move |backend, id| backend.squash_merge_abort(id)),
-                    ),
-                    None => (
+                    )
+                } else {
+                    (
                         "Aborted the operation".to_string(),
                         Box::new(move |backend, id| backend.abort_operation(id)),
-                    ),
+                    )
                 };
                 self.run_repo_op(
                     &repo,
@@ -4299,7 +4301,9 @@ impl VantageApp {
         let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
             return;
         };
-        let squash = self.pending_squash_merges.contains_key(repo_id);
+        // The banner shows an in-progress operation first, so Abort must name
+        // and act on the same one; a paused squash merge comes second.
+        let squash = repo.operation.is_none() && self.pending_squash_merges.contains_key(repo_id);
         let what = if squash {
             "squash merge".to_string()
         } else {
@@ -4333,23 +4337,27 @@ impl VantageApp {
             return;
         };
 
-        if let Some(pending) = self.pending_squash_merges.get(repo_id).cloned() {
-            let message = pending.message.clone();
-            let repo_for_cleanup = repo_id.to_string();
-            self.run_repo_op(
-                &repo,
-                cx,
-                RepoOp::Operation,
-                RepoOpReport::new(
-                    "Created the squash commit".to_string(),
-                    "Could not continue the squash merge".to_string(),
-                )
-                .on_success(move |app, ()| {
-                    app.pending_squash_merges.remove(&repo_for_cleanup);
-                }),
-                move |backend, id| backend.squash_merge_continue(id, &message),
-            );
-            return;
+        // The banner shows an in-progress operation first, so Continue must
+        // finish that one before touching a squash merge's bookkeeping.
+        if repo.operation.is_none() {
+            if let Some(pending) = self.pending_squash_merges.get(repo_id).cloned() {
+                let message = pending.message.clone();
+                let repo_for_cleanup = repo_id.to_string();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Operation,
+                    RepoOpReport::new(
+                        "Created the squash commit".to_string(),
+                        "Could not continue the squash merge".to_string(),
+                    )
+                    .on_success(move |app, ()| {
+                        app.pending_squash_merges.remove(&repo_for_cleanup);
+                    }),
+                    move |backend, id| backend.squash_merge_continue(id, &message),
+                );
+                return;
+            }
         }
 
         let rebasing = repo.operation == Some(OperationKind::Rebase);
@@ -9198,6 +9206,38 @@ mod tests {
                 assert!(
                     toast.contains("operation in progress"),
                     "expected an explanation, got {toast:?}"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn abort_names_the_operation_in_progress_before_a_paused_squash_merge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut repo = repo_named("repo-1", "alpha");
+                repo.operation = Some(OperationKind::Rebase);
+                app.repos = vec![repo];
+                app.pending_squash_merges.insert(
+                    "repo-1".to_string(),
+                    PendingSquashMerge {
+                        repo_id: "repo-1".to_string(),
+                        branch: "feature".to_string(),
+                        message: "Squash merge feature into main".to_string(),
+                    },
+                );
+
+                app.ask_abort_operation("repo-1", cx);
+
+                let prompt = app.confirm.clone().expect("abort asks for confirmation");
+                assert_eq!(
+                    prompt.title, "Abort the rebase?",
+                    "the running operation owns the tree, not the squash bookkeeping"
                 );
             });
         });
