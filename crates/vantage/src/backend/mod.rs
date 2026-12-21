@@ -257,14 +257,24 @@ impl Backend {
     /// a symlink or a subdirectory resolves to the repository it belongs to.
     pub fn known_repo_id(&self, path: &Path) -> Option<String> {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.state()
+        let known: Vec<(PathBuf, String)> = self
+            .state()
             .repos
             .iter()
-            .find(|repo| {
+            .map(|repo| {
                 let stored = Path::new(&repo.path);
-                std::fs::canonicalize(stored).unwrap_or_else(|_| stored.to_path_buf()) == canon
+                let real = std::fs::canonicalize(stored).unwrap_or_else(|_| stored.to_path_buf());
+                (real, repo.id.clone())
             })
-            .map(|repo| repo.id.clone())
+            .collect();
+        // The path itself wins, then the closest folder containing it, so a
+        // path inside a repository opens that repository.
+        canon.ancestors().find_map(|candidate| {
+            known
+                .iter()
+                .find(|(real, _)| real == candidate)
+                .map(|(_, id)| id.clone())
+        })
     }
 
     /// Set or clear a repository's display alias. The folder on disk is never
@@ -1562,6 +1572,41 @@ mod tests {
             error.to_string().contains("save the workspace state"),
             "{error:#}"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn known_repo_id_resolves_a_subdirectory_to_its_repository() {
+        let dir = temp_state_dir("known_repo");
+        let repo = dir.join("alpha");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let path = dir.join("state.json");
+        let state = PersistedState {
+            repos: vec![RepoEntry {
+                id: "repo-1".to_string(),
+                path: repo.to_string_lossy().to_string(),
+                name: "alpha".to_string(),
+                alias: None,
+                branch: None,
+                pinned: false,
+                order: 1,
+                marker: None,
+                notes: Vec::new(),
+                last_opened_at: None,
+            }],
+            ..PersistedState::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+        let backend = Backend::with_state_path(path).unwrap();
+
+        assert_eq!(backend.known_repo_id(&repo).as_deref(), Some("repo-1"));
+        assert_eq!(
+            backend.known_repo_id(&repo.join("src")).as_deref(),
+            Some("repo-1"),
+            "a folder inside a repository opens that repository"
+        );
+        assert_eq!(backend.known_repo_id(&dir), None);
 
         std::fs::remove_dir_all(&dir).ok();
     }
