@@ -670,8 +670,11 @@ pub async fn commit_with_extras(
     // commit. `--allow-empty` is deliberately not combined with the pathspec
     // flows below; the composer only offers it when nothing is selected.
     if extras.allow_empty && paths.is_empty() {
+        // `--only` with no pathspec keeps any pre-staged index entries out of
+        // the commit, so "empty" really records only the message and leaves
+        // the index (and working tree) untouched.
         let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
-        commit_args.extend_from_slice(&["commit", "--allow-empty", "-m", summary]);
+        commit_args.extend_from_slice(&["commit", "--allow-empty", "--only", "-m", summary]);
         let body_str;
         if let Some(b) = body {
             if !b.trim().is_empty() {
@@ -3335,6 +3338,14 @@ mod tests {
         let refused = commit(&runner, &repo.path, &[], "empty commit", None, &[]).await;
         assert!(refused.is_err(), "an empty commit needs an explicit opt-in");
 
+        // A pre-staged file that was not selected must stay out of the empty
+        // commit and remain staged for the next real commit.
+        fs::write(repo.path.join("other.txt"), "staged\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "other.txt"], 10)
+            .await
+            .unwrap();
+
         let extras = CommitExtras {
             allow_empty: true,
             ..CommitExtras::default()
@@ -3359,6 +3370,25 @@ mod tests {
             .unwrap()
             .stdout_string();
         assert_eq!(count.trim(), "2");
+
+        let committed_files = runner
+            .run_read(&repo.path, &["show", "--name-only", "--format=", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(
+            committed_files.trim().is_empty(),
+            "empty commit must not include pre-staged files: {committed_files}"
+        );
+        let status = runner
+            .run_read(&repo.path, &["status", "--porcelain"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(
+            status.contains("A  other.txt"),
+            "pre-staged file must stay staged: {status}"
+        );
     }
 
     #[tokio::test]
