@@ -43,7 +43,7 @@ pub struct RepoDetails {
     pub author: Option<CommitIdentity>,
     pub branches: Vec<BranchInfo>,
     pub recent_commits: Vec<CommitEntry>,
-    /// Every local tag, newest ref order as `for-each-ref` returns them.
+    /// Every local tag, in the ref order `for-each-ref` returns them.
     pub tags: Vec<vantage_core::git::refs::TagInfo>,
     /// Commits on HEAD that no remote has; drives the local-only marker.
     pub local_only_commits: HashSet<String>,
