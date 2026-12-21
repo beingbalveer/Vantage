@@ -10,20 +10,23 @@
 //! surfaces always agree about staging, previews and details.
 
 use gpui::{
-    div, point, prelude::*, px, AnyElement, BoxShadow, ClipboardItem, Context, Div, IntoElement,
-    MouseButton, Rgba, SharedString, Stateful, Styled, Window,
+    div, point, prelude::*, px, AnyElement, BoxShadow, ClipboardItem, Context, Div, FontWeight,
+    IntoElement, MouseButton, Rgba, SharedString, Stateful, Styled, StyledText, TextRun, Window,
 };
 
 use crate::app::{DetailsState, FieldId, InspectorTab, RepoOp, VantageApp};
 use crate::model::{
-    file_status_code, BranchInfo, ChangedFile, CommitEntry, FileChangeStatus, NavSection,
-    PreviewKind, PreviewLine, Repository,
+    file_status_code, BranchInfo, ChangedFile, CommitEntry, DiffContext, FileChangeStatus,
+    NavSection, PreviewKind, PreviewLine, Repository,
 };
 use crate::theme::{
     alpha, scaled_px, RepoglanceTokens, StatusPair, TextArea, Theme, REPOGLANCE_FONT_MONO,
     REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{icon, label_tooltip, spinner, FieldVariant, IconSize, Txt};
+use crate::views::diff_search::{
+    file_matches_filter, find_diff_matches, highlight_runs, DiffMatch, Highlight,
+};
 use crate::views::inspector::is_image_path;
 
 // ---- design tokens -------------------------------------------------------
@@ -741,7 +744,7 @@ impl VantageApp {
             .min_h(px(0.0))
             .min_w(px(0.0))
             .child(self.render_file_column(repo, window, cx))
-            .child(self.render_diff_panel(repo, cx))
+            .child(self.render_diff_panel(repo, window, cx))
     }
 
     /// Left column: the staged/unstaged file index over the commit composer.
@@ -758,7 +761,67 @@ impl VantageApp {
         let viewport = f32::from(window.viewport_size().width);
         let column_width = (viewport * 0.4).clamp(260.0, CHANGES_COLUMN_WIDTH);
 
+        let filter = self.changes_filter.value.trim().to_string();
+        let filter_focused = self.field_focus(FieldId::ChangesFilter).is_focused(window);
+        let filter_field = composer_field_style(
+            self.text_field(
+                FieldId::ChangesFilter,
+                "Filter files",
+                FieldVariant::Search,
+                window,
+                cx,
+            ),
+            filter_focused,
+            t,
+        );
+        let filter_bar = div()
+            .debug_selector(|| "changes-filter-field".to_string())
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .pt(px(10.0))
+            .pb(px(2.0))
+            .child(filter_field)
+            .when(!filter.is_empty(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "changes-filter-clear".to_string())
+                        .id("changes-filter-clear")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .flex_shrink_0()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.surface_subtle))
+                        .tooltip(label_tooltip(self.theme, "Clear filter"))
+                        .child(icon("x", IconSize::Xs, t.text_secondary))
+                        .on_click(cx.listener(|this, _e, _w, cx| this.clear_changes_filter(cx))),
+                )
+            });
+
+        let matching = repo
+            .uncommitted_files
+            .iter()
+            .filter(|file| file_matches_filter(file, &filter))
+            .count();
+
         let mut list = div().flex().flex_col().w_full();
+        if !filter.is_empty() && matching == 0 {
+            list = list.child(
+                div()
+                    .debug_selector(|| "changes-filter-empty".to_string())
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .text_size(px(TEXT_12_5))
+                    .font_weight(W_MEDIUM)
+                    .text_color(t.text_placeholder)
+                    .child("No files match"),
+            );
+        }
         if total == 0 {
             list = list.child(
                 div()
@@ -821,6 +884,7 @@ impl VantageApp {
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.border_default)
+            .child(filter_bar)
             .child(
                 div()
                     .flex_1()
@@ -842,12 +906,19 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.repoglance;
+        let filter = self.changes_filter.value.clone();
         let files: Vec<ChangedFile> = repo
             .uncommitted_files
             .iter()
             .filter(|file| file.staged == staged)
+            .filter(|file| file_matches_filter(file, &filter))
             .cloned()
             .collect();
+        if !filter.trim().is_empty() && files.is_empty() {
+            // A filtered-out group shows nothing at all; the column already
+            // says "No files match" when both groups are empty.
+            return div();
+        }
         let count = files.len();
         let all_staged = !repo.uncommitted_files.is_empty()
             && repo.uncommitted_files.iter().all(|file| file.staged);
@@ -991,6 +1062,8 @@ impl VantageApp {
             .on_click(cx.listener(move |this, _e, _w, cx| {
                 if this.expanded_file.as_deref() != Some(select_path.as_str()) {
                     this.expanded_file = Some(select_path.clone());
+                    this.diff_search_current = 0;
+                    this.diff_scroll.set_offset(point(px(0.0), px(0.0)));
                     this.request_file_preview(preview_repo.clone(), &preview_file, cx);
                 }
                 cx.notify();
@@ -1313,7 +1386,12 @@ impl VantageApp {
 
     // ---- diff canvas -----------------------------------------------------
 
-    fn render_diff_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
+    fn render_diff_panel(
+        &mut self,
+        repo: &Repository,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let t = theme.repoglance;
         let selected = self.expanded_file.as_deref().and_then(|path| {
@@ -1506,6 +1584,7 @@ impl VantageApp {
             .min_h(px(0.0))
             .bg(t.canvas)
             .child(toolbar)
+            .child(self.render_diff_controls(&file, window, cx))
             .child(
                 div()
                     .flex_1()
@@ -1513,6 +1592,7 @@ impl VantageApp {
                     .id("workbench-diff-scroll")
                     .overflow_y_scroll()
                     .overflow_x_scroll()
+                    .track_scroll(&self.diff_scroll)
                     .pt(px(16.0))
                     .px(px(20.0))
                     .pb(px(28.0))
@@ -1532,6 +1612,117 @@ impl VantageApp {
                     ),
             )
             .into_any_element()
+    }
+
+    /// Slim second toolbar under the file toolbar: whitespace and context
+    /// toggles, then the in-diff search with its count and step buttons.
+    fn render_diff_controls(
+        &mut self,
+        file: &ChangedFile,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let options = self.diff_options();
+
+        let whitespace = diff_chip(
+            t,
+            "diff-whitespace-toggle",
+            "Whitespace",
+            options.ignore_whitespace,
+        )
+        .tooltip(label_tooltip(theme, "Ignore whitespace-only changes (-w)"))
+        .on_click(cx.listener(|this, _e, _w, cx| this.toggle_diff_ignore_whitespace(cx)));
+
+        let mut context_chips = div().flex().items_center().gap(px(2.0));
+        for context in DiffContext::ALL {
+            let chip = diff_chip(
+                t,
+                context_debug_id(context),
+                context.label(),
+                options.context == context,
+            )
+            .tooltip(label_tooltip(theme, context_tooltip(context)))
+            .on_click(cx.listener(move |this, _e, _w, cx| this.set_diff_context(context, cx)));
+            context_chips = context_chips.child(chip);
+        }
+
+        let mut bar = div()
+            .debug_selector(|| "diff-controls".to_string())
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .h(px(40.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .bg(t.toolbar)
+            .border_b_1()
+            .border_color(t.border_default)
+            .child(whitespace)
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .bg(t.border_subtle),
+            )
+            .child(context_chips);
+
+        // A binary file has no lines to find; its picture is the whole diff.
+        if !is_image_path(&file.path) {
+            let matches = self.diff_matches();
+            let current = self.diff_search_current;
+            let query = self.diff_search.value.clone();
+            let count = if query.trim().is_empty() {
+                String::new()
+            } else if matches.is_empty() {
+                "No matches".to_string()
+            } else {
+                let shown = if current < matches.len() { current } else { 0 };
+                format!("{}/{}", shown + 1, matches.len())
+            };
+
+            let search_focused = self.field_focus(FieldId::DiffSearch).is_focused(window);
+            let search = composer_field_style(
+                self.text_field(
+                    FieldId::DiffSearch,
+                    "Find in diff",
+                    FieldVariant::Search,
+                    window,
+                    cx,
+                ),
+                search_focused,
+                t,
+            )
+            .w(px(220.0))
+            .flex_shrink_0();
+            let prev = diff_step_button(&theme, "chevron-up", "diff-search-prev", "Previous match")
+                .on_click(cx.listener(|this, _e, _w, cx| this.step_diff_search(false, cx)));
+            let next = diff_step_button(&theme, "chevron-down", "diff-search-next", "Next match")
+                .on_click(cx.listener(|this, _e, _w, cx| this.step_diff_search(true, cx)));
+
+            bar = bar
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .debug_selector(|| "diff-search-field".to_string())
+                        .child(search),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "diff-search-count".to_string())
+                        .min_w(px(64.0))
+                        .text_size(px(TEXT_11))
+                        .font_weight(W_MEDIUM)
+                        .text_color(t.text_muted)
+                        .child(count),
+                )
+                .child(prev)
+                .child(next);
+        }
+
+        bar
     }
 
     /// The no-file-selected state: the design's clean card, or a quieter
@@ -1642,6 +1833,13 @@ impl VantageApp {
             .into_any_element()
     }
 
+    /// Matches of the current query in `lines`, plus the active one.
+    fn diff_search_marks(&self, lines: &[PreviewLine]) -> (Vec<DiffMatch>, Option<DiffMatch>) {
+        let matches = find_diff_matches(lines, &self.diff_search.value);
+        let active = matches.get(self.diff_search_current).copied();
+        (matches, active)
+    }
+
     /// The patch body, from the on-demand preview when it has landed and from
     /// the scan's own preview otherwise. Image files get the picture itself.
     fn render_preview_body(
@@ -1693,9 +1891,17 @@ impl VantageApp {
                 return preview_notice(&theme, "Preview unavailable.");
             }
             if preview.lines.is_empty() {
-                return preview_notice(&theme, "No textual changes.");
+                return preview_notice(
+                    &theme,
+                    if self.settings.diff_ignore_whitespace {
+                        "No changes after ignoring whitespace."
+                    } else {
+                        "No textual changes."
+                    },
+                );
             }
-            let mut body = diff_lines(&theme, &preview.lines);
+            let (matches, active) = self.diff_search_marks(&preview.lines);
+            let mut body = diff_lines(&theme, &preview.lines, &matches, active);
             if preview.truncated {
                 body = body.child(preview_truncated_notice(&theme));
             }
@@ -1737,7 +1943,8 @@ impl VantageApp {
             );
         }
 
-        let mut body = diff_lines(&theme, &file.diff_preview);
+        let (matches, active) = self.diff_search_marks(&file.diff_preview);
+        let mut body = diff_lines(&theme, &file.diff_preview, &matches, active);
         if file.preview_truncated {
             body = body.child(preview_truncated_notice(&theme));
         }
@@ -2449,6 +2656,87 @@ fn keycap(label: &'static str, t: RepoglanceTokens) -> Div {
         .child(label)
 }
 
+/// Small toggle chip in the diff controls bar.
+fn diff_chip(
+    t: RepoglanceTokens,
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .debug_selector(move || id.to_string())
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(SEGMENT_RADIUS))
+        .border_1()
+        .border_color(if active {
+            t.accent_primary
+        } else {
+            t.border_default
+        })
+        .bg(if active { t.tab_active_bg } else { t.tile })
+        .cursor_pointer()
+        .scaled_fam(
+            REPOGLANCE_FONT_SANS,
+            TEXT_11_5,
+            px(16.0),
+            TextArea::Interface,
+        )
+        .medium()
+        .fg(if active {
+            t.tab_active_fg
+        } else {
+            t.text_secondary
+        })
+        .hover(move |s| s.bg(t.surface_subtle).fg(t.text_primary))
+        .child(label)
+}
+
+/// Previous/next match button beside the diff search field.
+fn diff_step_button(
+    theme: &Theme,
+    name: &'static str,
+    debug: &'static str,
+    label: &'static str,
+) -> Stateful<Div> {
+    let theme = *theme;
+    let t = theme.repoglance;
+    div()
+        .debug_selector(move || debug.to_string())
+        .id(debug)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex_shrink_0()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.surface_subtle))
+        .tooltip(label_tooltip(theme, label))
+        .child(icon(name, IconSize::Xs, t.text_secondary))
+}
+
+fn context_debug_id(context: DiffContext) -> &'static str {
+    match context {
+        DiffContext::Standard => "diff-context-3",
+        DiffContext::Expanded => "diff-context-10",
+        DiffContext::WholeFile => "diff-context-all",
+    }
+}
+
+fn context_tooltip(context: DiffContext) -> &'static str {
+    match context {
+        DiffContext::Standard => "Show 3 unchanged lines around each change",
+        DiffContext::Expanded => "Show 10 unchanged lines around each change",
+        DiffContext::WholeFile => "Show the whole file around each change",
+    }
+}
+
 /// Chrome for the composer's text fields: a bordered input on the composer
 /// surface, a stronger border on hover and the review's blue focus ring.
 fn composer_field_style(field: Stateful<Div>, focused: bool, t: RepoglanceTokens) -> Stateful<Div> {
@@ -2572,7 +2860,12 @@ fn preview_truncated_notice(theme: &Theme) -> Div {
 }
 
 /// Unified diff body: hunk headers plus lines with dual gutters.
-fn diff_lines(theme: &Theme, lines: &[PreviewLine]) -> Div {
+fn diff_lines(
+    theme: &Theme,
+    lines: &[PreviewLine],
+    matches: &[DiffMatch],
+    active: Option<DiffMatch>,
+) -> Div {
     let t = theme.repoglance;
     let mut body = div()
         .flex()
@@ -2581,13 +2874,23 @@ fn diff_lines(theme: &Theme, lines: &[PreviewLine]) -> Div {
         .min_w(px(0.0))
         .fg(t.text_primary)
         .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(22.0), TextArea::Code);
-    for line in lines {
-        body = body.child(diff_line(theme, line));
+    for (index, line) in lines.iter().enumerate() {
+        let line_matches: Vec<DiffMatch> = matches
+            .iter()
+            .filter(|found| found.line == index)
+            .copied()
+            .collect();
+        body = body.child(diff_line(theme, line, &line_matches, active));
     }
     body
 }
 
-fn diff_line(theme: &Theme, line: &PreviewLine) -> Div {
+fn diff_line(
+    theme: &Theme,
+    line: &PreviewLine,
+    matches: &[DiffMatch],
+    active: Option<DiffMatch>,
+) -> Div {
     let t = theme.repoglance;
     if line.kind == PreviewKind::Hunk {
         let (head, context) = split_hunk(&line.text);
@@ -2658,9 +2961,42 @@ fn diff_line(theme: &Theme, line: &PreviewLine) -> Div {
                 .min_w(px(0.0))
                 .pr(px(28.0))
                 .fg(t.text_primary)
-                .child(line.text.clone()),
+                .child(highlighted_text(theme, &line.text, matches, active)),
         );
     row
+}
+
+/// One diff line's text, with search hits painted as run backgrounds.
+fn highlighted_text(
+    theme: &Theme,
+    text: &str,
+    matches: &[DiffMatch],
+    active: Option<DiffMatch>,
+) -> AnyElement {
+    if matches.is_empty() {
+        return div().child(text.to_string()).into_any_element();
+    }
+
+    let t = theme.repoglance;
+    let font = crate::text::font(REPOGLANCE_FONT_MONO, FontWeight::NORMAL);
+    let runs: Vec<TextRun> = highlight_runs(text, matches, active)
+        .into_iter()
+        .map(|(range, kind)| TextRun {
+            len: range.len(),
+            font: font.clone(),
+            color: t.text_primary.into(),
+            background_color: match kind {
+                Highlight::Plain => None,
+                Highlight::Match => Some(alpha(t.accent_primary, 0.22).into()),
+                Highlight::ActiveMatch => Some(alpha(t.accent_primary, 0.45).into()),
+            },
+            underline: None,
+            strikethrough: None,
+        })
+        .collect();
+    StyledText::new(text.to_string())
+        .with_runs(runs)
+        .into_any_element()
 }
 
 fn diff_gutter(theme: &Theme, number: Option<u32>, row_height: f32, tint: Option<Rgba>) -> Div {

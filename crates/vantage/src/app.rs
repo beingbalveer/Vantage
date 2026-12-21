@@ -15,7 +15,8 @@ use gpui::{
 use crate::backend::details::RepoDetails;
 use crate::backend::{Backend, BranchDeleteOutcome};
 use crate::model::{
-    ChangedFile, FileChangeStatus, NavSection, PreviewLine, RepoSyncState, Repository,
+    ChangedFile, DiffContext, DiffOptions, FileChangeStatus, NavSection, PreviewLine,
+    RepoSyncState, Repository,
 };
 use crate::settings::{
     DefaultView, Diagnostics, SettingsSection, SortOrder, ThemeChoice, UiSettings,
@@ -24,6 +25,7 @@ use crate::theme::{
     alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
+use crate::views::diff_search::{diff_scroll_offset, find_diff_matches, next_match_index};
 use vantage_core::persist::StateBackup;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,14 +590,19 @@ pub struct FilePreview {
     pub lines: Vec<PreviewLine>,
     pub truncated: bool,
     pub error: Option<String>,
+    /// The diff options this patch was read with. A preview read with other
+    /// options no longer describes what the viewer should show.
+    pub options: DiffOptions,
 }
 
 impl FilePreview {
-    /// Whether this preview still describes `file`. A rescan that changes the
-    /// counts or staged state invalidates it, so the row can never show an old
-    /// patch beside new numbers.
-    fn matches(&self, file: &ChangedFile) -> bool {
-        self.staged == file.staged
+    /// Whether this preview still describes `file` under `options`. A rescan
+    /// that changes the counts or staged state invalidates it, and so does a
+    /// whitespace/context toggle, so the row can never show an old patch beside
+    /// new numbers.
+    fn matches(&self, file: &ChangedFile, options: DiffOptions) -> bool {
+        self.options == options
+            && self.staged == file.staged
             && self.status == file.status
             && self.additions == file.additions
             && self.deletions == file.deletions
@@ -892,6 +899,10 @@ pub enum FieldId {
     NewRepoParent,
     /// The inventory search above the repository list.
     RepoSearch,
+    /// In-diff search above the patch.
+    DiffSearch,
+    /// The Changes-tab file-list filter.
+    ChangesFilter,
 }
 
 impl FieldId {
@@ -989,6 +1000,16 @@ pub struct VantageApp {
     pub workbench_prs_tab: bool,
     pub expanded_file: Option<String>,
     pub group_menu_open: bool,
+    /// In-diff search for the Changes-tab patch viewer. In memory only.
+    pub diff_search: FieldState,
+    diff_search_focus: FocusHandle,
+    /// Index into the current diff's matches; wrapped by next/previous.
+    pub diff_search_current: usize,
+    /// Changes-tab file-list filter. In memory only.
+    pub changes_filter: FieldState,
+    changes_filter_focus: FocusHandle,
+    /// The diff canvas scroller, used to reveal a search hit.
+    pub diff_scroll: ScrollHandle,
     /// Commit message, body and amend mode for the selected repository.
     /// Inactive repositories keep their unfinished drafts here too.
     composers: ComposerStore,
@@ -1227,6 +1248,12 @@ impl VantageApp {
             workbench_prs_tab: false,
             expanded_file: None,
             group_menu_open: false,
+            diff_search: FieldState::new(),
+            diff_search_focus: cx.focus_handle(),
+            diff_search_current: 0,
+            changes_filter: FieldState::new(),
+            changes_filter_focus: cx.focus_handle(),
+            diff_scroll: ScrollHandle::new(),
             composers: ComposerStore::default(),
             commit_focus: cx.focus_handle(),
 
@@ -1874,11 +1901,12 @@ impl VantageApp {
         self.ensure_avatars(repo, cx);
     }
 
-    /// The loaded preview for `file`, when it still matches the row's numbers.
+    /// The loaded preview for `file`, when it still matches the row's numbers
+    /// and the current diff options.
     pub fn file_preview(&self, repo_id: &str, file: &ChangedFile) -> Option<&FilePreview> {
         self.file_previews
             .get(&(repo_id.to_string(), file.path.clone()))
-            .filter(|preview| preview.matches(file))
+            .filter(|preview| preview.matches(file, self.diff_options()))
     }
 
     /// Whether a preview request for this row is still running.
@@ -1903,11 +1931,12 @@ impl VantageApp {
         }
 
         let key = (repo_id.clone(), file.path.clone());
+        let options = self.diff_options();
         if self.file_previews_pending.contains(&key)
             || self
                 .file_previews
                 .get(&key)
-                .is_some_and(|preview| preview.error.is_none() && preview.matches(file))
+                .is_some_and(|preview| preview.error.is_none() && preview.matches(file, options))
         {
             return;
         }
@@ -1927,7 +1956,14 @@ impl VantageApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    backend.file_preview(&repo_id, &path, staged, status, orig_path.as_deref())
+                    backend.file_preview(
+                        &repo_id,
+                        &path,
+                        staged,
+                        status,
+                        orig_path.as_deref(),
+                        options,
+                    )
                 })
                 .await;
 
@@ -1948,6 +1984,7 @@ impl VantageApp {
                         lines,
                         truncated,
                         error,
+                        options,
                     },
                 );
                 // A scan may have replaced the row while this read ran; reload
@@ -1996,6 +2033,127 @@ impl VantageApp {
         };
         let repo_id = repo.id.clone();
         self.request_file_preview(repo_id, &file, cx);
+    }
+
+    // ---- diff viewer controls -------------------------------------------
+
+    /// The diff options the viewer should show right now.
+    pub fn diff_options(&self) -> DiffOptions {
+        DiffOptions {
+            ignore_whitespace: self.settings.diff_ignore_whitespace,
+            context: self.settings.diff_context,
+        }
+    }
+
+    /// The lines the Changes-tab patch viewer is showing for the expanded file.
+    ///
+    /// Uses the on-demand preview once it matches the current options, and the
+    /// scan's own preview otherwise, so search always sees what the canvas
+    /// paints.
+    pub fn visible_diff_lines(&self) -> Option<&[PreviewLine]> {
+        let repo = self.selected_repo()?;
+        let path = self.expanded_file.as_deref()?;
+        let file = repo
+            .uncommitted_files
+            .iter()
+            .find(|file| file.path == path)?;
+        if let Some(preview) = self.file_preview(&repo.id, file) {
+            return Some(&preview.lines);
+        }
+        Some(&file.diff_preview)
+    }
+
+    /// Whether the in-diff search field is on screen.
+    pub fn diff_search_visible(&self) -> bool {
+        self.workbench_open()
+            && self.inspector_tab == InspectorTab::Changes
+            && !self.workbench_prs_tab
+            && self.expanded_file.as_deref().is_some_and(|path| {
+                self.selected_repo()
+                    .and_then(|repo| repo.uncommitted_files.iter().find(|file| file.path == path))
+                    .is_some_and(|file| !crate::views::inspector::is_image_path(&file.path))
+            })
+    }
+
+    /// Whether the Changes-tab file filter is on screen.
+    pub fn changes_filter_visible(&self) -> bool {
+        self.workbench_open()
+            && self.inspector_tab == InspectorTab::Changes
+            && !self.workbench_prs_tab
+    }
+
+    /// Toggle `git diff -w` for the viewer and re-read the expanded patch.
+    pub fn toggle_diff_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.settings.diff_ignore_whitespace = !self.settings.diff_ignore_whitespace;
+        self.diff_search_current = 0;
+        self.save_settings(cx);
+        self.refresh_expanded_preview(cx);
+        cx.notify();
+    }
+
+    /// Pick how much context the viewer keeps around each hunk.
+    pub fn set_diff_context(&mut self, context: DiffContext, cx: &mut Context<Self>) {
+        if self.settings.diff_context == context {
+            return;
+        }
+        self.settings.diff_context = context;
+        self.diff_search_current = 0;
+        self.save_settings(cx);
+        self.refresh_expanded_preview(cx);
+        cx.notify();
+    }
+
+    /// ⌘F: put the caret in the in-diff search without disturbing its text.
+    pub fn focus_diff_search(&mut self, cx: &mut Context<Self>) {
+        if self.has_modal_open() || !self.diff_search_visible() {
+            return;
+        }
+        self.pending_focus = Some(FocusTarget::Field(FieldId::DiffSearch));
+        cx.notify();
+    }
+
+    pub fn clear_diff_search(&mut self, cx: &mut Context<Self>) {
+        self.diff_search.clear();
+        self.diff_search_current = 0;
+        cx.notify();
+    }
+
+    pub fn clear_changes_filter(&mut self, cx: &mut Context<Self>) {
+        self.changes_filter.clear();
+        cx.notify();
+    }
+
+    /// Every occurrence of the current query in the visible patch.
+    pub fn diff_matches(&self) -> Vec<crate::views::diff_search::DiffMatch> {
+        self.visible_diff_lines()
+            .map(|lines| find_diff_matches(lines, &self.diff_search.value))
+            .unwrap_or_default()
+    }
+
+    /// Move to the next/previous search hit, wrapping, and scroll it into view.
+    pub fn step_diff_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let matches = self.diff_matches();
+        let current =
+            (self.diff_search_current < matches.len()).then_some(self.diff_search_current);
+        let Some(next) = next_match_index(current, matches.len(), forward) else {
+            self.diff_search_current = 0;
+            cx.notify();
+            return;
+        };
+        self.diff_search_current = next;
+
+        // The scroll handle's viewport is known after the first paint; the
+        // fallback keeps keyboard navigation useful before that.
+        let viewport = f32::from(self.diff_scroll.bounds().size.height);
+        let viewport = if viewport > 0.0 { viewport } else { 600.0 };
+        let row_height = f32::from(crate::theme::scaled_px(22.0, crate::theme::TextArea::Code));
+        let offset = self
+            .visible_diff_lines()
+            .map(|lines| diff_scroll_offset(lines, matches[next].line, row_height, viewport));
+        if let Some(offset) = offset {
+            self.diff_scroll.set_offset(point(px(0.0), px(-offset)));
+        }
+        cx.notify();
     }
 
     // ---- actions ---------------------------------------------------------
@@ -6135,6 +6293,8 @@ impl VantageApp {
             FieldId::NewRepoName,
             FieldId::NewRepoParent,
             FieldId::RepoSearch,
+            FieldId::DiffSearch,
+            FieldId::ChangesFilter,
         ] {
             if handle == &self.field_focus(id) {
                 return Some(FocusTarget::Field(id));
@@ -6170,6 +6330,8 @@ impl VantageApp {
                 FieldId::CloneUrl | FieldId::CloneParent => self.is_clone_modal_open,
                 FieldId::NewRepoName | FieldId::NewRepoParent => self.is_new_repo_modal_open,
                 FieldId::RepoSearch => self.repo_list_visible(),
+                FieldId::DiffSearch => self.diff_search_visible(),
+                FieldId::ChangesFilter => self.changes_filter_visible(),
             },
         }
     }
@@ -6358,6 +6520,8 @@ impl VantageApp {
             FieldId::NewRepoName => &mut self.new_repo_name,
             FieldId::NewRepoParent => &mut self.new_repo_parent,
             FieldId::RepoSearch => &mut self.repo_search,
+            FieldId::DiffSearch => &mut self.diff_search,
+            FieldId::ChangesFilter => &mut self.changes_filter,
         }
     }
 
@@ -6376,6 +6540,8 @@ impl VantageApp {
             FieldId::NewRepoName => &self.new_repo_name,
             FieldId::NewRepoParent => &self.new_repo_parent,
             FieldId::RepoSearch => &self.repo_search,
+            FieldId::DiffSearch => &self.diff_search,
+            FieldId::ChangesFilter => &self.changes_filter,
         }
     }
 
@@ -6394,6 +6560,8 @@ impl VantageApp {
             FieldId::NewRepoName => self.new_repo_name_focus.clone(),
             FieldId::NewRepoParent => self.new_repo_parent_focus.clone(),
             FieldId::RepoSearch => self.repo_search_focus.clone(),
+            FieldId::DiffSearch => self.diff_search_focus.clone(),
+            FieldId::ChangesFilter => self.changes_filter_focus.clone(),
         }
     }
 
@@ -6406,6 +6574,26 @@ impl VantageApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Search navigation owns Enter and the arrows while the query field is
+        // focused: they step matches instead of moving the caret.
+        if id == FieldId::DiffSearch {
+            match event.keystroke.key.as_str() {
+                "enter" => {
+                    self.step_diff_search(!event.keystroke.modifiers.shift, cx);
+                    return true;
+                }
+                "up" => {
+                    self.step_diff_search(false, cx);
+                    return true;
+                }
+                "down" => {
+                    self.step_diff_search(true, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         // Tab walks the dialog's own fields; the window's tab stops outside it
         // are not tab stops while a dialog is open.
         if id.is_modal() && event.keystroke.key == "tab" {
@@ -6421,6 +6609,10 @@ impl VantageApp {
         match outcome {
             FieldKey::Ignored => false,
             FieldKey::Changed => {
+                if id == FieldId::DiffSearch {
+                    // A new query invalidates the old position in the list.
+                    self.diff_search_current = 0;
+                }
                 cx.notify();
                 true
             }
@@ -6428,6 +6620,8 @@ impl VantageApp {
                 self.cancel_field(id, cx);
                 if id == FieldId::RepoSearch {
                     self.focus_repo_list(window);
+                } else if matches!(id, FieldId::DiffSearch | FieldId::ChangesFilter) {
+                    window.focus(&self.workbench_focus);
                 }
                 true
             }
@@ -6443,6 +6637,15 @@ impl VantageApp {
         if id == FieldId::RepoSearch {
             self.repo_search.clear();
             self.repo_scroll_to_selection = false;
+            cx.notify();
+            return;
+        }
+        if id == FieldId::DiffSearch {
+            self.clear_diff_search(cx);
+            return;
+        }
+        if id == FieldId::ChangesFilter {
+            self.changes_filter.clear();
             cx.notify();
             return;
         }
@@ -6497,9 +6700,9 @@ impl VantageApp {
             FieldId::CloneParent => self.submit_clone(cx),
             FieldId::NewRepoName => self.submit_new_repo(cx),
             FieldId::NewRepoParent => self.submit_new_repo(cx),
-            // The search field has no submit action; Enter hands the keyboard
-            // back to the list (handled by the field's own wrapper).
-            FieldId::RepoSearch => {}
+            // The search fields have no submit action of their own; Enter is
+            // handled by the field wrapper (diff search) or ignored.
+            FieldId::RepoSearch | FieldId::DiffSearch | FieldId::ChangesFilter => {}
         }
     }
 
@@ -7846,7 +8049,7 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_only_matches_the_row_it_was_read_for() {
+    fn a_preview_only_matches_the_row_and_options_it_was_read_for() {
         let preview = FilePreview {
             staged: false,
             status: FileChangeStatus::Modified,
@@ -7855,16 +8058,29 @@ mod tests {
             lines: Vec::new(),
             truncated: false,
             error: None,
+            options: DiffOptions::default(),
         };
         let mut matching = file("src/lib.rs", false);
         matching.additions = 2;
         matching.deletions = 1;
-        assert!(preview.matches(&matching));
+        assert!(preview.matches(&matching, DiffOptions::default()));
 
         matching.additions = 3;
         assert!(
-            !preview.matches(&matching),
+            !preview.matches(&matching, DiffOptions::default()),
             "a rescan with new counts must not show the old patch"
+        );
+
+        let mut matching = file("src/lib.rs", false);
+        matching.additions = 2;
+        matching.deletions = 1;
+        let other_options = DiffOptions {
+            ignore_whitespace: true,
+            ..DiffOptions::default()
+        };
+        assert!(
+            !preview.matches(&matching, other_options),
+            "a whitespace toggle must re-read the patch, not reuse the old one"
         );
     }
 
@@ -9133,6 +9349,170 @@ mod tests {
         assert!(
             window.debug_bounds("workbench-canvas").is_some(),
             "selecting a file swaps the empty state for its patch"
+        );
+    }
+
+    fn preview_line(text: &str) -> crate::model::PreviewLine {
+        crate::model::PreviewLine {
+            kind: crate::model::PreviewKind::Context,
+            old_line: Some(1),
+            new_line: Some(1),
+            text: text.to_string(),
+        }
+    }
+
+    /// Open the workbench on a file whose diff has searchable text.
+    fn open_preview_workbench<'a>(
+        cx: &'a mut TestAppContext,
+        lines: &[&str],
+    ) -> (gpui::Entity<VantageApp>, &'a mut VisualTestContext) {
+        let mut repo = list_repo("repo-1", "alpha", 0);
+        repo.uncommitted_files = vec![file("src/lib.rs", false)];
+        repo.uncommitted_files[0].diff_preview =
+            lines.iter().map(|text| preview_line(text)).collect();
+        let (app, window) = open_test_window(cx, vec![repo]);
+        draw(window);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_workspace("repo-1".to_string(), cx);
+                // Select the file without asking the backend for a patch: the
+                // fixture repo has no git path, and search reads the scan's
+                // own preview until an on-demand one lands.
+                app.expanded_file = Some("src/lib.rs".to_string());
+                cx.notify();
+            });
+        });
+        draw(window);
+        (app, window)
+    }
+
+    #[gpui::test]
+    fn diff_controls_toggle_whitespace_and_context(cx: &mut TestAppContext) {
+        let (app, window) = open_preview_workbench(cx, &["fn one() {}"]);
+
+        let whitespace = window
+            .debug_bounds("diff-whitespace-toggle")
+            .expect("the whitespace chip is part of the diff controls");
+        window.simulate_click(whitespace.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).settings.diff_ignore_whitespace),
+            "the chip flips the persisted setting"
+        );
+
+        let context = window
+            .debug_bounds("diff-context-10")
+            .expect("the 10-line context chip");
+        window.simulate_click(context.center(), Modifiers::none());
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).settings.diff_context),
+            DiffContext::Expanded
+        );
+
+        let whole = window
+            .debug_bounds("diff-context-all")
+            .expect("the whole-file context chip");
+        window.simulate_click(whole.center(), Modifiers::none());
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).settings.diff_context),
+            DiffContext::WholeFile
+        );
+
+        // Toggling back is the same path, not a one-way switch.
+        window.simulate_click(whitespace.center(), Modifiers::none());
+        draw(window);
+        assert!(!window.update(|_window, cx| app.read(cx).settings.diff_ignore_whitespace));
+    }
+
+    #[gpui::test]
+    fn cmd_f_focuses_the_diff_search_and_enter_steps_matches(cx: &mut TestAppContext) {
+        let (app, window) =
+            open_preview_workbench(cx, &["fn one() {}", "let x = 1;", "fn two() {}"]);
+
+        window.simulate_keystrokes("cmd-f");
+        draw(window);
+        let search = window.update(|_window, cx| app.read(cx).field_focus(FieldId::DiffSearch));
+        assert!(
+            focused(window, &search),
+            "⌘F puts the caret in the in-diff search"
+        );
+        assert!(
+            window.debug_bounds("diff-search-field").is_some(),
+            "the search field is rendered in the controls bar"
+        );
+
+        window.simulate_keystrokes("f n");
+        draw(window);
+        window.update(|_window, cx| {
+            let app = app.read(cx);
+            assert_eq!(app.diff_search.value, "fn");
+            assert_eq!(app.diff_matches().len(), 2);
+        });
+
+        window.simulate_keystrokes("enter");
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).diff_search_current),
+            1,
+            "Enter moves to the next match"
+        );
+
+        window.simulate_keystrokes("shift-enter");
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).diff_search_current),
+            0,
+            "Shift+Enter wraps back to the previous match"
+        );
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(window.update(|_window, cx| app.read(cx).diff_search.value.is_empty()));
+    }
+
+    #[gpui::test]
+    fn changes_filter_narrows_the_file_list_and_clearing_restores_it(cx: &mut TestAppContext) {
+        let mut repo = list_repo("repo-1", "alpha", 0);
+        repo.uncommitted_files = vec![file("src/alpha.rs", false), file("src/beta.rs", false)];
+        let (app, window) = open_test_window(cx, vec![repo]);
+        draw(window);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.open_workspace("repo-1".to_string(), cx));
+        });
+        draw(window);
+
+        let filter = window
+            .debug_bounds("changes-filter-field")
+            .expect("the file filter is pinned above the groups");
+        window.simulate_click(filter.center(), Modifiers::none());
+        draw(window);
+        window.simulate_keystrokes("a l p h a");
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).changes_filter.value.clone()),
+            "alpha"
+        );
+
+        // A query with no hits shows the hint; GPUI's test debug bounds
+        // accumulate across frames, so absence of a row is asserted through
+        // the hint rather than by a missing selector.
+        window.simulate_keystrokes("z z z");
+        draw(window);
+        assert!(
+            window.debug_bounds("changes-filter-empty").is_some(),
+            "a filter that matches nothing says so"
+        );
+
+        let clear = window
+            .debug_bounds("changes-filter-clear")
+            .expect("the clear button appears with a filter");
+        window.simulate_click(clear.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).changes_filter.value.is_empty()),
+            "the clear button empties the filter"
         );
     }
 

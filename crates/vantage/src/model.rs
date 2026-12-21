@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileChangeStatus {
     Modified,
@@ -123,6 +125,56 @@ pub struct PreviewLine {
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
     pub text: String,
+}
+
+/// How much unchanged context a file's diff keeps around each hunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffContext {
+    /// Git's default three lines.
+    #[default]
+    Standard,
+    Expanded,
+    /// Every unchanged line (`-U` effectively unbounded, bounded by the caps).
+    WholeFile,
+}
+
+impl DiffContext {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Expanded, Self::WholeFile];
+
+    /// The `-U<n>` value passed to `git diff`.
+    pub fn git_u(self) -> u32 {
+        match self {
+            Self::Standard => 3,
+            Self::Expanded => 10,
+            Self::WholeFile => vantage_core::git::diff::FULL_CONTEXT_LINES,
+        }
+    }
+
+    /// Cap on preview lines for this context size. Whole-file diffs are allowed
+    /// to be much longer, but still bounded.
+    pub fn preview_line_cap(self) -> usize {
+        match self {
+            Self::Standard | Self::Expanded => 200,
+            Self::WholeFile => 2000,
+        }
+    }
+
+    /// Short label for the context chips.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "3",
+            Self::Expanded => "10",
+            Self::WholeFile => "All",
+        }
+    }
+}
+
+/// How one file's patch is read: whitespace handling and context size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffOptions {
+    pub ignore_whitespace: bool,
+    pub context: DiffContext,
 }
 
 #[derive(Clone, Debug)]
