@@ -357,6 +357,15 @@ pub struct UiSettings {
     pub use_git_credential_manager: bool,
     /// Run `git submodule update --init --recursive` after Fetch and Pull.
     pub update_submodules_on_sync: bool,
+    /// Skip pre-commit/commit-msg hooks for every commit (`--no-verify`).
+    /// Off by default; the composer shows a warning while it is on.
+    pub skip_commit_hooks: bool,
+    /// Load exported variables from the user's login shell once and pass them
+    /// to Git processes so hooks find tools installed by shell profile setup.
+    pub load_shell_env: bool,
+    /// Shell used to read the login environment. Empty means `$SHELL` / the
+    /// platform default.
+    pub shell_path: String,
     pub remember_window: bool,
     pub window_bounds: Option<WindowBounds>,
     /// Repository detail pane visibility and width as a fraction of the
@@ -414,6 +423,9 @@ impl Default for UiSettings {
             git_proxy: String::new(),
             use_git_credential_manager: false,
             update_submodules_on_sync: false,
+            skip_commit_hooks: false,
+            load_shell_env: false,
+            shell_path: String::new(),
             remember_window: true,
             window_bounds: None,
             right_panel_open: false,
@@ -482,6 +494,7 @@ impl UiSettings {
             .filter(|c| !c.is_control())
             .collect::<String>();
         self.git_proxy = self.git_proxy.trim().to_string();
+        self.shell_path = self.shell_path.trim().to_string();
         if let Some(ref bounds) = self.window_bounds {
             let sane = bounds.width >= 1040
                 && bounds.height >= 640
@@ -593,6 +606,9 @@ mod tests {
         assert!(settings.git_proxy.is_empty());
         assert!(!settings.use_git_credential_manager);
         assert!(!settings.update_submodules_on_sync);
+        assert!(!settings.skip_commit_hooks);
+        assert!(!settings.load_shell_env);
+        assert!(settings.shell_path.is_empty());
         assert!(settings.remember_window);
         assert!(!settings.right_panel_open);
         assert_eq!(settings.right_panel_fraction, 0.67);
@@ -756,6 +772,9 @@ mod tests {
             git_proxy: " http://proxy.local:3128 ".to_string(),
             use_git_credential_manager: true,
             update_submodules_on_sync: true,
+            skip_commit_hooks: true,
+            load_shell_env: true,
+            shell_path: "  /bin/zsh  ".to_string(),
             remember_window: false,
             pull_strategy: PullStrategy::Rebase,
             checkout_default: CheckoutDefault::Stash,
@@ -807,6 +826,9 @@ mod tests {
         assert_eq!(loaded.git_proxy, "http://proxy.local:3128");
         assert!(loaded.use_git_credential_manager);
         assert!(loaded.update_submodules_on_sync);
+        assert!(loaded.skip_commit_hooks);
+        assert!(loaded.load_shell_env);
+        assert_eq!(loaded.shell_path, "/bin/zsh", "shell path must be trimmed");
         assert!(!loaded.remember_window);
         assert_eq!(loaded.pull_strategy, PullStrategy::Rebase);
         assert_eq!(loaded.checkout_default, CheckoutDefault::Stash);

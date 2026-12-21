@@ -721,6 +721,63 @@ impl VantageApp {
             self.field_focus(FieldId::SettingsBranch).is_focused(window),
         );
 
+        let skip_hooks = self.settings.skip_commit_hooks;
+        let skip_hooks_control = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                sans(
+                    12.5,
+                    W_MEDIUM,
+                    if skip_hooks { t.diverged.fg } else { t.muted },
+                )
+                .child(if skip_hooks {
+                    "Skipping hooks"
+                } else {
+                    "Hooks enforced"
+                }),
+            )
+            .child(
+                crate::ui::switch(&theme, skip_hooks)
+                    .id("settings-skip-hooks")
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.settings.skip_commit_hooks;
+                        this.set_skip_commit_hooks(next, cx);
+                    })),
+            );
+
+        let load_shell_env = self.settings.load_shell_env;
+        let load_shell_env_control = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(sans(12.5, W_MEDIUM, t.muted).child(if load_shell_env {
+                "Load from shell"
+            } else {
+                "Inherited only"
+            }))
+            .child(
+                crate::ui::switch(&theme, load_shell_env)
+                    .id("settings-load-shell-env")
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.settings.load_shell_env;
+                        this.set_load_shell_env(next, cx);
+                    })),
+            );
+
+        let shell_path = style_input(
+            &theme,
+            self.text_field(
+                FieldId::SettingsShell,
+                "Automatic ($SHELL)",
+                FieldVariant::Form,
+                window,
+                cx,
+            ),
+            self.field_focus(FieldId::SettingsShell).is_focused(window),
+        );
+
         let current_pull = self.settings.pull_strategy;
         let mut pull_choices = div().flex().flex_wrap().gap(px(8.0));
         for (index, (strategy, label)) in [
@@ -1030,9 +1087,27 @@ impl VantageApp {
             .into_any_element(),
             setting_row(
                 &theme,
+                "Skip commit hooks",
+                "Runs git commit with --no-verify for every commit and amend, skipping \
+                 pre-commit and commit-msg hooks. A warning stays visible in the commit bar. \
+                 Use only for an exceptional commit and turn it off afterwards.",
+                skip_hooks_control,
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
                 "Primary remote",
                 "The origin URL the repository fetches from and pushes to.",
                 remote_control,
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
+                "Shell environment",
+                "Loads exported variables from your login shell once and passes them to Git so \
+                 hooks find tools set up in .zshrc/.bashrc. Shell functions and aliases are not \
+                 available; your shell startup files run once.",
+                load_shell_env_control,
             )
             .into_any_element(),
             setting_row(
@@ -1050,6 +1125,25 @@ impl VantageApp {
                             .id("settings-save-proxy")
                             .on_click(
                                 cx.listener(|this, _e, _w, cx| this.commit_settings_proxy(cx)),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
+                "Shell",
+                "Shell used to read the login environment. Empty detects $SHELL (or /bin/zsh on \
+                 macOS). A failure keeps Git's inherited environment.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(220.0)).child(shell_path))
+                    .child(
+                        secondary_button(&theme, "Save", None)
+                            .id("settings-save-shell")
+                            .on_click(
+                                cx.listener(|this, _e, _w, cx| this.commit_settings_shell(cx)),
                             ),
                     ),
             )

@@ -1456,7 +1456,7 @@ impl VantageApp {
             }
         };
 
-        div()
+        let bar = div()
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -1494,7 +1494,25 @@ impl VantageApp {
                 )),
             ))
             // Co-authors, sign-off, empty commit, auto-push and the author.
-            .child(self.render_commit_extras(repo, window, cx))
+            .child(self.render_commit_extras(repo, window, cx));
+        if self.settings.skip_commit_hooks {
+            bar.child(
+                div()
+                    .id("commit-hooks-skipped")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon("alert-triangle", IconSize::Xs, theme.status_amber))
+                    .child(
+                        div()
+                            .xs()
+                            .fg(theme.status_amber)
+                            .child("Commit hooks are skipped (--no-verify) in Settings → Git"),
+                    ),
+            )
+        } else {
+            bar
+        }
     }
 
     fn render_undo_strip(

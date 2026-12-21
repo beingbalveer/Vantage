@@ -61,12 +61,12 @@ pub enum RepoOp {
     Commit,
     Undo,
     Branch,
+    Checkout,
     Stash,
     Revert,
     Merge,
     Rewrite,
     Tag,
-    Checkout,
     Resolve,
     Continue,
     Abort,
@@ -92,6 +92,7 @@ impl RepoOp {
             Self::Discard => "Discarding…",
             Self::Amend => "Amending…",
             Self::Branch => "Updating branch…",
+            Self::Checkout => "Checking out…",
             Self::Stash => "Stashing…",
             Self::Revert => "Reverting…",
             Self::Merge => "Merging…",
@@ -109,7 +110,6 @@ impl RepoOp {
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
             Self::Undo => "Undoing…",
-            Self::Checkout => "Checking out…",
             Self::Worktree => "Updating worktrees…",
             Self::Lines => "Updating lines…",
             Self::Submodules => "Updating submodules…",
@@ -150,6 +150,9 @@ impl WorktreeSourceMode {
 /// value the operation produced (a commit's short SHA, or `()` for the rest).
 type SuccessHook<T> = Box<dyn FnOnce(&mut VantageApp, T, &mut Context<VantageApp>)>;
 
+/// Callback run on the UI thread when a repository operation fails.
+type ErrorHook = Box<dyn FnOnce(&mut VantageApp, &anyhow::Error) + 'static>;
+
 /// The git call a branch prompt runs once the user submits a name.
 type BranchAction = Box<dyn FnOnce(&Backend, &str) -> anyhow::Result<()> + Send>;
 
@@ -164,6 +167,9 @@ pub struct RepoOpReport<T = ()> {
     /// Push the repository afterwards when it tracks an upstream. Set by the
     /// commit composer's per-repository auto-push option.
     auto_push: bool,
+    on_error: Option<ErrorHook>,
+    /// When a dirty-tree failure should offer to stash and retry this action.
+    stash_retry: Option<StashOperation>,
 }
 
 /// The success toast of an operation: fixed, or derived from what it returned
@@ -180,6 +186,8 @@ impl<T> RepoOpReport<T> {
             fail_message,
             on_success: None,
             auto_push: false,
+            on_error: None,
+            stash_retry: None,
         }
     }
 
@@ -204,6 +212,130 @@ impl<T> RepoOpReport<T> {
     pub fn auto_push(mut self, on: bool) -> Self {
         self.auto_push = on;
         self
+    }
+    /// Run `hook` on the UI thread when the operation fails, before the error
+    /// toast is shown. Used to turn a hook rejection into an explicit retry
+    /// confirmation.
+    pub fn on_error(
+        mut self,
+        hook: impl FnOnce(&mut VantageApp, &anyhow::Error) + 'static,
+    ) -> Self {
+        self.on_error = Some(Box::new(hook));
+        self
+    }
+
+    /// Offer "Stash changes and continue" when Git refuses this operation
+    /// because the working tree is dirty.
+    pub fn stash_retry(mut self, operation: StashOperation) -> Self {
+        self.stash_retry = Some(operation);
+        self
+    }
+}
+
+/// A commit/amend request captured when the user submits the composer.
+///
+/// It survives a hook rejection so the bypass confirmation retries exactly the
+/// same commit, even if the composer or selection changes while the dialog is
+/// open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRequest {
+    pub repo_id: String,
+    pub repo_name: String,
+    pub paths: Vec<String>,
+    pub summary: String,
+    pub body: String,
+    pub amending: bool,
+    pub target: CommitTarget,
+    pub co_authors: Vec<String>,
+    pub trailers: Vec<String>,
+    pub allow_empty: bool,
+}
+
+/// An operation that was stopped by a dirty working tree and can be retried
+/// after stashing. Every variant maps to an operation the app actually runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StashOperation {
+    #[allow(dead_code)]
+    Checkout {
+        branch: String,
+    },
+    #[allow(dead_code)]
+    CreateBranch {
+        name: String,
+        base: String,
+    },
+    Pull {
+        strategy: vantage_core::git::refs::PullStrategy,
+    },
+    Merge {
+        target: String,
+    },
+    UpdateFromDefault,
+    Reset {
+        sha: String,
+    },
+    Revert {
+        sha: String,
+    },
+}
+
+impl StashOperation {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Checkout { branch } => format!("checkout {branch}"),
+            Self::CreateBranch { name, .. } => format!("create branch {name}"),
+            Self::Pull { .. } => "pull".to_string(),
+            Self::Merge { target } => format!("merge {target}"),
+            Self::UpdateFromDefault => "update from the default branch".to_string(),
+            Self::Reset { sha } => format!("reset to {sha}"),
+            Self::Revert { sha } => format!("revert {sha}"),
+        }
+    }
+
+    fn prompt_title(&self) -> String {
+        match self {
+            Self::Checkout { branch } => format!("Stash changes and check out {branch}?"),
+            Self::CreateBranch { name, .. } => format!("Stash changes and create {name}?"),
+            Self::Pull { .. } => "Stash changes and pull?".to_string(),
+            Self::Merge { target } => format!("Stash changes and merge {target}?"),
+            Self::UpdateFromDefault => {
+                "Stash changes and update from the default branch?".to_string()
+            }
+            Self::Reset { sha } => format!("Stash changes and reset to {sha}?"),
+            Self::Revert { sha } => format!("Stash changes and revert {sha}?"),
+        }
+    }
+}
+
+/// Pull the typed [`vantage_core::AppError`] out of an `anyhow` chain.
+fn find_app_error(error: &anyhow::Error) -> Option<&vantage_core::AppError> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<vantage_core::AppError>())
+}
+
+/// Render a failed operation for a toast: a clear "Hook failed" title with the
+/// hook output, or the operation's message plus Git's stderr when it adds
+/// detail the message does not already carry.
+fn format_failure_message(prefix: &str, error: &anyhow::Error) -> String {
+    let Some(app_error) = find_app_error(error) else {
+        return format!("{prefix}: {error}");
+    };
+    let message = app_error.message.trim();
+    let stderr = app_error
+        .stderr
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if app_error.is_hook_failure() {
+        let output = stderr.unwrap_or(message);
+        return format!("Hook failed: {prefix}\n\n{output}");
+    }
+    match stderr {
+        Some(output) if !message.contains(output) && !output.contains(message) => {
+            format!("{prefix}: {message}\n\n{output}")
+        }
+        _ => format!("{prefix}: {message}"),
     }
 }
 
@@ -1019,6 +1151,7 @@ pub enum FieldId {
     SettingsIdentityEmail,
     SettingsRemoteUrl,
     SettingsProxy,
+    SettingsShell,
     CommitMessage,
     CommitBody,
     BranchName,
@@ -1067,6 +1200,7 @@ impl FieldId {
                 | Self::SettingsIdentityName
                 | Self::SettingsIdentityEmail
                 | Self::SettingsRemoteUrl
+                | Self::SettingsShell
                 | Self::BranchName
                 | Self::RepoAlias
                 | Self::CloneUrl
@@ -1219,6 +1353,8 @@ pub struct VantageApp {
     settings_remote_focus: FocusHandle,
     pub settings_proxy_field: FieldState,
     settings_proxy_focus: FocusHandle,
+    pub settings_shell_field: FieldState,
+    settings_shell_focus: FocusHandle,
 
     pub backend: Option<std::sync::Arc<Backend>>,
     pub assignments: std::collections::BTreeMap<String, String>,
@@ -1537,6 +1673,8 @@ impl VantageApp {
             settings_remote_focus: cx.focus_handle(),
             settings_proxy_field: FieldState::new(),
             settings_proxy_focus: cx.focus_handle(),
+            settings_shell_field: FieldState::new(),
+            settings_shell_focus: cx.focus_handle(),
 
             backend,
             assignments,
@@ -2920,6 +3058,8 @@ impl VantageApp {
             .set(self.settings.alternate_editor_command.clone());
         self.settings_proxy_field
             .set(self.settings.git_proxy.clone());
+        self.settings_shell_field
+            .set(self.settings.shell_path.clone());
         self.diagnostics = Some(Diagnostics::collect(&self.state_path()));
         self.refresh_state_backups();
         self.settings_identity_scope = IdentityScope::Global;
@@ -3336,6 +3476,72 @@ impl VantageApp {
         self.show_toast("Proxy saved", cx);
     }
 
+    pub fn set_skip_commit_hooks(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.skip_commit_hooks = enabled;
+        if self.save_settings(cx) {
+            self.show_toast(
+                if enabled {
+                    "Commit hooks will be skipped (--no-verify)"
+                } else {
+                    "Commit hooks are enforced again"
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn set_load_shell_env(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.load_shell_env = enabled;
+        if self.save_settings(cx) {
+            let loaded = self
+                .backend
+                .as_ref()
+                .map(|backend| backend.hook_env().len())
+                .unwrap_or(0);
+            if enabled && loaded == 0 {
+                self.show_error_toast(
+                    "Could not load the shell environment; Git keeps its inherited environment",
+                    cx,
+                );
+            } else if enabled {
+                self.show_toast(
+                    format!("Loaded {loaded} variables from the login shell"),
+                    cx,
+                );
+            } else {
+                self.show_toast("Shell environment loading is off", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn commit_settings_shell(&mut self, cx: &mut Context<Self>) {
+        let shell = self.settings_shell_field.value.trim().to_string();
+        if shell.chars().any(char::is_control) {
+            self.show_error_toast("Shell path cannot contain control characters", cx);
+            return;
+        }
+        self.settings.shell_path = shell;
+        if self.save_settings(cx) {
+            if self.settings.load_shell_env
+                && self
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.hook_env().is_empty())
+            {
+                self.show_error_toast(
+                    "Could not load the shell environment from that shell; Git keeps its \
+                     inherited environment",
+                    cx,
+                );
+            } else {
+                self.show_toast("Shell setting saved", cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn reset_settings(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
         self.settings = UiSettings::default();
         self.sidebar_collapsed = false;
@@ -3347,6 +3553,8 @@ impl VantageApp {
             .set(self.settings.alternate_editor_command.clone());
         self.settings_proxy_field
             .set(self.settings.git_proxy.clone());
+        self.settings_shell_field
+            .set(self.settings.shell_path.clone());
         self.settings_reset_confirm = false;
         self.apply_theme(appearance);
         self.apply_font_sizes();
@@ -4246,7 +4454,8 @@ impl VantageApp {
             repo,
             cx,
             RepoOp::Pull,
-            RepoOpReport::new(ok_message, fail_message),
+            RepoOpReport::new(ok_message, fail_message)
+                .stash_retry(StashOperation::Pull { strategy }),
             move |backend, repo_id| backend.pull(repo_id, strategy),
         );
     }
@@ -4505,48 +4714,6 @@ impl VantageApp {
         }
         let target = composer.commit_target(&repo);
 
-        if composer.amending {
-            let name = repo.name.clone();
-            let record_repo = repo.id.clone();
-            let record_summary = message.clone();
-            let previous_tip = repo.recent_commits.first().map(|commit| commit.sha.clone());
-            let paths_for_op = paths.clone();
-            let target_for_op = target;
-            let body_for_op = body.clone();
-            self.run_repo_op(
-                &repo,
-                cx,
-                RepoOp::Amend,
-                RepoOpReport::new(
-                    format!("Amended the last commit in {name}"),
-                    format!("Could not amend the last commit in {name}"),
-                )
-                .on_success(move |app, short: String, _cx| {
-                    // Spend only the draft this operation belongs to; another
-                    // repository's composer stays untouched.
-                    app.composers.clear_for(&record_repo);
-                    app.selection.remove(&record_repo);
-                    // A commit made from the composer also finishes a paused
-                    // squash merge, so its banner must not linger.
-                    app.pending_squash_merges.remove(&record_repo);
-                    app.last_commit = Some(LastCommit {
-                        repo_id: record_repo,
-                        short,
-                        summary: record_summary,
-                        previous_tip,
-                    });
-                }),
-                move |backend, id| {
-                    let head = backend.head_sha(id)?;
-                    if let Some(refusal) = target_for_op.refusal(id, head.as_deref()) {
-                        return Err(anyhow::anyhow!(refusal));
-                    }
-                    backend.amend(id, &paths_for_op, &message, Some(body_for_op.as_str()))
-                },
-            );
-            return;
-        }
-
         // Trailers: a sign-off uses the identity the commit will carry. Both
         // are validated here so a bad entry never spends the composer.
         let trailers: Vec<String> = if composer.sign_off {
@@ -4571,66 +4738,148 @@ impl VantageApp {
             }
         }
 
-        let count = paths.len();
-        let empty = count == 0;
-        let name = repo.name.clone();
-        let ok_message = if empty {
-            format!("Created an empty commit in {name}")
-        } else if count == 1 {
-            format!("Committed 1 file to {name}")
-        } else {
-            format!("Committed {count} files to {name}")
+        let request = CommitRequest {
+            repo_id: repo.id.clone(),
+            repo_name: repo.name.clone(),
+            paths,
+            summary: message,
+            body,
+            amending: composer.amending,
+            target,
+            co_authors,
+            trailers,
+            allow_empty: composer.allow_empty,
         };
-        let record_repo = repo.id.clone();
-        let record_summary = message.clone();
-        let previous_tip = repo.recent_commits.first().map(|commit| commit.sha.clone());
-        let target_for_op = target;
-        let auto_push = self.settings.auto_push_repos.contains(&repo.id) && repo.has_upstream;
-        self.run_repo_op(
-            &repo,
-            cx,
-            RepoOp::Commit,
-            RepoOpReport::new(ok_message, format!("Commit failed for {name}"))
-                .auto_push(auto_push)
-                // The message is only spent once git accepted it, so a failed
-                // commit leaves the composer intact for a retry.
-                .on_success(move |app, short: String, _cx| {
-                    app.composers.clear_for(&record_repo);
-                    // The commit spent these ticks; the rescan reports the real
-                    // index state from here on.
-                    app.selection.remove(&record_repo);
-                    // A commit made from the composer also finishes a paused
-                    // squash merge, so its banner must not linger.
-                    app.pending_squash_merges.remove(&record_repo);
-                    app.last_commit = Some(LastCommit {
-                        repo_id: record_repo,
-                        short,
-                        summary: record_summary,
-                        previous_tip,
-                    });
-                }),
-            move |backend, repo_id| {
-                // Refuse a job whose repository or HEAD moved after the button
-                // was pressed rather than writing to a different target.
-                let head = backend.head_sha(repo_id)?;
-                if let Some(refusal) = target_for_op.refusal(repo_id, head.as_deref()) {
-                    return Err(anyhow::anyhow!(refusal));
-                }
-                let body = (!body.is_empty()).then_some(body.as_str());
-                backend.commit_extended(
-                    repo_id,
-                    &paths,
-                    &message,
-                    body,
-                    &co_authors,
-                    &trailers,
-                    composer.allow_empty,
-                )
-            },
-        );
+        let no_verify = self.settings.skip_commit_hooks;
+        self.run_commit_request(&repo, request, no_verify, cx);
     }
 
-    /// Destinations for the sidebar, with counts from the current rows.
+    /// Run a captured commit/amend request, optionally bypassing hooks.
+    ///
+    /// `no_verify` is only true when the user pre-enabled skipping hooks in
+    /// Settings or explicitly confirmed "Commit anyway (--no-verify)" after a
+    /// hook rejection. A rejected hook opens that confirmation instead of
+    /// retrying automatically.
+    fn run_commit_request(
+        &mut self,
+        repo: &Repository,
+        request: CommitRequest,
+        no_verify: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = request.repo_name.clone();
+        let (op_kind, ok_message, fail_message) = if request.amending {
+            (
+                RepoOp::Amend,
+                format!("Amended the last commit in {name}"),
+                format!("Could not amend the last commit in {name}"),
+            )
+        } else {
+            let count = request.paths.len();
+            let ok = if count == 1 {
+                format!("Committed 1 file to {name}")
+            } else {
+                format!("Committed {count} files to {name}")
+            };
+            (RepoOp::Commit, ok, format!("Commit failed for {name}"))
+        };
+        let record_repo = request.repo_id.clone();
+        let record_summary = request.summary.clone();
+        let previous_tip = repo.recent_commits.first().map(|commit| commit.sha.clone());
+        let target_for_op = request.target.clone();
+        let hook_request = request.clone();
+        let auto_push = self.settings.auto_push_repos.contains(&repo.id) && repo.has_upstream;
+        let report = RepoOpReport::new(ok_message, fail_message)
+            .auto_push(auto_push)
+            // The message is only spent once git accepted it, so a failed
+            // commit leaves the composer intact for a retry.
+            .on_success(move |app, short: String, _cx| {
+                app.composers.clear_for(&record_repo);
+                // The commit spent these ticks; the rescan reports the real
+                // index state from here on.
+                app.selection.remove(&record_repo);
+                // A commit made from the composer also finishes a paused
+                // squash merge, so its banner must not linger.
+                app.pending_squash_merges.remove(&record_repo);
+                app.last_commit = Some(LastCommit {
+                    repo_id: record_repo,
+                    short,
+                    summary: record_summary,
+                    previous_tip,
+                });
+            })
+            .on_error(move |app, error| {
+                if no_verify || app.confirm.is_some() {
+                    return;
+                }
+                let Some(app_error) = find_app_error(error) else {
+                    return;
+                };
+                if !app_error.is_hook_failure() {
+                    return;
+                }
+                let output = app_error.output().unwrap_or_default().trim();
+                let preview = prompt_output(output);
+                let (title, label, kind_label) = if hook_request.amending {
+                    (
+                        "Hook failed — amend anyway?".to_string(),
+                        "Amend anyway (--no-verify)",
+                        "amend",
+                    )
+                } else {
+                    (
+                        "Hook failed — commit anyway?".to_string(),
+                        "Commit anyway (--no-verify)",
+                        "commit",
+                    )
+                };
+                let body = format!(
+                    "Git's {kind_label} hooks rejected this change.\n\n{preview}\n\n\
+                     Continuing runs Git with --no-verify for this action only, skipping \
+                     pre-commit and commit-msg hooks; signing and other checks still run. \
+                     Only continue if you understand why the hook failed."
+                );
+                app.confirm = Some(ConfirmPrompt {
+                    title,
+                    body,
+                    label,
+                    action: ConfirmAction::BypassHook {
+                        request: hook_request.clone(),
+                    },
+                });
+            });
+        let paths = request.paths.clone();
+        let summary = request.summary.clone();
+        let body = request.body.clone();
+        let co_authors = request.co_authors.clone();
+        let trailers = request.trailers.clone();
+        let allow_empty = request.allow_empty;
+        let amending = request.amending;
+        self.run_repo_op(repo, cx, op_kind, report, move |backend, id| {
+            // Refuse a job whose repository or HEAD moved after the button
+            // was pressed rather than writing to a different target.
+            let head = backend.head_sha(id)?;
+            if let Some(refusal) = target_for_op.refusal(id, head.as_deref()) {
+                return Err(anyhow::anyhow!(refusal));
+            }
+            let trimmed = (!body.is_empty()).then_some(body.as_str());
+            if amending {
+                backend.amend(id, &paths, &summary, Some(body.as_str()), no_verify)
+            } else {
+                backend.commit_extended(
+                    id,
+                    &paths,
+                    &summary,
+                    trimmed,
+                    &co_authors,
+                    &trailers,
+                    allow_empty,
+                    no_verify,
+                )
+            }
+        });
+    }
+
     pub fn nav_items(&self) -> [crate::model::NavItem; 3] {
         crate::model::nav_items(&self.repos, self.active_section)
     }
@@ -5170,6 +5419,156 @@ impl VantageApp {
         cx.notify();
     }
 
+    /// Offer to stash the working tree and retry an operation Git refused
+    /// because of dirty changes. Nothing is stashed until the user confirms.
+    pub fn open_stash_prompt(
+        &mut self,
+        repo_id: &str,
+        operation: StashOperation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm.is_some() {
+            return;
+        }
+        let repo_name = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == repo_id)
+            .map(|repo| repo.name.clone())
+            .unwrap_or_else(|| "This repository".to_string());
+        let label = operation.label();
+        let title = operation.prompt_title();
+        let body = format!(
+            "{repo_name} cannot {label} while the working tree has uncommitted changes. \
+             Vantage can stash them, then retry the {label}. The stash is kept so you can \
+             restore it from Stashes later. Tracked changes are stashed; tick the box below \
+             to include untracked files too."
+        );
+        self.confirm = Some(ConfirmPrompt {
+            title,
+            body,
+            label: "Stash and continue",
+            action: ConfirmAction::StashAndContinue {
+                repo_id: repo_id.to_string(),
+                operation,
+                include_untracked: false,
+            },
+        });
+        cx.notify();
+    }
+
+    /// Toggle whether a stash-and-continue confirmation also parks untracked
+    /// files.
+    pub fn toggle_confirm_include_untracked(&mut self, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.confirm.as_mut() {
+            if let ConfirmAction::StashAndContinue {
+                include_untracked, ..
+            } = &mut prompt.action
+            {
+                *include_untracked = !*include_untracked;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Stash the working tree (with the confirmed untracked choice), then run
+    /// the operation the dirty tree blocked.
+    fn run_stash_retry(
+        &mut self,
+        repo: &Repository,
+        operation: StashOperation,
+        include_untracked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (op_kind, ok_message, fail_message) = match &operation {
+            StashOperation::Checkout { branch } => (
+                RepoOp::Checkout,
+                format!("Checked out {branch} (changes stashed)"),
+                format!("Checkout failed for {}", repo.name),
+            ),
+            StashOperation::CreateBranch { name, .. } => (
+                RepoOp::Branch,
+                format!(
+                    "Created {name} from {} (changes stashed)",
+                    repo.current_branch
+                ),
+                format!("Could not create {name}"),
+            ),
+            StashOperation::Pull { .. } => (
+                RepoOp::Pull,
+                format!(
+                    "Pulled {} into {} (changes stashed)",
+                    repo.current_branch, repo.name
+                ),
+                format!("Pull failed for {}", repo.name),
+            ),
+            StashOperation::Merge { target } => (
+                RepoOp::Merge,
+                format!("Merged {target} (changes stashed)"),
+                format!("Could not merge {target}"),
+            ),
+            StashOperation::UpdateFromDefault => (
+                RepoOp::Merge,
+                "Updated from the default branch (changes stashed)".to_string(),
+                "Could not update from the default branch".to_string(),
+            ),
+            StashOperation::Reset { sha } => (
+                RepoOp::Merge,
+                format!("Reset to {sha} (changes stashed)"),
+                format!("Could not reset to {sha}"),
+            ),
+            StashOperation::Revert { sha } => (
+                RepoOp::Revert,
+                format!("Reverted {sha} (changes stashed)"),
+                format!("Could not revert {sha}"),
+            ),
+        };
+        let label = operation.label();
+        let stash_message = format!("Vantage: stashed before {label}");
+        let report = RepoOpReport::new(ok_message, fail_message).stash_retry(operation.clone());
+        self.run_repo_op(
+            repo,
+            cx,
+            op_kind,
+            report,
+            move |backend, id| match operation {
+                StashOperation::Checkout { branch } => backend.checkout_with_dirty_action(
+                    id,
+                    &branch,
+                    Some("stash"),
+                    Some(&stash_message),
+                    include_untracked,
+                ),
+                StashOperation::CreateBranch { name, base } => {
+                    backend.stash_workspace(id, Some(&stash_message), include_untracked)?;
+                    backend
+                        .create_branch_with(id, &name, &base, DirtyAction::Bring, false)
+                        .map(|_| ())
+                }
+                StashOperation::Pull { strategy } => {
+                    backend.stash_workspace(id, Some(&stash_message), include_untracked)?;
+                    backend.pull(id, strategy)
+                }
+                StashOperation::Merge { target } => {
+                    backend.stash_workspace(id, Some(&stash_message), include_untracked)?;
+                    backend.merge(id, &target).map(|_| ())
+                }
+                StashOperation::UpdateFromDefault => {
+                    backend.stash_workspace(id, Some(&stash_message), include_untracked)?;
+                    backend.update_from_default(id).map(|_| ())
+                }
+                StashOperation::Reset { sha } => {
+                    backend.stash_workspace(id, Some(&stash_message), include_untracked)?;
+                    backend.reset_to(id, &sha)
+                }
+                StashOperation::Revert { sha } => {
+                    backend.stash_workspace(id, Some(&stash_message), include_untracked)?;
+                    backend.revert(id, &sha).map(|_| ())
+                }
+            },
+        );
+    }
+
     /// Run whichever destructive action was confirmed.
     pub fn submit_confirm(&mut self, cx: &mut Context<Self>) {
         let Some(prompt) = self.confirm.take() else {
@@ -5197,7 +5596,10 @@ impl VantageApp {
                     RepoOpReport::new(
                         format!("Merged {target}"),
                         format!("Could not merge {target}"),
-                    ),
+                    )
+                    .stash_retry(StashOperation::Merge {
+                        target: target.clone(),
+                    }),
                     move |backend, id| backend.merge(id, &target_for_op).map(|_| ()),
                 );
             }
@@ -5349,7 +5751,8 @@ impl VantageApp {
                     RepoOpReport::new(
                         "Updated from the default branch".to_string(),
                         "Could not update from the default branch".to_string(),
-                    ),
+                    )
+                    .stash_retry(StashOperation::UpdateFromDefault),
                     move |backend, id| backend.update_from_default(id).map(|_| ()),
                 );
             }
@@ -5364,7 +5767,8 @@ impl VantageApp {
                     RepoOpReport::new(
                         format!("Reset to {sha}"),
                         format!("Could not reset to {sha}"),
-                    ),
+                    )
+                    .stash_retry(StashOperation::Reset { sha: sha.clone() }),
                     move |backend, id| backend.reset_to(id, &sha),
                 );
             }
@@ -5425,6 +5829,31 @@ impl VantageApp {
                     }),
                     move |backend, id| backend.undo_commit(id),
                 );
+            }
+            ConfirmAction::StashAndContinue {
+                repo_id,
+                operation,
+                include_untracked,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                self.run_stash_retry(&repo, operation, include_untracked, cx);
+            }
+            ConfirmAction::BypassHook { request } => {
+                let Some(repo) = self
+                    .repos
+                    .iter()
+                    .find(|repo| repo.id == request.repo_id)
+                    .cloned()
+                else {
+                    self.show_error_toast(
+                        "The repository for this commit is no longer in the workspace",
+                        cx,
+                    );
+                    return;
+                };
+                self.run_commit_request(&repo, request, true, cx);
             }
             ConfirmAction::RemoveWorktree {
                 repo_id,
@@ -7071,7 +7500,8 @@ impl VantageApp {
             &repo,
             cx,
             RepoOp::Revert,
-            RepoOpReport::new(format!("Reverted {sha}"), format!("Could not revert {sha}")),
+            RepoOpReport::new(format!("Reverted {sha}"), format!("Could not revert {sha}"))
+                .stash_retry(StashOperation::Revert { sha: sha.clone() }),
             move |backend, id| backend.revert(id, &sha).map(|_| ()),
         );
     }
@@ -7406,7 +7836,8 @@ impl VantageApp {
         self.branch_prompt = None;
         self.branch_field.clear();
         self.restore_focus = true;
-        self.run_repo_op(&repo, cx, RepoOp::Branch, RepoOpReport::new(ok, fail), op);
+        let report = RepoOpReport::new(ok, fail);
+        self.run_repo_op(&repo, cx, RepoOp::Branch, report, op);
     }
 
     /// Open the display-name dialog for `repo_id`, pre-filled with its alias.
@@ -9262,6 +9693,56 @@ impl VantageApp {
             window.focus(&self.modal_focus);
         }
 
+        let stash_prompt = matches!(&prompt.action, ConfirmAction::StashAndContinue { .. });
+        let include_untracked = matches!(
+            &prompt.action,
+            ConfirmAction::StashAndContinue {
+                include_untracked: true,
+                ..
+            }
+        );
+        let mut content = overlay_content().child(overlay_body(&theme, prompt.body));
+        if stash_prompt {
+            let t = theme.repoglance;
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        crate::ui::checkbox(&theme, include_untracked)
+                            .id("confirm-include-untracked")
+                            .debug_selector(|| "confirm-include-untracked-target".to_string())
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.toggle_confirm_include_untracked(cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(W_MEDIUM)
+                                    .text_color(t.text)
+                                    .child("Include untracked files"),
+                            )
+                            .child(div().text_size(px(11.5)).text_color(t.muted).child(
+                                "Off: only tracked changes are stashed; untracked \
+                                         files stay in place.",
+                            )),
+                    ),
+            );
+        }
+
+        let confirm_button = if stash_prompt {
+            crate::ui::primary_button(&theme, prompt.label, None)
+        } else {
+            crate::ui::destructive_button(&theme, prompt.label)
+        };
+
         overlay_backdrop(&theme)
             .on_mouse_down(
                 MouseButton::Left,
@@ -9277,7 +9758,7 @@ impl VantageApp {
                         cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
                     )
                     .child(overlay_header(&theme, prompt.title))
-                    .child(overlay_content().child(overlay_body(&theme, prompt.body)))
+                    .child(content)
                     .child(
                         overlay_footer(&theme)
                             .child(
@@ -9288,11 +9769,9 @@ impl VantageApp {
                                     ),
                             )
                             .child(
-                                crate::ui::destructive_button(&theme, prompt.label)
-                                    .id("confirm-ok")
-                                    .on_click(
-                                        cx.listener(|this, _e, _w, cx| this.submit_confirm(cx)),
-                                    ),
+                                confirm_button.id("confirm-ok").on_click(
+                                    cx.listener(|this, _e, _w, cx| this.submit_confirm(cx)),
+                                ),
                             ),
                     ),
             )
@@ -10491,6 +10970,14 @@ impl VantageApp {
         cx.notify();
 
         let id = repo.id.clone();
+        let RepoOpReport {
+            ok_message,
+            fail_message,
+            on_success,
+            on_error,
+            stash_retry,
+            auto_push,
+        } = report;
         cx.spawn(async move |this, cx| {
             let task_id = id.clone();
             let result = cx
@@ -10536,14 +11023,14 @@ impl VantageApp {
                         ) {
                             app.invalidate_details(&id);
                         }
-                        let ok_message = match report.ok_message {
+                        let ok_message = match ok_message {
                             RepoOpMessage::Fixed(message) => message,
                             RepoOpMessage::FromResult(message) => message(&value),
                         };
-                        if let Some(on_success) = report.on_success {
+                        if let Some(on_success) = on_success {
                             on_success(app, value, cx);
                         }
-                        if report.auto_push {
+                        if auto_push {
                             if let Some(repo) = app.repos.iter().find(|repo| repo.id == id).cloned()
                             {
                                 if repo.has_upstream {
@@ -10554,7 +11041,24 @@ impl VantageApp {
                         app.show_toast(ok_message, cx);
                     }
                     Err(error) => {
-                        app.show_error_toast(format!("{}: {error}", report.fail_message), cx)
+                        if let Some(on_error) = on_error {
+                            on_error(app, &error);
+                        }
+                        let dirty = find_app_error(&error).is_some_and(|e| e.is_dirty());
+                        let prompted = if dirty {
+                            match stash_retry {
+                                Some(operation) if app.confirm.is_none() => {
+                                    app.open_stash_prompt(&id, operation, cx);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if !prompted {
+                            app.show_error_toast(format_failure_message(&fail_message, &error), cx);
+                        }
                     }
                 }
                 app.start_scan(cx);
@@ -11638,6 +12142,7 @@ impl VantageApp {
             FieldId::SettingsIdentityName,
             FieldId::SettingsIdentityEmail,
             FieldId::SettingsRemoteUrl,
+            FieldId::SettingsShell,
             FieldId::CommitMessage,
             FieldId::CommitBody,
             FieldId::SquashSummary,
@@ -11699,6 +12204,7 @@ impl VantageApp {
                 FieldId::SettingsBranch
                 | FieldId::SettingsEditor
                 | FieldId::SettingsAlternateEditor
+                | FieldId::SettingsShell
                 | FieldId::SettingsProxy => self.is_settings_open,
                 FieldId::SettingsIdentityName
                 | FieldId::SettingsIdentityEmail
@@ -11926,6 +12432,7 @@ impl VantageApp {
             FieldId::ModalPath => &mut self.modal_path,
             FieldId::ModalCustomGroup => &mut self.modal_custom_group,
             FieldId::SettingsBranch => &mut self.settings_branch_field,
+            FieldId::SettingsShell => &mut self.settings_shell_field,
             FieldId::CommitMessage => &mut self.composers.active_mut().message,
             FieldId::CommitBody => &mut self.composers.active_mut().body,
             FieldId::SquashSummary => &mut self.squash_summary,
@@ -11974,6 +12481,7 @@ impl VantageApp {
             FieldId::ModalPath => &self.modal_path,
             FieldId::ModalCustomGroup => &self.modal_custom_group,
             FieldId::SettingsBranch => &self.settings_branch_field,
+            FieldId::SettingsShell => &self.settings_shell_field,
             FieldId::CommitMessage => &self.composers.active().message,
             FieldId::CommitBody => &self.composers.active().body,
             FieldId::SquashSummary => &self.squash_summary,
@@ -12028,6 +12536,7 @@ impl VantageApp {
             FieldId::SettingsIdentityEmail => self.settings_identity_email_focus.clone(),
             FieldId::SettingsRemoteUrl => self.settings_remote_focus.clone(),
             FieldId::SettingsProxy => self.settings_proxy_focus.clone(),
+            FieldId::SettingsShell => self.settings_shell_focus.clone(),
             FieldId::CommitMessage => self.commit_focus.clone(),
             FieldId::CommitBody => self.commit_body_focus.clone(),
             FieldId::SquashSummary => self.squash_summary_focus.clone(),
@@ -12218,6 +12727,7 @@ impl VantageApp {
             }
             FieldId::SettingsRemoteUrl => self.commit_settings_remote(cx),
             FieldId::SettingsProxy => self.commit_settings_proxy(cx),
+            FieldId::SettingsShell => self.commit_settings_shell(cx),
             FieldId::CommitMessage => self.commit_selected(cx),
             FieldId::BranchName => self.submit_branch_prompt(cx),
             FieldId::RepoAlias => self.submit_alias_prompt(cx),
@@ -12976,6 +13486,18 @@ pub enum ConfirmAction {
         repo_id: String,
         trash_id: String,
         original_path: String,
+    },
+    /// Git refused an operation because of dirty changes; confirm stashing
+    /// (with an opt-in for untracked files) and retrying the same operation.
+    StashAndContinue {
+        repo_id: String,
+        operation: StashOperation,
+        include_untracked: bool,
+    },
+    /// A commit/amend hook rejected the change; confirm retrying that exact
+    /// request once with `--no-verify`.
+    BypassHook {
+        request: CommitRequest,
     },
 }
 
@@ -14397,6 +14919,18 @@ fn move_confirmation_body(short: &str, up: bool) -> String {
 
 /// The contract shown before a reset: the branch and the tracked working tree
 /// move to the selected commit, which is a hard reset.
+/// Bound hook output inside the bypass confirmation. The full output stays in
+/// the error toast and its Details dialog.
+fn prompt_output(output: &str) -> String {
+    const MAX_CHARS: usize = 1400;
+    if output.chars().count() <= MAX_CHARS {
+        return output.to_string();
+    }
+    let mut preview: String = output.chars().take(MAX_CHARS).collect();
+    preview.push_str("\n… (full output is in the error toast's Details)");
+    preview
+}
+
 fn reset_confirmation_body(sha: &str) -> String {
     format!(
         "The branch tip and tracked files move to {sha}. A clean working tree is required: \
@@ -18467,6 +19001,96 @@ mod tests {
             f32::from(bounds.size.width),
             f32::from(bounds.size.height)
         );
+    }
+
+    #[test]
+    fn hook_failure_message_has_a_clear_title_and_stripped_output() {
+        let error = anyhow::Error::new(vantage_core::AppError::hook_failed(
+            "\u{1b}[31mpre-commit: lint failed\u{1b}[0m\nfix the warning",
+        ));
+        let message = format_failure_message("Commit failed for alpha", &error);
+        assert!(
+            message.starts_with("Hook failed: Commit failed for alpha"),
+            "toast should lead with the hook failed title: {message}"
+        );
+        assert!(message.contains("pre-commit: lint failed\nfix the warning"));
+        assert!(!message.contains('\u{1b}'), "ANSI must be stripped");
+    }
+
+    #[test]
+    fn non_hook_failure_includes_git_stderr_once() {
+        let app_error = vantage_core::AppError::other("Checkout refused")
+            .with_stderr("fatal: something else broke");
+        let error = anyhow::Error::new(app_error);
+        let message = format_failure_message("Checkout failed for alpha", &error);
+        assert_eq!(
+            message,
+            "Checkout failed for alpha: Checkout refused\n\nfatal: something else broke"
+        );
+
+        let duplicated = anyhow::Error::new(
+            vantage_core::AppError::other("already has fatal: detail")
+                .with_stderr("already has fatal: detail"),
+        );
+        assert_eq!(
+            format_failure_message("Failed", &duplicated),
+            "Failed: already has fatal: detail"
+        );
+    }
+
+    #[gpui::test]
+    fn stash_confirm_modal_offers_include_untracked_and_defaults_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+
+        use crate::root::RootView;
+
+        let app = cx.new(VantageApp::new);
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_stash_prompt(
+                    "repo-1",
+                    StashOperation::Checkout {
+                        branch: "feature".to_string(),
+                    },
+                    cx,
+                );
+            });
+            window.draw(cx).clear();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+        });
+
+        let prompt = cx.update(|_window, cx| app.read(cx).confirm.clone().expect("prompt"));
+        assert!(prompt.title.contains("feature"));
+        assert!(matches!(
+            prompt.action,
+            ConfirmAction::StashAndContinue {
+                include_untracked: false,
+                ..
+            }
+        ));
+        assert!(
+            cx.debug_bounds("confirm-include-untracked-target")
+                .is_some(),
+            "stash confirmation should show the untracked toggle"
+        );
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| app.toggle_confirm_include_untracked(cx));
+        });
+        let prompt = cx.update(|_window, cx| app.read(cx).confirm.clone().expect("prompt"));
+        assert!(matches!(
+            prompt.action,
+            ConfirmAction::StashAndContinue {
+                include_untracked: true,
+                ..
+            }
+        ));
     }
 
     #[test]
