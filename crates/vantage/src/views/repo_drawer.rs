@@ -472,6 +472,19 @@ impl VantageApp {
             )),
         );
 
+        let recover_id = repo.id.clone();
+        footer = footer.child(
+            drawer_chip(
+                t,
+                "repo-drawer-recover",
+                icon("rotate-ccw", 14.0, t.text2).into_any_element(),
+                "Recover",
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.open_recovery_modal(&recover_id, cx);
+            })),
+        );
+
         let terminal_id = repo.id.clone();
         footer = footer.child(
             drawer_chip(

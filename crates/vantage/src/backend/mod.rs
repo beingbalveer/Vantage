@@ -41,6 +41,7 @@ use vantage_core::git::status::query_repo_status_snapshot;
 use vantage_core::git::submodule;
 use vantage_core::git::worktrees::{self as worktree_ops, WorktreeBranchSource};
 use vantage_core::persist::{PersistedState, StateBackup, StatePersistence};
+use vantage_core::state::{BackupInfo, TrashEntry};
 use vantage_core::{repos, CancelToken, GitRunner, RepoEntry};
 
 use crate::model::{FileChangeStatus, PreviewLine, Repository};
@@ -1169,6 +1170,83 @@ impl Backend {
         self.runtime
             .block_on(ops::discard(&self.runner, &repo_path, &paths))?;
         Ok(())
+    }
+
+    /// Backup refs and trash entries that can be recovered for one repository.
+    pub fn recovery(&self, repo_id: &str) -> Result<(Vec<BackupInfo>, Vec<TrashEntry>)> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(async {
+            let backups = ops::list_backups(&self.runner, &repo_path).await?;
+            let trash = ops::list_trash(&self.runner, &repo_path).await?;
+            Ok((backups, trash))
+        })
+    }
+
+    /// Restore one backup ref / trash snapshot. History backups require a
+    /// clean tree; discards restore only the paths they captured.
+    pub fn restore_backup(&self, repo_id: &str, backup_ref: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::restore_backup(&self.runner, &repo_path, backup_ref))?;
+        Ok(())
+    }
+
+    /// Delete one backup ref, its metadata and any trash it owns.
+    pub fn delete_backup(&self, repo_id: &str, backup_ref: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::delete_backup(&self.runner, &repo_path, backup_ref))?;
+        Ok(())
+    }
+
+    /// Prune backups older than 30 days; returns how many were removed.
+    pub fn prune_backups(&self, repo_id: &str) -> Result<usize> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(ops::prune_old_backups(&self.runner, &repo_path)))
+    }
+
+    /// Move one trashed untracked file back to its repository path.
+    pub fn restore_trash(
+        &self,
+        repo_id: &str,
+        trash_id: &str,
+        original_path: &str,
+        overwrite: bool,
+    ) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(ops::restore_trash(
+            &self.runner,
+            &repo_path,
+            trash_id,
+            original_path,
+            overwrite,
+        ))?;
+        Ok(())
+    }
+
+    /// Permanently delete one trashed untracked file.
+    pub fn delete_trash(&self, repo_id: &str, trash_id: &str, original_path: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(ops::delete_trash(
+            &self.runner,
+            &repo_path,
+            trash_id,
+            original_path,
+        ))?;
+        Ok(())
+    }
+
+    /// Folder that holds this repository's trashed untracked files.
+    pub fn trash_dir(&self, repo_id: &str) -> Result<PathBuf> {
+        let repo_path = self.known_path(repo_id)?;
+        let git_dir = self
+            .runtime
+            .block_on(ops::get_real_git_dir(&self.runner, &repo_path))?;
+        let trash = git_dir.join("vantage-trash");
+        std::fs::create_dir_all(&trash).context("create the trash folder")?;
+        Ok(trash)
     }
 
     /// Undo the tip commit of a repository, keeping its changes staged.

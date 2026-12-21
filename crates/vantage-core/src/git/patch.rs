@@ -17,7 +17,7 @@ use crate::state::LineKind;
 use serde::{Deserialize, Serialize};
 
 /// A line the user selected in the rendered diff.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectedLine {
     pub kind: LineKind,

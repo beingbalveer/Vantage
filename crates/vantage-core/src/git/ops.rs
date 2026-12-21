@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use recovery::{list_backups, prune_old_backups, restore_backup};
+pub use recovery::{
+    delete_backup, delete_trash, list_backups, list_trash, prune_old_backups, restore_backup,
+    restore_trash,
+};
 pub use rewrite::{move_commit, squash_commits, MoveDirection};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +72,14 @@ async fn load_backup_record(
         .strip_prefix("refs/vantage/backup/")
         .or_else(|| id_or_ref.strip_prefix("refs/relay/backup/"))
         .unwrap_or(id_or_ref);
+    if id.is_empty()
+        || id.contains(['/', '\\', '\0'])
+        || id == "."
+        || id == ".."
+        || Path::new(id).components().count() != 1
+    {
+        return None;
+    }
     let file = git_dir.join("vantage-backups").join(format!("{}.json", id));
     if file.exists() {
         if let Ok(content) = fs::read_to_string(&file) {
@@ -1255,7 +1266,7 @@ pub enum PartialAction {
 /// Partial operations only accept repository-relative paths. Reject absolute
 /// paths and parent traversal so a malformed IPC call cannot touch files
 /// outside the repository.
-fn validate_relative_path(path: &str) -> Result<(), AppError> {
+pub(crate) fn validate_relative_path(path: &str) -> Result<(), AppError> {
     let p = Path::new(path);
     if path.is_empty() || p.is_absolute() {
         return Err(AppError::other("Invalid file path for a partial operation"));
@@ -1775,7 +1786,7 @@ pub async fn discard(
         kind: "discard".to_string(),
         head_sha: None,
         stash_sha: stash_sha_opt,
-        paths: paths.to_vec(),
+        paths: tracked,
         untracked_dir: untracked_dir_opt,
         created_at: Utc::now().to_rfc3339(),
         description: format!("Discarded {} files", paths.len()),
@@ -4268,7 +4279,8 @@ mod tests {
             .await
             .unwrap();
 
-        prune_old_backups(&runner, &repo.path).await;
+        let removed = prune_old_backups(&runner, &repo.path).await;
+        assert_eq!(removed, 1, "only the 40-day-old backup is pruned");
 
         let backups = list_backups(&runner, &repo.path).await.unwrap();
         assert_eq!(backups.len(), 1);
@@ -6494,5 +6506,382 @@ mod tests {
             list_backups(&runner, &repo.path).await.unwrap().is_empty(),
             "a refused reorder must not leave a backup ref"
         );
+    }
+    #[tokio::test]
+    async fn test_backup_browser_restores_and_deletes_tracked_discard() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        fs::write(&f, "v2\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["file.txt".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v1\n");
+
+        let listed = list_backups(&runner, &repo.path).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].r#ref, backup.r#ref);
+        assert_eq!(listed[0].kind, "discard");
+
+        restore_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v2\n");
+
+        delete_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "deleting a backup removes its ref and metadata"
+        );
+        let ref_check = runner
+            .run_read(&repo.path, &["rev-parse", "--verify", &backup.r#ref])
+            .await
+            .unwrap();
+        assert!(!ref_check.success(), "backup ref must be gone");
+    }
+
+    #[tokio::test]
+    async fn test_history_restore_refuses_a_dirty_working_tree() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        fs::write(&f, "amended\n").unwrap();
+        amend_commit(
+            &runner,
+            &repo.path,
+            &["file.txt".to_string()],
+            "amended commit",
+            None,
+        )
+        .await
+        .unwrap();
+        let backups = list_backups(&runner, &repo.path).await.unwrap();
+        let amend_backup = backups.iter().find(|b| b.kind == "amend").unwrap();
+
+        fs::write(&f, "unsaved work\n").unwrap();
+        let err = restore_backup(&runner, &repo.path, &amend_backup.r#ref)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("uncommitted changes"),
+            "message: {}",
+            err.message
+        );
+        assert_eq!(fs::read_to_string(&f).unwrap(), "unsaved work\n");
+        let still_head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_ne!(still_head, head, "a refused restore must not move HEAD");
+
+        fs::write(&f, "amended\n").unwrap();
+        restore_backup(&runner, &repo.path, &amend_backup.r#ref)
+            .await
+            .unwrap();
+        let restored_head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(restored_head, head);
+    }
+
+    #[tokio::test]
+    async fn test_untracked_trash_list_restore_overwrite_guard_and_delete() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let base = repo.path.join("base.txt");
+        fs::write(&base, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "base.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let sub = repo.path.join("notes");
+        fs::create_dir_all(&sub).unwrap();
+        let f = sub.join("new.txt");
+        fs::write(&f, "hello trash\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["notes/new.txt".to_string()])
+            .await
+            .unwrap();
+        assert!(!f.exists());
+
+        let trash = list_trash(&runner, &repo.path).await.unwrap();
+        assert_eq!(trash.len(), 1);
+        let entry = &trash[0];
+        assert_eq!(entry.original_path, "notes/new.txt");
+        assert_eq!(entry.size_bytes, "hello trash\n".len() as u64);
+        assert!(!entry.destination_exists);
+        assert!(
+            entry.created_at.contains('T'),
+            "trash entries carry a dated timestamp: {}",
+            entry.created_at
+        );
+        let expected_id = backup.r#ref.rsplit('/').next().unwrap();
+        assert_eq!(entry.id, expected_id);
+
+        restore_trash(&runner, &repo.path, &entry.id, &entry.original_path, false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "hello trash\n");
+        assert!(list_trash(&runner, &repo.path).await.unwrap().is_empty());
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "an untracked-only backup is retired once its trash is restored"
+        );
+
+        // Discard again, then leave a newer file at the same path: restoring
+        // must refuse to overwrite it unless overwrite is requested.
+        fs::write(&f, "second copy\n").unwrap();
+        discard(&runner, &repo.path, &["notes/new.txt".to_string()])
+            .await
+            .unwrap();
+        fs::write(&f, "newer local file\n").unwrap();
+        let trash = list_trash(&runner, &repo.path).await.unwrap();
+        assert!(trash[0].destination_exists);
+        let err = restore_trash(
+            &runner,
+            &repo.path,
+            &trash[0].id,
+            &trash[0].original_path,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("already exists"),
+            "message: {}",
+            err.message
+        );
+        assert_eq!(fs::read_to_string(&f).unwrap(), "newer local file\n");
+
+        restore_trash(
+            &runner,
+            &repo.path,
+            &trash[0].id,
+            &trash[0].original_path,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "second copy\n");
+
+        // Delete removes the trashed copy and its now-empty backup record.
+        fs::remove_file(&f).unwrap();
+        fs::write(&f, "delete me\n").unwrap();
+        discard(&runner, &repo.path, &["notes/new.txt".to_string()])
+            .await
+            .unwrap();
+        let trash = list_trash(&runner, &repo.path).await.unwrap();
+        delete_trash(&runner, &repo.path, &trash[0].id, &trash[0].original_path)
+            .await
+            .unwrap();
+        assert!(!f.exists());
+        assert!(list_trash(&runner, &repo.path).await.unwrap().is_empty());
+        assert!(list_backups(&runner, &repo.path).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_restore_discard_backup_restores_mixed_tracked_and_untracked() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("tracked.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "tracked.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "v2\n").unwrap();
+        let untracked = repo.path.join("scratch.txt");
+        fs::write(&untracked, "draft\n").unwrap();
+
+        let backup = discard(
+            &runner,
+            &repo.path,
+            &["tracked.txt".to_string(), "scratch.txt".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v1\n");
+        assert!(!untracked.exists());
+
+        restore_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v2\n");
+        assert_eq!(fs::read_to_string(&untracked).unwrap(), "draft\n");
+    }
+
+    #[tokio::test]
+    async fn test_prune_removes_old_backup_records_and_trash() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let base = repo.path.join("base.txt");
+        fs::write(&base, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "base.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let untracked = repo.path.join("old-notes.txt");
+        fs::write(&untracked, "old draft\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["old-notes.txt".to_string()])
+            .await
+            .unwrap();
+        let id = backup.r#ref.rsplit('/').next().unwrap().to_string();
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        let record_path = git_dir.join("vantage-backups").join(format!("{id}.json"));
+        let content = fs::read_to_string(&record_path).unwrap();
+        let mut record: BackupRecord = serde_json::from_str(&content).unwrap();
+        record.created_at = (Utc::now() - chrono::Duration::days(40)).to_rfc3339();
+        fs::write(&record_path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+
+        let removed = prune_old_backups(&runner, &repo.path).await;
+        assert_eq!(removed, 1);
+        assert!(list_backups(&runner, &repo.path).await.unwrap().is_empty());
+        assert!(!record_path.exists(), "prune removes the metadata record");
+        assert!(
+            !git_dir.join("vantage-trash").join(&id).exists(),
+            "prune removes trash owned by the old backup"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_backup_actions_refuse_non_backup_refs() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let err = delete_backup(&runner, &repo.path, "refs/heads/main")
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid backup"), "{}", err.message);
+        let heads = runner
+            .run_read(&repo.path, &["rev-parse", "--verify", "refs/heads/main"])
+            .await
+            .unwrap();
+        assert!(
+            heads.success(),
+            "a branch ref must survive a rejected delete"
+        );
+
+        for bad in [
+            "../escape",
+            "refs/vantage/backup/../escape",
+            "refs/vantage/backup/a/b",
+            "refs/tags/v1",
+        ] {
+            assert!(delete_backup(&runner, &repo.path, bad).await.is_err());
+            assert!(restore_backup(&runner, &repo.path, bad).await.is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_trash_restore_rejects_traversal_and_symlinked_parents() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let base = repo.path.join("base.txt");
+        fs::write(&base, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "base.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let outside =
+            std::env::temp_dir().join(format!("vantage_outside_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(repo.path.join("linked")).unwrap();
+        let f = repo.path.join("linked").join("escape.txt");
+        fs::write(&f, "secret\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["linked/escape.txt".to_string()])
+            .await
+            .unwrap();
+        let id = backup.r#ref.rsplit('/').next().unwrap().to_string();
+        fs::remove_dir(repo.path.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.path.join("linked")).unwrap();
+
+        let err = restore_trash(&runner, &repo.path, &id, "linked/escape.txt", false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("symbolic link"),
+            "message: {}",
+            err.message
+        );
+        assert!(
+            !outside.join("escape.txt").exists(),
+            "restore must not write through a symlinked parent"
+        );
+
+        let err = restore_trash(&runner, &repo.path, &id, "../escape.txt", true)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid file path"), "{}", err.message);
+
+        let err = restore_trash(&runner, &repo.path, "../outside", "escape.txt", false)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid trash"), "{}", err.message);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

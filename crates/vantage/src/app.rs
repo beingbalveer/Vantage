@@ -80,6 +80,7 @@ pub enum RepoOp {
     Lines,
     Submodules,
     Lfs,
+    Recover,
 }
 
 impl RepoOp {
@@ -103,6 +104,7 @@ impl RepoOp {
             Self::SquashMerge => "Squash merging…",
             Self::ForcePush => "Force pushing…",
             Self::Operation => "Finishing operation…",
+            Self::Recover => "Recovering…",
             Self::Pull => "Pulling…",
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
@@ -146,7 +148,7 @@ impl WorktreeSourceMode {
 
 /// Side effect to run on the UI thread once an operation succeeds, with the
 /// value the operation produced (a commit's short SHA, or `()` for the rest).
-type SuccessHook<T> = Box<dyn FnOnce(&mut VantageApp, T)>;
+type SuccessHook<T> = Box<dyn FnOnce(&mut VantageApp, T, &mut Context<VantageApp>)>;
 
 /// The git call a branch prompt runs once the user submits a name.
 type BranchAction = Box<dyn FnOnce(&Backend, &str) -> anyhow::Result<()> + Send>;
@@ -188,7 +190,10 @@ impl<T> RepoOpReport<T> {
     }
 
     /// Run `hook` on the UI thread when the operation returns successfully.
-    pub fn on_success(mut self, hook: impl FnOnce(&mut VantageApp, T) + 'static) -> Self {
+    pub fn on_success(
+        mut self,
+        hook: impl FnOnce(&mut VantageApp, T, &mut Context<VantageApp>) + 'static,
+    ) -> Self {
         self.on_success = Some(Box::new(hook));
         self
     }
@@ -1278,6 +1283,8 @@ pub struct VantageApp {
     /// Conflict list dialog: unmerged paths of one repository with their
     /// per-file resolution actions.
     pub conflict_dialog: Option<ConflictDialog>,
+    /// Recovery browser: backup refs and trashed untracked files.
+    pub recovery_modal: Option<RecoveryModal>,
     /// Clone dialog: url, destination and whether git is running.
     pub is_clone_modal_open: bool,
     /// Create-repository dialog.
@@ -1568,6 +1575,7 @@ impl VantageApp {
             squash_body_focus: cx.focus_handle(),
             stash_modal: None,
             conflict_dialog: None,
+            recovery_modal: None,
             is_clone_modal_open: false,
             is_new_repo_modal_open: false,
             new_repo_name: FieldState::new(),
@@ -4264,7 +4272,7 @@ impl VantageApp {
             cx,
             RepoOp::Push,
             RepoOpReport::new(ok_message, format!("Push failed for {name}")).on_success(
-                move |app, ()| {
+                move |app, (), _cx| {
                     // A normal push only succeeds when no force push was
                     // needed, so a stale hint can go.
                     app.force_push_hints.remove(&repo_for_hint);
@@ -4513,7 +4521,7 @@ impl VantageApp {
                     format!("Amended the last commit in {name}"),
                     format!("Could not amend the last commit in {name}"),
                 )
-                .on_success(move |app, short: String| {
+                .on_success(move |app, short: String, _cx| {
                     // Spend only the draft this operation belongs to; another
                     // repository's composer stays untouched.
                     app.composers.clear_for(&record_repo);
@@ -4586,7 +4594,7 @@ impl VantageApp {
                 .auto_push(auto_push)
                 // The message is only spent once git accepted it, so a failed
                 // commit leaves the composer intact for a retry.
-                .on_success(move |app, short: String| {
+                .on_success(move |app, short: String, _cx| {
                     app.composers.clear_for(&record_repo);
                     // The commit spent these ticks; the rescan reports the real
                     // index state from here on.
@@ -4779,6 +4787,7 @@ impl VantageApp {
                 self.update_submodules(repo_id, cx);
             }
             ContextAction::ManageStashes { repo_id } => self.open_stash_modal(repo_id, cx),
+            ContextAction::RecoverChanges { repo_id } => self.open_recovery_modal(repo_id, cx),
             ContextAction::ViewOnGitHub { repo_id } => self.open_repo_page(repo_id, cx),
             ContextAction::RemoveFromList { repo_id } => self.ask_forget_repo(repo_id, cx),
             ContextAction::RevealInFinder { repo_id } => self.reveal_repo(repo_id, cx),
@@ -5217,7 +5226,7 @@ impl VantageApp {
                                 format!("Rebased onto {target_for_message}.")
                             }
                         })
-                        .on_success(move |app, outcome: RebaseOutcome| {
+                        .on_success(move |app, outcome: RebaseOutcome, _cx| {
                             if outcome.force_push_required {
                                 app.force_push_hints.insert(repo_for_hint.clone());
                             }
@@ -5258,7 +5267,7 @@ impl VantageApp {
                             format!("Squashed {branch_for_message} into the current branch.")
                         }
                     })
-                    .on_success(move |app, conflicted| {
+                    .on_success(move |app, conflicted, _cx| {
                         if conflicted {
                             app.pending_squash_merges
                                 .insert(pending.repo_id.clone(), pending);
@@ -5280,7 +5289,7 @@ impl VantageApp {
                         "Force pushed with --force-with-lease".to_string(),
                         "Could not force push".to_string(),
                     )
-                    .on_success(move |app, ()| {
+                    .on_success(move |app, (), _cx| {
                         app.force_push_hints.remove(&repo_for_hint);
                     }),
                     move |backend, id| backend.force_push(id),
@@ -5315,7 +5324,7 @@ impl VantageApp {
                     cx,
                     op_kind,
                     RepoOpReport::new(label, "Could not abort the operation".to_string())
-                        .on_success(move |app, ()| {
+                        .on_success(move |app, (), _cx| {
                             app.pending_squash_merges.remove(&repo_for_cleanup);
                             app.force_push_hints.remove(&repo_for_cleanup);
                             if app
@@ -5376,7 +5385,7 @@ impl VantageApp {
                         format!("Checked out {short}"),
                         format!("Could not check out {short}"),
                     )
-                    .on_success(move |app, ()| {
+                    .on_success(move |app, (), _cx| {
                         if let Some(branch) = return_to {
                             app.detached_from.insert(id, branch);
                         }
@@ -5410,7 +5419,7 @@ impl VantageApp {
                         format!("Undid {short} — its changes are back in Changes"),
                         "Could not undo the commit".to_string(),
                     )
-                    .on_success(|app, ()| {
+                    .on_success(|app, (), _cx| {
                         app.last_commit = None;
                         app.inspector_tab = InspectorTab::Changes;
                     }),
@@ -5515,7 +5524,7 @@ impl VantageApp {
                         format!("Resolved {resolved_path} ({side_name})"),
                         format!("Could not resolve {resolved_path}"),
                     )
-                    .on_success(move |app, ()| {
+                    .on_success(move |app, (), _cx| {
                         // Only the row git actually resolved leaves the list;
                         // a concurrent external resolution of another path is
                         // re-read by the rescan that follows.
@@ -5541,7 +5550,7 @@ impl VantageApp {
                         "Continued the operation".to_string(),
                         "Could not continue the operation".to_string(),
                     )
-                    .on_success(move |app, ()| {
+                    .on_success(move |app, (), _cx| {
                         if app
                             .conflict_dialog
                             .as_ref()
@@ -5567,6 +5576,120 @@ impl VantageApp {
                 if self.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
                     self.commit_selected_inner(true, cx);
                 }
+            }
+            ConfirmAction::RestoreBackup {
+                repo_id,
+                backup_ref,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let modal_repo = repo_id.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Recover,
+                    RepoOpReport::new(
+                        "Restored the backup".to_string(),
+                        "Could not restore the backup".to_string(),
+                    )
+                    .on_success(move |app, (), cx| {
+                        app.reload_recovery_modal(&modal_repo, cx);
+                    }),
+                    move |backend, id| backend.restore_backup(id, &backup_ref),
+                );
+            }
+            ConfirmAction::DeleteBackup {
+                repo_id,
+                backup_ref,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let modal_repo = repo_id.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Recover,
+                    RepoOpReport::new(
+                        "Deleted the backup".to_string(),
+                        "Could not delete the backup".to_string(),
+                    )
+                    .on_success(move |app, (), cx| {
+                        app.reload_recovery_modal(&modal_repo, cx);
+                    }),
+                    move |backend, id| backend.delete_backup(id, &backup_ref),
+                );
+            }
+            ConfirmAction::PruneBackups { repo_id } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let modal_repo = repo_id.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Recover,
+                    RepoOpReport::new(
+                        "Pruned backups older than 30 days".to_string(),
+                        "Could not prune old backups".to_string(),
+                    )
+                    .on_success(move |app, (), cx| {
+                        app.reload_recovery_modal(&modal_repo, cx);
+                    }),
+                    move |backend, id| backend.prune_backups(id).map(|_| ()),
+                );
+            }
+            ConfirmAction::RestoreTrash {
+                repo_id,
+                trash_id,
+                original_path,
+                overwrite,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let modal_repo = repo_id.clone();
+                let label = original_path.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Recover,
+                    RepoOpReport::new(
+                        format!("Restored {label}"),
+                        format!("Could not restore {label}"),
+                    )
+                    .on_success(move |app, (), cx| {
+                        app.reload_recovery_modal(&modal_repo, cx);
+                    }),
+                    move |backend, id| {
+                        backend.restore_trash(id, &trash_id, &original_path, overwrite)
+                    },
+                );
+            }
+            ConfirmAction::DeleteTrash {
+                repo_id,
+                trash_id,
+                original_path,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let modal_repo = repo_id.clone();
+                let label = original_path.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Recover,
+                    RepoOpReport::new(
+                        format!("Deleted trashed {label}"),
+                        format!("Could not delete trashed {label}"),
+                    )
+                    .on_success(move |app, (), cx| {
+                        app.reload_recovery_modal(&modal_repo, cx);
+                    }),
+                    move |backend, id| backend.delete_trash(id, &trash_id, &original_path),
+                );
             }
         }
         cx.notify();
@@ -5628,6 +5751,217 @@ impl VantageApp {
         self.stash_modal = None;
         self.restore_focus = true;
         cx.notify();
+    }
+
+    /// Open the recovery browser for one repository: its backup refs and
+    /// trashed untracked files. It opens in a loading state immediately, so a
+    /// late result cannot reopen a dialog the user already closed.
+    pub fn open_recovery_modal(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let request = self.begin_load(repo_id.to_string(), LoadKind::Recovery);
+        self.recovery_modal = Some(RecoveryModal::loading(request.clone(), repo_id));
+        self.spawn_recovery_load(request, cx);
+        cx.notify();
+    }
+
+    pub fn close_recovery_modal(&mut self, cx: &mut Context<Self>) {
+        self.recovery_modal = None;
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    fn spawn_recovery_load(&mut self, request: LoadRequest, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            apply_recovery_result(
+                self.recovery_modal.as_mut(),
+                &request,
+                Err("vantage-core engine unavailable".to_string()),
+            );
+            return;
+        };
+        let load_id = request.repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { backend.recovery(&load_id) })
+                .await;
+            let loaded = loaded.map_err(|error| format!("{error:#}"));
+            this.update(cx, |app, cx| {
+                if apply_recovery_result(app.recovery_modal.as_mut(), &request, loaded) {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Refresh the recovery browser after a restore/delete while it stays open.
+    fn reload_recovery_modal(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let matches = self
+            .recovery_modal
+            .as_ref()
+            .is_some_and(|modal| modal.repo_id == repo_id);
+        if !matches {
+            return;
+        }
+        let request = self.begin_load(repo_id.to_string(), LoadKind::Recovery);
+        if let Some(modal) = self.recovery_modal.as_mut() {
+            modal.request = request.clone();
+            modal.loading = true;
+            modal.error = None;
+        }
+        self.spawn_recovery_load(request, cx);
+        cx.notify();
+    }
+
+    /// Ask before restoring one backup. History backups reset tracked files and
+    /// require a clean tree; discard backups only put back what they captured.
+    pub fn ask_restore_backup(
+        &mut self,
+        repo_id: &str,
+        backup: &vantage_core::state::BackupInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let history = matches!(
+            backup.kind.as_str(),
+            "reset" | "amend" | "undo" | "squash" | "reorder"
+        );
+        let body = if history {
+            format!(
+                "Restoring this {} backup moves HEAD back to the backed-up commit and resets tracked files. \
+                 The working tree must be clean: commit, stash, or discard uncommitted changes first.",
+                backup.kind
+            )
+        } else if backup.kind == "discard" {
+            "Restoring this discard backup puts the discarded file contents back in the working tree. \
+             Newer uncommitted edits to those files are replaced; trashed untracked files move back when their path is free."
+                .to_string()
+        } else {
+            "This restores the repository state captured by the backup.".to_string()
+        };
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Restore this {} backup?", backup.kind),
+            body,
+            label: "Restore",
+            action: ConfirmAction::RestoreBackup {
+                repo_id: repo_id.to_string(),
+                backup_ref: backup.r#ref.clone(),
+            },
+        });
+        cx.notify();
+    }
+
+    pub fn ask_delete_backup(
+        &mut self,
+        repo_id: &str,
+        backup: &vantage_core::state::BackupInfo,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm = Some(ConfirmPrompt {
+            title: "Delete this backup?".to_string(),
+            body: format!(
+                "This permanently removes the {} backup \"{}\" and any trashed files it holds. It cannot be undone.",
+                backup.kind, backup.description
+            ),
+            label: "Delete",
+            action: ConfirmAction::DeleteBackup {
+                repo_id: repo_id.to_string(),
+                backup_ref: backup.r#ref.clone(),
+            },
+        });
+        cx.notify();
+    }
+
+    pub fn ask_prune_backups(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.confirm = Some(ConfirmPrompt {
+            title: "Prune old backups?".to_string(),
+            body: "Removes backups older than 30 days, including any trashed files they hold. \
+                   Newer backups stay."
+                .to_string(),
+            label: "Prune",
+            action: ConfirmAction::PruneBackups {
+                repo_id: repo_id.to_string(),
+            },
+        });
+        cx.notify();
+    }
+
+    pub fn ask_restore_trash(
+        &mut self,
+        repo_id: &str,
+        entry: &vantage_core::state::TrashEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, body, label) = if entry.destination_exists {
+            (
+                format!("Overwrite {}?", entry.original_path),
+                format!(
+                    "A file already exists at {}. Restoring the trashed copy replaces it.",
+                    entry.original_path
+                ),
+                "Overwrite",
+            )
+        } else {
+            (
+                format!("Restore {}?", entry.original_path),
+                format!(
+                    "The trashed file moves back to {} in the repository.",
+                    entry.original_path
+                ),
+                "Restore",
+            )
+        };
+        self.confirm = Some(ConfirmPrompt {
+            title,
+            body,
+            label,
+            action: ConfirmAction::RestoreTrash {
+                repo_id: repo_id.to_string(),
+                trash_id: entry.id.clone(),
+                original_path: entry.original_path.clone(),
+                overwrite: entry.destination_exists,
+            },
+        });
+        cx.notify();
+    }
+
+    pub fn ask_delete_trash(
+        &mut self,
+        repo_id: &str,
+        entry: &vantage_core::state::TrashEntry,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Delete trashed {}?", entry.original_path),
+            body: "The trashed copy is permanently deleted and cannot be restored.".to_string(),
+            label: "Delete",
+            action: ConfirmAction::DeleteTrash {
+                repo_id: repo_id.to_string(),
+                trash_id: entry.id.clone(),
+                original_path: entry.original_path.clone(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Reveal the repository's trash folder in the platform file manager.
+    pub fn open_trash_folder(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            self.show_error_toast("The Git engine is unavailable.".to_string(), cx);
+            return;
+        };
+        match backend.trash_dir(repo_id) {
+            Ok(path) => match spawn_external(vantage_core::detect::reveal_in_file_manager(&path)) {
+                Ok(()) => cx.notify(),
+                Err(error) => {
+                    self.show_error_toast(format!("Could not open the trash folder: {error}"), cx)
+                }
+            },
+            Err(error) => {
+                self.show_error_toast(format!("Could not find the trash folder: {error:#}"), cx)
+            }
+        }
     }
 
     /// Apply a stash and drop it, then rescan.
@@ -6439,7 +6773,7 @@ impl VantageApp {
                         "Created the squash commit".to_string(),
                         "Could not continue the squash merge".to_string(),
                     )
-                    .on_success(move |app, ()| {
+                    .on_success(move |app, (), _cx| {
                         app.pending_squash_merges.remove(&repo_for_cleanup);
                     }),
                     move |backend, id| backend.squash_merge_continue(id, &message),
@@ -6465,7 +6799,7 @@ impl VantageApp {
                     "Operation finished".to_string()
                 }
             })
-            .on_success(move |app, force_push| {
+            .on_success(move |app, force_push, _cx| {
                 if force_push {
                     app.force_push_hints.insert(repo_for_hint.clone());
                 }
@@ -8099,6 +8433,380 @@ impl VantageApp {
             )
     }
 
+    /// Recovery browser: backup refs above trashed untracked files, each with
+    /// restore and delete actions.
+    fn render_recovery_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let Some(modal) = self.recovery_modal.clone() else {
+            return div();
+        };
+        if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.modal_focus);
+        }
+
+        let mut content = div().flex().flex_col().gap(px(10.0)).w_full();
+        if modal.loading {
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(18.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
+                    .child("Loading backups and trash…"),
+            );
+        } else if let Some(error) = &modal.error {
+            content = content.child(
+                overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
+                    .child(format!("Could not load recovery entries: {error}")),
+            );
+        } else {
+            let mut backups = div().flex().flex_col().gap(px(4.0)).w_full().child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(11.5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.muted)
+                    .child("BACKUPS"),
+            );
+            if modal.backups.is_empty() {
+                backups = backups.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .py(px(14.0))
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.field)
+                        .text_size(px(12.5))
+                        .text_color(t.muted)
+                        .child("No backups in this repository yet."),
+                );
+            }
+            for (index, backup) in modal.backups.iter().enumerate() {
+                let backup_for_restore = backup.clone();
+                let backup_for_delete = backup.clone();
+                let repo_for_restore = modal.repo_id.clone();
+                let repo_for_delete = modal.repo_id.clone();
+                backups = backups.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .w_full()
+                        .min_h(px(44.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(OVERLAY_ROW_RADIUS))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.tile)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(W_MEDIUM)
+                                        .text_color(t.text)
+                                        .truncate()
+                                        .child(backup.description.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(REPOGLANCE_FONT_MONO)
+                                        .text_size(px(11.0))
+                                        .text_color(t.muted)
+                                        .child(format!(
+                                            "{} · {}",
+                                            backup.kind,
+                                            recovery_time_label(&backup.created_at)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "recovery-restore-{index}"
+                                        )))
+                                        .debug_selector(move || format!("recovery-restore-{index}"))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(crate::ui::HIT_TARGET_MIN))
+                                        .px(px(10.0))
+                                        .rounded(px(OVERLAY_ROW_RADIUS))
+                                        .border_1()
+                                        .border_color(t.line)
+                                        .bg(t.tile)
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_weight(W_MEDIUM)
+                                        .text_color(t.text2)
+                                        .hover(move |s| s.bg(t.hover))
+                                        .child("Restore")
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.ask_restore_backup(
+                                                &repo_for_restore,
+                                                &backup_for_restore,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "recovery-delete-{index}"
+                                        )))
+                                        .debug_selector(move || format!("recovery-delete-{index}"))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(crate::ui::HIT_TARGET_MIN))
+                                        .px(px(10.0))
+                                        .rounded(px(OVERLAY_ROW_RADIUS))
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_weight(W_MEDIUM)
+                                        .text_color(t.diverged.fg)
+                                        .hover(move |s| s.bg(t.diverged.bg))
+                                        .child("Delete")
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.ask_delete_backup(
+                                                &repo_for_delete,
+                                                &backup_for_delete,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                );
+            }
+
+            let mut trash = div().flex().flex_col().gap(px(4.0)).w_full().child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(11.5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.muted)
+                    .child("TRASH"),
+            );
+            if modal.trash.is_empty() {
+                trash = trash.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .py(px(14.0))
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.field)
+                        .text_size(px(12.5))
+                        .text_color(t.muted)
+                        .child("No trashed untracked files."),
+                );
+            }
+            for (index, entry) in modal.trash.iter().enumerate() {
+                let entry_for_restore = entry.clone();
+                let entry_for_delete = entry.clone();
+                let repo_for_restore = modal.repo_id.clone();
+                let repo_for_delete = modal.repo_id.clone();
+                let meta = format!(
+                    "{} · {}{}",
+                    recovery_time_label(&entry.created_at),
+                    format_trash_size(entry.size_bytes),
+                    if entry.destination_exists {
+                        " · path exists (will confirm overwrite)"
+                    } else {
+                        ""
+                    }
+                );
+                trash = trash.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .w_full()
+                        .min_h(px(44.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(OVERLAY_ROW_RADIUS))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.tile)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .font_family(REPOGLANCE_FONT_MONO)
+                                        .text_size(px(12.0))
+                                        .font_weight(W_MEDIUM)
+                                        .text_color(t.text)
+                                        .truncate()
+                                        .child(entry.original_path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(REPOGLANCE_FONT_MONO)
+                                        .text_size(px(11.0))
+                                        .text_color(t.muted)
+                                        .truncate()
+                                        .child(meta),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "trash-restore-{index}"
+                                        )))
+                                        .debug_selector(move || format!("trash-restore-{index}"))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(crate::ui::HIT_TARGET_MIN))
+                                        .px(px(10.0))
+                                        .rounded(px(OVERLAY_ROW_RADIUS))
+                                        .border_1()
+                                        .border_color(t.line)
+                                        .bg(t.tile)
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_weight(W_MEDIUM)
+                                        .text_color(t.text2)
+                                        .hover(move |s| s.bg(t.hover))
+                                        .child("Restore")
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.ask_restore_trash(
+                                                &repo_for_restore,
+                                                &entry_for_restore,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "trash-delete-{index}"
+                                        )))
+                                        .debug_selector(move || format!("trash-delete-{index}"))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(crate::ui::HIT_TARGET_MIN))
+                                        .px(px(10.0))
+                                        .rounded(px(OVERLAY_ROW_RADIUS))
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_weight(W_MEDIUM)
+                                        .text_color(t.diverged.fg)
+                                        .hover(move |s| s.bg(t.diverged.bg))
+                                        .child("Delete")
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.ask_delete_trash(
+                                                &repo_for_delete,
+                                                &entry_for_delete,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                );
+            }
+
+            content = content.child(
+                div()
+                    .id("recovery-list")
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .max_h(px(360.0))
+                    .overflow_y_scroll()
+                    .child(backups)
+                    .child(trash),
+            );
+        }
+
+        let open_repo = modal.repo_id.clone();
+        let prune_repo = modal.repo_id.clone();
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.close_recovery_modal(cx)),
+            )
+            .child(
+                overlay_card(&theme, 560.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .debug_selector(|| "recovery-modal".to_string())
+                    .child(overlay_header(&theme, "Recover changes"))
+                    .child(overlay_content().child(content))
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Open trash folder", None)
+                                    .id("recovery-open-trash")
+                                    .debug_selector(|| "recovery-open-trash".to_string())
+                                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                                        this.open_trash_folder(&open_repo, cx);
+                                    })),
+                            )
+                            .child(
+                                crate::ui::secondary_button(&theme, "Prune old", None)
+                                    .id("recovery-prune")
+                                    .debug_selector(|| "recovery-prune".to_string())
+                                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                                        this.ask_prune_backups(&prune_repo, cx);
+                                    })),
+                            )
+                            .child(
+                                crate::ui::secondary_button(&theme, "Close", None)
+                                    .id("recovery-close")
+                                    .debug_selector(|| "recovery-close".to_string())
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.close_recovery_modal(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     /// Dialog for starting a repository: name, folder, and a starter ignore file.
     fn render_new_repo_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
@@ -9723,7 +10431,7 @@ impl VantageApp {
                 ),
                 format!("Could not {verb} the selected lines in {path}"),
             )
-            .on_success(|app, ()| app.line_selection = None),
+            .on_success(|app, (), _cx| app.line_selection = None),
             move |backend, repo_id| backend.partial_lines(repo_id, &task_path, &request, action),
         );
     }
@@ -9754,7 +10462,7 @@ impl VantageApp {
                 format!("Undid {short} — its changes are back in Changes"),
                 "Could not undo the commit".to_string(),
             )
-            .on_success(|app, ()| app.last_commit = None),
+            .on_success(|app, (), _cx| app.last_commit = None),
             move |backend, repo_id| backend.undo_commit(repo_id),
         );
     }
@@ -9809,11 +10517,13 @@ impl VantageApp {
                                 | RepoOp::Commit
                                 | RepoOp::Continue
                                 | RepoOp::ForcePush
+                                | RepoOp::Discard
                                 | RepoOp::Merge
                                 | RepoOp::Operation
                                 | RepoOp::Pull
                                 | RepoOp::Resolve
                                 | RepoOp::Rebase
+                                | RepoOp::Recover
                                 | RepoOp::Revert
                                 | RepoOp::Rewrite
                                 | RepoOp::SquashMerge
@@ -9831,7 +10541,7 @@ impl VantageApp {
                             RepoOpMessage::FromResult(message) => message(&value),
                         };
                         if let Some(on_success) = report.on_success {
-                            on_success(app, value);
+                            on_success(app, value, cx);
                         }
                         if report.auto_push {
                             if let Some(repo) = app.repos.iter().find(|repo| repo.id == id).cloned()
@@ -10875,6 +11585,7 @@ impl VantageApp {
             || self.is_new_repo_modal_open
             || self.stash_modal.is_some()
             || self.conflict_dialog.is_some()
+            || self.recovery_modal.is_some()
             || self.confirm.is_some()
             || self.lfs_prompt.is_some()
             || self.squash_prompt.is_some()
@@ -11179,6 +11890,8 @@ impl VantageApp {
             self.close_new_repo_modal(cx);
         } else if self.stash_modal.is_some() {
             self.close_stash_modal(cx);
+        } else if self.recovery_modal.is_some() {
+            self.close_recovery_modal(cx);
         }
     }
 
@@ -11784,6 +12497,10 @@ impl Render for VantageApp {
             let modal = self.render_stash_modal(window, cx);
             root = root.child(deferred(modal));
         }
+        if self.recovery_modal.is_some() {
+            let modal = self.render_recovery_modal(window, cx);
+            root = root.child(deferred(modal));
+        }
         if self.is_new_repo_modal_open {
             let modal = self.render_new_repo_modal(window, cx);
             root = root.child(deferred(modal));
@@ -11870,6 +12587,7 @@ pub enum LoadKind {
     Compare { base: String, other: String },
     Stashes,
     Conflicts,
+    Recovery,
 }
 
 /// Why a clone attempt did not register a repository.
@@ -11925,6 +12643,64 @@ impl StashModal {
             request,
         }
     }
+}
+
+/// The recovery browser: backup refs and trashed untracked files.
+#[derive(Clone, Debug)]
+pub struct RecoveryModal {
+    pub repo_id: String,
+    pub backups: Vec<vantage_core::state::BackupInfo>,
+    pub trash: Vec<vantage_core::state::TrashEntry>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub request: LoadRequest,
+}
+
+impl RecoveryModal {
+    fn loading(request: LoadRequest, repo_id: &str) -> Self {
+        Self {
+            repo_id: repo_id.to_string(),
+            backups: Vec::new(),
+            trash: Vec::new(),
+            loading: true,
+            error: None,
+            request,
+        }
+    }
+}
+
+/// Apply a finished recovery load only while the dialog still waits on it.
+fn apply_recovery_result(
+    modal: Option<&mut RecoveryModal>,
+    request: &LoadRequest,
+    result: Result<
+        (
+            Vec<vantage_core::state::BackupInfo>,
+            Vec<vantage_core::state::TrashEntry>,
+        ),
+        String,
+    >,
+) -> bool {
+    let Some(modal) = modal else {
+        return false;
+    };
+    if modal.request != *request {
+        return false;
+    }
+    modal.loading = false;
+    match result {
+        Ok((backups, trash)) => {
+            modal.backups = backups;
+            modal.trash = trash;
+            modal.error = None;
+        }
+        Err(error) => {
+            modal.backups.clear();
+            modal.trash.clear();
+            modal.error = Some(error);
+        }
+    }
+    true
 }
 
 /// Apply a finished stash load only while the dialog still waits on it.
@@ -12103,7 +12879,7 @@ pub struct SquashPrompt {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
     DiscardRepository {
         repo_id: String,
@@ -12178,6 +12954,28 @@ pub enum ConfirmAction {
         repo_id: String,
         sha: String,
         up: bool,
+    },
+    RestoreBackup {
+        repo_id: String,
+        backup_ref: String,
+    },
+    DeleteBackup {
+        repo_id: String,
+        backup_ref: String,
+    },
+    PruneBackups {
+        repo_id: String,
+    },
+    RestoreTrash {
+        repo_id: String,
+        trash_id: String,
+        original_path: String,
+        overwrite: bool,
+    },
+    DeleteTrash {
+        repo_id: String,
+        trash_id: String,
+        original_path: String,
     },
 }
 
@@ -12751,6 +13549,9 @@ impl ContextMenu {
                             repo_id: repo_id.clone(),
                         });
                     }
+                    actions.push(ContextAction::RecoverChanges {
+                        repo_id: repo_id.clone(),
+                    });
                 } else {
                     actions.push(ContextAction::UpdateFromDefault {
                         repo_id: repo_id.clone(),
@@ -12763,6 +13564,9 @@ impl ContextMenu {
                             repo_id: repo_id.clone(),
                         });
                     }
+                    actions.push(ContextAction::RecoverChanges {
+                        repo_id: repo_id.clone(),
+                    });
                     actions.push(ContextAction::ViewOnGitHub {
                         repo_id: repo_id.clone(),
                     });
@@ -12984,6 +13788,9 @@ pub enum ContextAction {
     ManageStashes {
         repo_id: String,
     },
+    RecoverChanges {
+        repo_id: String,
+    },
     ViewOnGitHub {
         repo_id: String,
     },
@@ -13100,6 +13907,7 @@ impl ContextAction {
             Self::UpdateFromDefault { .. } => "Update from default branch",
             Self::UpdateSubmodules { .. } => "Update submodules",
             Self::ManageStashes { .. } => "Manage stashes…",
+            Self::RecoverChanges { .. } => "Recover changes…",
             Self::ViewOnGitHub { .. } => "View on GitHub",
             Self::RemoveFromList { .. } => "Remove from list",
             Self::RevealInFinder { .. } => "Reveal in Finder",
@@ -13158,6 +13966,7 @@ impl ContextAction {
             | Self::UpdateFromDefault { repo_id }
             | Self::UpdateSubmodules { repo_id }
             | Self::ManageStashes { repo_id }
+            | Self::RecoverChanges { repo_id }
             | Self::ViewOnGitHub { repo_id }
             | Self::RemoveFromList { repo_id }
             | Self::RevealInFinder { repo_id }
@@ -13755,6 +14564,32 @@ fn spawn_external(
 
 /// One line naming the repositories a batch add could not add, capped so the
 /// modal stays readable when a whole folder is broken.
+/// Short label for an ISO-8601 backup/trash timestamp: `YYYY-MM-DD HH:MM`.
+fn recovery_time_label(iso: &str) -> String {
+    if iso.len() >= 16 && iso.as_bytes().get(10) == Some(&b'T') && iso.is_ascii() {
+        format!("{} {}", &iso[..10], &iso[11..16])
+    } else {
+        iso.to_string()
+    }
+}
+
+/// Human-readable size for a trashed file.
+fn format_trash_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value < KB {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{:.1} KB", value / KB)
+    } else if value < GB {
+        format!("{:.1} MB", value / MB)
+    } else {
+        format!("{:.1} GB", value / GB)
+    }
+}
+
 fn scan_failure_message(added: usize, failures: &[(String, String)]) -> String {
     let total = added + failures.len();
     let mut message = if added == 0 {
@@ -17859,6 +18694,7 @@ mod tests {
                 ("Stash all changes", false),
                 ("Restore latest stash", false),
                 ("Discard all changes", true),
+                ("Recover changes…", false),
                 ("Rename repository…", false),
             ]
         );
@@ -17872,6 +18708,9 @@ mod tests {
                     repo_id: "repo-1".to_string(),
                 },
                 ContextAction::DiscardRepo {
+                    repo_id: "repo-1".to_string(),
+                },
+                ContextAction::RecoverChanges {
                     repo_id: "repo-1".to_string(),
                 },
                 ContextAction::RenameRepo {
@@ -17890,6 +18729,7 @@ mod tests {
                 ("Update from default branch", false),
                 ("Update submodules", false),
                 ("Manage stashes…", false),
+                ("Recover changes…", false),
                 ("View on GitHub", false),
                 ("Remove from list", true),
                 ("Reveal in Finder", false),
@@ -17908,6 +18748,9 @@ mod tests {
                     repo_id: "repo-1".to_string(),
                 },
                 ContextAction::ManageStashes {
+                    repo_id: "repo-1".to_string(),
+                },
+                ContextAction::RecoverChanges {
                     repo_id: "repo-1".to_string(),
                 },
                 ContextAction::ViewOnGitHub {
@@ -19884,5 +20727,182 @@ mod tests {
                 assert!(!app.settings.auto_push_repos.contains("repo-1"));
             });
         });
+    }
+    #[test]
+    fn recovery_result_requires_the_matching_load_request() {
+        let request = LoadRequest {
+            generation: 7,
+            repo_id: "repo-1".to_string(),
+            kind: LoadKind::Recovery,
+        };
+        let mut modal = RecoveryModal::loading(request.clone(), "repo-1");
+        let stale = LoadRequest {
+            generation: 6,
+            ..request.clone()
+        };
+        let loaded = (
+            vec![vantage_core::state::BackupInfo {
+                r#ref: "refs/vantage/backup/1-discard".to_string(),
+                created_at: "2026-12-21T10:30:00+00:00".to_string(),
+                kind: "discard".to_string(),
+                description: "Discarded 1 files".to_string(),
+            }],
+            vec![vantage_core::state::TrashEntry {
+                id: "1".to_string(),
+                original_path: "notes.txt".to_string(),
+                created_at: "2026-12-21T10:30:00+00:00".to_string(),
+                size_bytes: 12,
+                destination_exists: false,
+            }],
+        );
+
+        assert!(!apply_recovery_result(
+            Some(&mut modal),
+            &stale,
+            Ok(loaded.clone())
+        ));
+        assert!(modal.loading, "a stale reply leaves the dialog loading");
+        assert!(modal.backups.is_empty());
+
+        assert!(apply_recovery_result(
+            Some(&mut modal),
+            &request,
+            Ok(loaded)
+        ));
+        assert!(!modal.loading);
+        assert_eq!(modal.backups.len(), 1);
+        assert_eq!(modal.trash.len(), 1);
+        assert!(modal.error.is_none());
+
+        assert!(apply_recovery_result(
+            Some(&mut modal),
+            &request,
+            Err("permission denied".to_string())
+        ));
+        assert_eq!(modal.error.as_deref(), Some("permission denied"));
+        assert!(modal.backups.is_empty());
+        assert!(modal.trash.is_empty());
+        assert!(!apply_recovery_result(
+            None,
+            &request,
+            Ok((Vec::new(), Vec::new()))
+        ));
+    }
+
+    #[test]
+    fn recovery_labels_format_time_and_sizes_compactly() {
+        assert_eq!(
+            recovery_time_label("2026-12-21T10:30:00+00:00"),
+            "2026-12-21 10:30"
+        );
+        assert_eq!(recovery_time_label("not-a-date"), "not-a-date");
+        assert_eq!(format_trash_size(0), "0 B");
+        assert_eq!(format_trash_size(1023), "1023 B");
+        assert_eq!(format_trash_size(1536), "1.5 KB");
+        assert_eq!(format_trash_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[gpui::test]
+    fn recovery_browser_lists_backups_and_trash_with_confirm_actions(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        let request = LoadRequest {
+            generation: 1,
+            repo_id: "repo-1".to_string(),
+            kind: LoadKind::Recovery,
+        };
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.recovery_modal = Some(RecoveryModal {
+                    repo_id: "repo-1".to_string(),
+                    backups: vec![vantage_core::state::BackupInfo {
+                        r#ref: "refs/vantage/backup/123-discard".to_string(),
+                        created_at: "2026-12-21T10:30:00+00:00".to_string(),
+                        kind: "discard".to_string(),
+                        description: "Discarded 1 files".to_string(),
+                    }],
+                    trash: vec![vantage_core::state::TrashEntry {
+                        id: "123".to_string(),
+                        original_path: "notes/new.txt".to_string(),
+                        created_at: "2026-12-21T10:30:00+00:00".to_string(),
+                        size_bytes: 1536,
+                        destination_exists: true,
+                    }],
+                    loading: false,
+                    error: None,
+                    request,
+                });
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        assert!(
+            window.debug_bounds("recovery-modal").is_some(),
+            "the recovery browser renders"
+        );
+        for id in [
+            "recovery-restore-0",
+            "recovery-delete-0",
+            "trash-restore-0",
+            "trash-delete-0",
+            "recovery-open-trash",
+            "recovery-prune",
+            "recovery-close",
+        ] {
+            assert!(window.debug_bounds(id).is_some(), "{id} is drawn");
+        }
+
+        let restore = window
+            .debug_bounds("recovery-restore-0")
+            .expect("backup restore button");
+        window.simulate_click(restore.center(), Modifiers::none());
+        draw(window);
+        let confirm = window.update(|_window, cx| app.read(cx).confirm.clone());
+        let confirm = confirm.expect("restoring a backup asks for confirmation");
+        assert_eq!(confirm.label, "Restore");
+        assert_eq!(
+            confirm.action,
+            ConfirmAction::RestoreBackup {
+                repo_id: "repo-1".to_string(),
+                backup_ref: "refs/vantage/backup/123-discard".to_string(),
+            }
+        );
+
+        // Escape closes the confirmation first and leaves the browser open.
+        window.simulate_keystrokes("escape");
+        draw(window);
+        let still_open = window.update(|_window, cx| {
+            let app = app.read(cx);
+            (app.confirm.is_none(), app.recovery_modal.is_some())
+        });
+        assert_eq!(still_open, (true, true));
+
+        let trash_restore = window
+            .debug_bounds("trash-restore-0")
+            .expect("trash restore button");
+        window.simulate_click(trash_restore.center(), Modifiers::none());
+        draw(window);
+        let confirm = window
+            .update(|_window, cx| app.read(cx).confirm.clone())
+            .expect("restoring over an existing path asks to confirm");
+        assert_eq!(confirm.label, "Overwrite");
+        assert_eq!(
+            confirm.action,
+            ConfirmAction::RestoreTrash {
+                repo_id: "repo-1".to_string(),
+                trash_id: "123".to_string(),
+                original_path: "notes/new.txt".to_string(),
+                overwrite: true,
+            }
+        );
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).recovery_modal.is_none()),
+            "Escape closes the recovery browser when no confirmation is open"
+        );
     }
 }

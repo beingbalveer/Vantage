@@ -507,6 +507,20 @@ pub struct BackupInfo {
     pub description: String,
 }
 
+/// One untracked file kept in the repository's trash folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashEntry {
+    /// Trash directory / backup id that holds the file.
+    pub id: String,
+    /// Repository-relative path the file had before it was discarded.
+    pub original_path: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    /// Whether restoring would overwrite something already in the working tree.
+    pub destination_exists: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StashEntry {
