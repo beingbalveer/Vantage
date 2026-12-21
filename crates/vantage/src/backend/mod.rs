@@ -23,8 +23,8 @@ use tokio::runtime::Runtime;
 use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
 use vantage_core::git::ops;
 use vantage_core::git::refs::{
-    checkout_branch, create_branch, create_tag, delete_branch, delete_tag, has_upstream,
-    is_commit_on_remote, list_branches, list_tags, merge_into_current, push_all_tags, push_tag,
+    checkout_branch, commit_exists, create_branch, create_tag, delete_branch, delete_tag,
+    has_upstream, list_branches, list_tags, merge_into_current, push_all_tags, push_tag,
     rename_branch, sync_fetch, sync_pull, sync_push, PullStrategy, TagInfo,
 };
 pub use vantage_core::git::refs::{BranchDeleteOutcome, TagDeleteOutcome};
@@ -379,6 +379,24 @@ impl Backend {
         self.runtime
             .block_on(checkout_branch(&self.runner, &path, branch))?;
         Ok(())
+    }
+
+    /// Check out a commit directly, leaving HEAD detached at it.
+    pub fn checkout_commit(&self, repo_id: &str, sha: &str) -> Result<()> {
+        let path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::checkout_commit(&self.runner, &path, sha))?;
+        Ok(())
+    }
+
+    /// Whether `sha` still resolves to a commit in one repository. Commit
+    /// prompts re-check it before writing, since history can move while a
+    /// dialog is open.
+    pub fn commit_exists(&self, repo_id: &str, sha: &str) -> Result<bool> {
+        let path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(commit_exists(&self.runner, &path, sha))
+            .map_err(Into::into)
     }
 
     /// Local branches, freshly read from git for one repository.
@@ -813,20 +831,11 @@ impl Backend {
 
     /// Undo the tip commit of a repository, keeping its changes staged.
     ///
-    /// Refuses when the commit is already on a remote branch: undoing it there
-    /// would rewrite published history. The engine also writes a backup ref
-    /// before resetting, so the commit is never silently lost.
+    /// The engine refuses when the commit is already on a remote branch
+    /// (undoing it there would rewrite published history) and writes a backup
+    /// ref before resetting, so the commit is never silently lost.
     pub fn undo_commit(&self, repo_id: &str) -> Result<()> {
         let repo_path = self.known_path(repo_id)?;
-        let pushed =
-            self.runtime
-                .block_on(is_commit_on_remote(&self.runner, &repo_path, "HEAD"))?;
-        if pushed {
-            return Err(anyhow!(
-                "This commit is already on the remote. Undoing it would rewrite \
-                 published history — revert it instead."
-            ));
-        }
         self.runtime
             .block_on(ops::undo_last_commit(&self.runner, &repo_path))?;
         Ok(())
@@ -1529,6 +1538,157 @@ mod tests {
             UiSettings::from_state(&state).theme,
             crate::settings::ThemeChoice::Light
         );
+    }
+
+    struct TempGitRepo {
+        path: PathBuf,
+    }
+
+    impl TempGitRepo {
+        fn new(name: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "vantage_backend_git_{name}_{}_{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            let repo = Self { path };
+            repo.git(&["init", "-b", "main"]);
+            repo.git(&["config", "user.name", "Vantage Test"]);
+            repo.git(&["config", "user.email", "vantage@test.local"]);
+            repo.git(&["config", "commit.gpgsign", "false"]);
+            // Keep the fixture hermetic when the machine sets a global
+            // `core.hooksPath` for its own repositories.
+            repo.git(&["config", "core.hooksPath", ".git/hooks"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let (ok, stdout, stderr) = self.git_try(args);
+            assert!(ok, "git {args:?} failed: {stderr}");
+            stdout
+        }
+
+        fn git_try(&self, args: &[&str]) -> (bool, String, String) {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&self.path)
+                .output()
+                .expect("git runs");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            )
+        }
+
+        fn commit(&self, file: &str, contents: &str, message: &str) -> String {
+            std::fs::write(self.path.join(file), contents).unwrap();
+            self.git(&["add", file]);
+            self.git(&["commit", "-m", message]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn temp_backend(name: &str) -> (Backend, PathBuf) {
+        let dir = temp_state_dir(name);
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        (backend, dir)
+    }
+
+    #[test]
+    fn checkout_commit_detaches_and_checkout_returns() {
+        let repo = TempGitRepo::new("checkout");
+        let first = repo.commit("a.txt", "one\n", "first");
+        repo.commit("a.txt", "two\n", "second");
+
+        let (backend, state) = temp_backend("checkout");
+        let row = backend.add_repo(repo.path.to_str().unwrap()).unwrap();
+
+        backend.checkout_commit(&row.id, &first).unwrap();
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), first);
+        let (ok, _, _) = repo.git_try(&["symbolic-ref", "-q", "HEAD"]);
+        assert!(!ok, "checkout_commit leaves HEAD detached");
+        assert_eq!(
+            std::fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert!(backend.commit_exists(&row.id, &first).unwrap());
+        assert!(
+            !backend
+                .commit_exists(&row.id, "0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            "a SHA outside the repository must not exist"
+        );
+
+        backend.checkout(&row.id, "main").unwrap();
+        assert_eq!(repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert_eq!(
+            std::fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "two\n"
+        );
+
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn undo_commit_refuses_pushed_tips_and_undoes_local_ones() {
+        let repo = TempGitRepo::new("undo");
+        repo.commit("a.txt", "one\n", "first");
+        let second = repo.commit("a.txt", "two\n", "second");
+
+        let bare = repo.path.with_file_name(format!(
+            "{}-bare",
+            repo.path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&bare).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        repo.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.git(&["push", "-u", "origin", "main"]);
+
+        let (backend, state) = temp_backend("undo");
+        let row = backend.add_repo(repo.path.to_str().unwrap()).unwrap();
+
+        let error = backend
+            .undo_commit(&row.id)
+            .expect_err("a published tip must not be undone");
+        assert!(
+            error.to_string().contains("already on the remote"),
+            "{error:#}"
+        );
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]),
+            second,
+            "the refused undo leaves the tip alone"
+        );
+
+        repo.commit("a.txt", "three\n", "third");
+        backend
+            .undo_commit(&row.id)
+            .expect("a local tip can be undone");
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), second);
+        let status = repo.git(&["status", "--porcelain"]);
+        assert!(
+            status.contains("M  a.txt"),
+            "the undone change is staged again: {status}"
+        );
+
+        std::fs::remove_dir_all(&bare).ok();
+        std::fs::remove_dir_all(&state).ok();
     }
 
     fn temp_state_dir(name: &str) -> PathBuf {

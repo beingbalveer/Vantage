@@ -47,6 +47,9 @@ impl VantageApp {
             .border_color(theme.divider)
             .child(self.render_inspector_header(&repo, layout.compact_inspector(), cx))
             .child(self.render_inspector_tabs(&repo, cx))
+            .when_some(self.render_detached_banner(&repo, cx), |panel, banner| {
+                panel.child(banner)
+            })
             .child({
                 // A commit view owns its own scrolling: the file list and the
                 // diff each scroll, the tab around them does not.
@@ -1726,11 +1729,7 @@ impl VantageApp {
             );
 
             let menu_repo = repo.id.clone();
-            let menu_short = commit.sha.clone();
-            let menu_full = commit.full_sha.clone();
-            let menu_subject = commit.message.clone();
-            let menu_body = commit.body.clone();
-            let can_amend = index == 0 && repo.commit_is_local_only(commit);
+            let menu_commit = commit.clone();
             list = list.child(
                 div()
                     .id(gpui::SharedString::from(format!("commit-{}", commit.sha)))
@@ -1746,11 +1745,7 @@ impl VantageApp {
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
                             this.open_commit_menu(
                                 &menu_repo,
-                                &menu_short,
-                                &menu_full,
-                                &menu_subject,
-                                &menu_body,
-                                can_amend,
+                                &menu_commit,
                                 f32::from(event.position.x),
                                 f32::from(event.position.y),
                                 cx,

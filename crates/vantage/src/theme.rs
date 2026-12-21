@@ -10,6 +10,10 @@
 //! The legacy Tailwind v4 palette constants below are kept for compatibility;
 //! the `DESIGN_*` block holds the new screen tokens.
 
+// A design-token catalogue: several tokens and struct fields exist for
+// upcoming screens and are read only by design references, not code.
+#![allow(dead_code)]
+
 use gpui::{px, rgb, FontWeight, Pixels, Rgba};
 use std::sync::atomic::{AtomicU32, Ordering};
 
