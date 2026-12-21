@@ -7977,15 +7977,17 @@ fn reset_refusal(repo: &Repository) -> Option<String> {
 /// replaced, so without it the strip would appear a beat late.
 fn undo_offer(record: Option<&LastCommit>, repo: &Repository) -> Option<UndoOffer> {
     // Undo soft-resets the tip onto its parent: a detached HEAD has no branch
-    // tip to move and the root commit has no parent.
-    if repo.is_detached || repo.recent_commits.len() < 2 {
+    // tip to move.
+    if repo.is_detached {
         return None;
     }
     let tip = repo.recent_commits.first()?;
 
     if let Some(record) = record {
         if record.repo_id == repo.id {
-            // Our commit, before the row list caught up with it.
+            // Our commit, before the row list caught up with it. The row still
+            // shows the commit we replaced, which is exactly the parent undo
+            // resets to, so this is safe even when that parent is the root.
             if record.previous_tip.as_deref() == Some(tip.sha.as_str()) {
                 return Some(UndoOffer {
                     summary: record.summary.clone(),
@@ -7993,7 +7995,8 @@ fn undo_offer(record: Option<&LastCommit>, repo: &Repository) -> Option<UndoOffe
                     unpushed: repo.ahead_count.max(1) as u32,
                 });
             }
-            if record.short == tip.sha {
+            // The row caught up with our commit; the root commit has no parent.
+            if record.short == tip.sha && repo.recent_commits.len() >= 2 {
                 return Some(UndoOffer {
                     summary: tip.message.clone(),
                     just_now: true,
@@ -8004,7 +8007,10 @@ fn undo_offer(record: Option<&LastCommit>, repo: &Repository) -> Option<UndoOffe
     }
 
     // Any other commit that is still local — including one made before this
-    // session, or from a terminal.
+    // session, or from a terminal. The tip needs a parent to reset to.
+    if repo.recent_commits.len() < 2 {
+        return None;
+    }
     (repo.ahead_count > 0).then(|| UndoOffer {
         summary: tip.message.clone(),
         just_now: false,
@@ -8369,12 +8375,18 @@ mod tests {
             None,
             "the initial commit has no parent to reset to"
         );
+        let caught_up = record("abc1234", None);
+        assert_eq!(
+            undo_offer(Some(&caught_up), &root),
+            None,
+            "a just-committed root has no parent either"
+        );
     }
 
     #[test]
     fn undo_is_offered_immediately_after_committing() {
         // The tip our row still shows; the record's own commit is newer.
-        let mut repo = repo_with_commits(&["older99", "older00"]);
+        let mut repo = repo_with_commits(&["older99"]);
         repo.ahead_count = 0;
         let record = record("abc1234", Some("older99"));
         let offer = undo_offer(Some(&record), &repo).expect("own commit is undoable at once");
