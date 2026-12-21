@@ -912,6 +912,7 @@ impl VantageApp {
                                                 != Some(path.as_str());
                                             this.expanded_file =
                                                 if opening { Some(path.clone()) } else { None };
+                                            this.line_selection = None;
                                             if opening {
                                                 this.request_file_preview(
                                                     preview_repo_id.clone(),

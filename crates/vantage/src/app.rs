@@ -2018,6 +2018,7 @@ impl VantageApp {
         if section != NavSection::Changes {
             self.selected_repo_id = None;
             self.expanded_file = None;
+            self.line_selection = None;
             self.workbench_prs_tab = false;
             // The details drawer belongs to the overview; switching sections
             // must not leave it floating over a different view.
@@ -2100,6 +2101,7 @@ impl VantageApp {
     pub fn select_repo(&mut self, id: String, cx: &mut Context<Self>) {
         if self.selected_repo_id.as_deref() != Some(id.as_str()) {
             self.expanded_file = None;
+            self.line_selection = None;
             self.context_menu = None;
             self.group_menu_open = false;
         }
@@ -2132,6 +2134,7 @@ impl VantageApp {
         self.selected_repo_id = None;
         self.group_menu_open = false;
         self.expanded_file = None;
+        self.line_selection = None;
         cx.notify();
     }
 
@@ -2321,6 +2324,7 @@ impl VantageApp {
         self.selected_repo_id = None;
         self.group_menu_open = false;
         self.expanded_file = None;
+        self.line_selection = None;
         self.save_settings(cx);
         cx.notify();
     }
@@ -2975,6 +2979,16 @@ impl VantageApp {
             .iter()
             .all(|file| file.staged);
         let root = expand_home(&self.repos[index].local_path);
+
+        // Every row flips side below, so any line selection drawn from the
+        // expanded file is stale even if it is about to be drawn again.
+        if self.repos[index]
+            .uncommitted_files
+            .iter()
+            .any(|file| Some(file.path.as_str()) == self.expanded_file.as_deref())
+        {
+            self.line_selection = None;
+        }
 
         let paths: Vec<String> = self.repos[index]
             .uncommitted_files
@@ -4396,6 +4410,7 @@ impl VantageApp {
         self.composers.switch_to(&id);
         if self.selected_repo_id.as_deref() != Some(id.as_str()) {
             self.expanded_file = None;
+            self.line_selection = None;
         }
         self.selected_repo_id = Some(id);
         self.repo_scroll_to_selection = true;
@@ -5285,13 +5300,14 @@ impl VantageApp {
     }
 
     /// The line selection in the expanded file's preview, when it still
-    /// applies to this file and side.
+    /// applies to this repository, file and side.
     pub fn line_selection_for(
         &self,
+        repo_id: &str,
         path: &str,
         staged: bool,
     ) -> Option<&crate::partial::LineSelection> {
-        crate::partial::active_selection(&self.line_selection, path, staged)
+        crate::partial::active_selection(&self.line_selection, repo_id, path, staged)
     }
 
     /// Apply a click on one diff line: select it, extend from the anchor with
@@ -5306,12 +5322,13 @@ impl VantageApp {
             return;
         };
         let lines = self.expanded_preview_lines(&repo.id, &file);
-        crate::partial::selection_entry(&mut self.line_selection, &file.path, file.staged).click(
-            &lines,
-            index,
-            modifiers.shift,
-            modifiers.secondary(),
-        );
+        crate::partial::selection_entry(
+            &mut self.line_selection,
+            &repo.id,
+            &file.path,
+            file.staged,
+        )
+        .click(&lines, index, modifiers.shift, modifiers.secondary());
         cx.notify();
     }
 
@@ -5321,8 +5338,13 @@ impl VantageApp {
             return;
         };
         let lines = self.expanded_preview_lines(&repo.id, &file);
-        crate::partial::selection_entry(&mut self.line_selection, &file.path, file.staged)
-            .toggle_hunk(&lines, index);
+        crate::partial::selection_entry(
+            &mut self.line_selection,
+            &repo.id,
+            &file.path,
+            file.staged,
+        )
+        .toggle_hunk(&lines, index);
         cx.notify();
     }
 
@@ -5340,7 +5362,7 @@ impl VantageApp {
         };
         let lines = self.expanded_preview_lines(&repo.id, &file);
         let request = self
-            .line_selection_for(&file.path, file.staged)
+            .line_selection_for(&repo.id, &file.path, file.staged)
             .map(|selection| crate::partial::patch_request(&lines, selection))
             .unwrap_or_default();
         if request.is_empty() {
@@ -5366,7 +5388,7 @@ impl VantageApp {
         }
         let lines = self.expanded_preview_lines(&repo.id, &file);
         let request = self
-            .line_selection_for(&file.path, file.staged)
+            .line_selection_for(&repo.id, &file.path, file.staged)
             .map(|selection| crate::partial::patch_request(&lines, selection))
             .unwrap_or_default();
         if request.is_empty() {
@@ -5396,8 +5418,8 @@ impl VantageApp {
                 if count == 1 { "" } else { "s" },
                 file.path
             ),
-            body: "The selected lines are removed from the working tree. A backup is kept in \
-                   the repository's refs, but the edit disappears from the file."
+            body: "The selected lines are removed from the working tree. Vantage keeps a backup \
+                   first, but the edit disappears from the file."
                 .to_string(),
             label: "Discard lines",
             action: ConfirmAction::DiscardLines {
@@ -9561,6 +9583,48 @@ mod tests {
             window.update(|_window, cx| app.read(cx).confirm.is_none()),
             "cancelling keeps the file untouched"
         );
+    }
+
+    #[gpui::test]
+    fn staging_every_file_drops_the_expanded_line_selection(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![repo_with_selectable_diff()]);
+        draw(window);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.backend = None;
+                app.open_workspace("repo-1".to_string(), cx);
+            });
+        });
+        draw(window);
+
+        let file_row = center_of(window, "workbench-file-src/lib.rs".to_string());
+        window.simulate_click(file_row, Modifiers::none());
+        draw(window);
+        let removed = center_of(window, "workbench-diff-line-2".to_string());
+        window.simulate_click(removed, Modifiers::none());
+        draw(window);
+        assert_eq!(selected_lines(window, &app), vec![2]);
+
+        // The real flow needs an engine, but the side flip happens before the
+        // write runs, so an engine with an unknown temp state path is enough.
+        let dir = temp_state_dir("stage_all_selection");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.backend = Some(std::sync::Arc::new(backend));
+                app.toggle_all_staged("repo-1", cx);
+            });
+        });
+
+        assert!(
+            window.update(|_window, cx| app.read(cx).line_selection.is_none()),
+            "flipping every file's staged side invalidates the line selection"
+        );
+        assert!(
+            window.update(|_window, cx| app.read(cx).repos[0].uncommitted_files[0].staged),
+            "the optimistic checkbox flip still lands"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[gpui::test]

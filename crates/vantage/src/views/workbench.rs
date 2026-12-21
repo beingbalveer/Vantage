@@ -1419,7 +1419,7 @@ impl VantageApp {
         );
 
         let selection_count = self
-            .line_selection_for(&file.path, staged)
+            .line_selection_for(&repo.id, &file.path, staged)
             .map(|selection| selection.count())
             .unwrap_or(0);
         let has_selectable = self
@@ -1711,7 +1711,7 @@ impl VantageApp {
             if preview.lines.is_empty() {
                 return preview_notice(&theme, "No textual changes.");
             }
-            let selection = self.line_selection_for(&file.path, file.staged);
+            let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
             let mut body = self.render_diff_lines(&preview.lines, selection, cx);
             if preview.truncated {
                 body = body.child(preview_truncated_notice(&theme));
@@ -1754,7 +1754,7 @@ impl VantageApp {
             );
         }
 
-        let selection = self.line_selection_for(&file.path, file.staged);
+        let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
         let mut body = self.render_diff_lines(&file.diff_preview, selection, cx);
         if file.preview_truncated {
             body = body.child(preview_truncated_notice(&theme));

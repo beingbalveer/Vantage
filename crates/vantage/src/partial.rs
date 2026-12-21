@@ -20,6 +20,8 @@ use crate::model::{PreviewKind, PreviewLine};
 /// Lines selected in one file's diff preview.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineSelection {
+    /// Repository the selection belongs to.
+    pub repo_id: String,
     /// Repository-relative path the selection belongs to.
     pub path: String,
     /// Whether it was drawn from the staged (HEAD→index) preview.
@@ -31,17 +33,19 @@ pub struct LineSelection {
 }
 
 impl LineSelection {
-    pub fn new(path: &str, staged: bool) -> Self {
+    pub fn new(repo_id: &str, path: &str, staged: bool) -> Self {
         Self {
+            repo_id: repo_id.to_string(),
             path: path.to_string(),
             staged,
             ..Default::default()
         }
     }
 
-    /// Whether this selection belongs to the preview for `path` on that side.
-    pub fn matches(&self, path: &str, staged: bool) -> bool {
-        self.path == path && self.staged == staged
+    /// Whether this selection belongs to the preview for `path` on that side
+    /// of that repository.
+    pub fn matches(&self, repo_id: &str, path: &str, staged: bool) -> bool {
+        self.repo_id == repo_id && self.path == path && self.staged == staged
     }
 
     pub fn contains(&self, index: usize) -> bool {
@@ -119,18 +123,19 @@ impl LineSelection {
     }
 }
 
-/// The selection for this file and side, starting a fresh one when the stored
-/// selection belongs to another preview.
+/// The selection for this repository, file and side, starting a fresh one when
+/// the stored selection belongs to another preview.
 pub fn selection_entry<'a>(
     selection: &'a mut Option<LineSelection>,
+    repo_id: &str,
     path: &str,
     staged: bool,
 ) -> &'a mut LineSelection {
     let stale = selection
         .as_ref()
-        .is_none_or(|current| !current.matches(path, staged));
+        .is_none_or(|current| !current.matches(repo_id, path, staged));
     if stale {
-        *selection = Some(LineSelection::new(path, staged));
+        *selection = Some(LineSelection::new(repo_id, path, staged));
     }
     selection.as_mut().expect("selection was just set")
 }
@@ -138,12 +143,13 @@ pub fn selection_entry<'a>(
 /// The stored selection, only when it still describes this preview.
 pub fn active_selection<'a>(
     selection: &'a Option<LineSelection>,
+    repo_id: &str,
     path: &str,
     staged: bool,
 ) -> Option<&'a LineSelection> {
     selection
         .as_ref()
-        .filter(|current| current.matches(path, staged))
+        .filter(|current| current.matches(repo_id, path, staged))
 }
 
 /// A changed line can be staged; context lines and hunk headers cannot.
@@ -221,7 +227,7 @@ mod tests {
 
     #[test]
     fn patch_request_carries_only_changed_lines_with_their_numbers() {
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
         selection.lines = [1, 2, 3, 6].into_iter().collect();
 
         let request = patch_request(&preview(), &selection);
@@ -239,7 +245,7 @@ mod tests {
 
     #[test]
     fn patch_request_ignores_lines_that_no_longer_exist() {
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
         selection.lines = [2, 99].into_iter().collect();
 
         let request = patch_request(&preview(), &selection);
@@ -251,7 +257,7 @@ mod tests {
     #[test]
     fn a_plain_click_selects_one_line_and_a_second_click_clears_it() {
         let lines = preview();
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
 
         selection.click(&lines, 2, false, false);
         assert_eq!(selection.lines, [2].into_iter().collect());
@@ -276,7 +282,7 @@ mod tests {
     #[test]
     fn a_click_on_context_or_a_hunk_is_ignored() {
         let lines = preview();
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
 
         selection.click(&lines, 1, false, false);
         selection.click(&lines, 0, false, false);
@@ -288,7 +294,7 @@ mod tests {
     #[test]
     fn shift_click_selects_the_range_between_changed_lines() {
         let lines = preview();
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
 
         selection.click(&lines, 2, false, false);
         selection.click(&lines, 6, true, false);
@@ -308,7 +314,7 @@ mod tests {
     #[test]
     fn shift_click_without_an_anchor_starts_from_the_clicked_line() {
         let lines = preview();
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
 
         selection.click(&lines, 3, true, false);
 
@@ -319,7 +325,7 @@ mod tests {
     #[test]
     fn the_platform_modifier_toggles_without_dropping_the_rest() {
         let lines = preview();
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
 
         selection.click(&lines, 2, false, false);
         selection.click(&lines, 6, false, true);
@@ -333,7 +339,7 @@ mod tests {
     #[test]
     fn clicking_a_hunk_header_toggles_all_of_its_changed_lines() {
         let lines = preview();
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
 
         selection.toggle_hunk(&lines, 0);
         assert_eq!(selection.lines, [2, 3].into_iter().collect());
@@ -351,7 +357,7 @@ mod tests {
     #[test]
     fn a_hunk_toggle_keeps_lines_selected_in_other_hunks() {
         let lines = preview();
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
 
         selection.toggle_hunk(&lines, 0);
         selection.toggle_hunk(&lines, 5);
@@ -362,7 +368,7 @@ mod tests {
     #[test]
     fn toggling_a_hunk_header_that_is_not_one_is_ignored() {
         let lines = preview();
-        let mut selection = LineSelection::new("f.txt", false);
+        let mut selection = LineSelection::new("repo-1", "f.txt", false);
 
         selection.toggle_hunk(&lines, 2);
 
@@ -370,20 +376,27 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_is_only_valid_for_the_file_and_side_it_was_drawn_from() {
-        let mut stored = Some(LineSelection::new("a.txt", false));
+    fn a_selection_is_only_valid_for_the_repo_file_and_side_it_was_drawn_from() {
+        let mut stored = Some(LineSelection::new("repo-1", "a.txt", false));
 
-        assert!(active_selection(&stored, "a.txt", false).is_some());
+        assert!(active_selection(&stored, "repo-1", "a.txt", false).is_some());
         assert!(
-            active_selection(&stored, "a.txt", true).is_none(),
+            active_selection(&stored, "repo-1", "a.txt", true).is_none(),
             "the staged preview is a different set of lines"
         );
-        assert!(active_selection(&stored, "b.txt", false).is_none());
+        assert!(active_selection(&stored, "repo-1", "b.txt", false).is_none());
+        assert!(
+            active_selection(&stored, "repo-2", "a.txt", false).is_none(),
+            "another repository can have a file with the same relative path"
+        );
 
-        let entry = selection_entry(&mut stored, "b.txt", true);
+        let entry = selection_entry(&mut stored, "repo-2", "b.txt", true);
         entry.click(&preview(), 2, false, false);
         let stored = stored.expect("a selection exists");
-        assert!(stored.matches("b.txt", true), "a stale key is replaced");
+        assert!(
+            stored.matches("repo-2", "b.txt", true),
+            "a stale key is replaced"
+        );
         assert_eq!(stored.lines, [2].into_iter().collect());
     }
 }
