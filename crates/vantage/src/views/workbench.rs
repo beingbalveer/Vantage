@@ -14,7 +14,7 @@ use gpui::{
     MouseButton, Rgba, SharedString, Stateful, Styled, Window,
 };
 
-use crate::app::{DetailsState, FieldId, InspectorTab, RepoOp, VantageApp};
+use crate::app::{DetailsState, FieldId, InspectorTab, RepoOp, TagPromptKind, VantageApp};
 use crate::model::{
     file_status_code, BranchInfo, ChangedFile, CommitEntry, FileChangeStatus, NavSection,
     PreviewKind, PreviewLine, Repository,
@@ -1885,6 +1885,7 @@ impl VantageApp {
             let short_sha: String = commit.sha.chars().take(7).collect();
             let menu_repo = repo.id.clone();
             let menu_short = commit.sha.clone();
+            let menu_full = commit.full_sha.clone();
             let menu_subject = commit.message.clone();
             let menu_body = commit.body.clone();
             let is_local = repo.commit_is_local_only(commit);
@@ -1902,12 +1903,14 @@ impl VantageApp {
                 self.avatar_for(&commit.author_email),
                 26.0,
             );
+            let debug_sha = commit.sha.clone();
 
             let mut row = div()
                 .id(SharedString::from(format!(
                     "workbench-commit-{}",
                     commit.sha
                 )))
+                .debug_selector(move || format!("workbench-commit-{debug_sha}"))
                 .flex()
                 .items_center()
                 .gap(px(12.0))
@@ -1923,6 +1926,7 @@ impl VantageApp {
                         this.open_commit_menu(
                             &menu_repo,
                             &menu_short,
+                            &menu_full,
                             &menu_subject,
                             &menu_body,
                             is_tip,
@@ -1981,6 +1985,27 @@ impl VantageApp {
                 );
             }
 
+            // Tags sit next to the Local badge: two names at most, then a +N
+            // chip, so a heavily tagged commit cannot push the row apart.
+            let commit_tags = repo.tags_for_commit(&commit.full_sha);
+            for tag in commit_tags.iter().take(2) {
+                row = row.child(tag_chip(t, &tag.name));
+            }
+            if commit_tags.len() > 2 {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(t.surface_subtle)
+                        .text_color(t.text_muted)
+                        .text_size(px(TEXT_10_5))
+                        .font_weight(W_MEDIUM)
+                        .child(format!("+{}", commit_tags.len() - 2)),
+                );
+            }
+
             card = card.child(
                 row.child(
                     div()
@@ -2016,11 +2041,6 @@ impl VantageApp {
                         self.details_error(&repo.id),
                         cx,
                     )
-                    .into_any_element();
-            }
-            DetailsState::Ready if repo.branches.is_empty() => {
-                return self
-                    .render_workbench_notice("No local branches yet.", None, cx)
                     .into_any_element();
             }
             DetailsState::Ready => {}
@@ -2166,6 +2186,253 @@ impl VantageApp {
             card = card.child(row);
         }
 
+        let branches_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("Local & remote branches")
+                    .child(
+                        div()
+                            .ml(px(4.0))
+                            .opacity(0.8)
+                            .child(repo.branches.len().to_string()),
+                    ),
+            )
+            .child(card);
+
+        // ---- tags ----
+        let busy = self.repo_op(&repo.id).is_some();
+        let new_tag_repo = repo.id.clone();
+        let push_all_repo = repo.id.clone();
+
+        let mut new_tag = div()
+            .id("workbench-tag-new")
+            .debug_selector(|| "workbench-tag-new".to_string())
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .text_size(px(TEXT_11_5))
+            .font_weight(W_SEMIBOLD)
+            .fg(t.text_accent)
+            .child(icon("plus", IconSize::Xs, t.text_accent))
+            .child("Tag");
+        if busy {
+            new_tag = new_tag.opacity(0.55);
+        } else {
+            new_tag = new_tag
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.row_selected))
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.start_tag_prompt(
+                        &new_tag_repo,
+                        TagPromptKind::Create { target: None },
+                        cx,
+                    );
+                }));
+        }
+
+        let mut tag_actions = div().flex().items_center().gap(px(6.0)).child(new_tag);
+        if repo.has_remote && !repo.tags.is_empty() {
+            let mut push_all = div()
+                .id("workbench-tags-push-all")
+                .debug_selector(|| "workbench-tags-push-all".to_string())
+                .flex()
+                .items_center()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .text_size(px(TEXT_11_5))
+                .font_weight(W_SEMIBOLD)
+                .fg(t.text_secondary)
+                .child("Push all");
+            if busy {
+                push_all = push_all.opacity(0.55);
+            } else {
+                push_all = push_all
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.row_hover))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.push_all_tags(&push_all_repo, cx);
+                    }));
+            }
+            tag_actions = tag_actions.child(push_all);
+        }
+
+        let tag_header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("Tags")
+                    .child(
+                        div()
+                            .ml(px(4.0))
+                            .opacity(0.8)
+                            .child(repo.tags.len().to_string()),
+                    ),
+            )
+            .child(tag_actions);
+
+        let mut tag_card = div()
+            .debug_selector(|| "workbench-tags".to_string())
+            .flex()
+            .flex_col()
+            .w_full()
+            .border_1()
+            .border_color(t.border_default)
+            .rounded(px(12.0))
+            .bg(t.tile)
+            .overflow_hidden();
+
+        if repo.tags.is_empty() {
+            tag_card = tag_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px(px(14.0))
+                    .py(px(18.0))
+                    .text_size(px(TEXT_12_5))
+                    .text_color(t.text_muted)
+                    .child("No tags yet."),
+            );
+        }
+
+        for (index, tag) in repo.tags.iter().enumerate() {
+            let menu_repo = repo.id.clone();
+            let menu_name = tag.name.clone();
+            let menu_has_remote = repo.has_remote;
+            let debug_name = tag.name.clone();
+            let short_target: String = tag.target.chars().take(7).collect();
+            let meta = match &tag.message {
+                Some(message) => format!("{short_target} · {message}"),
+                None => short_target,
+            };
+            let date = tag
+                .date
+                .as_deref()
+                .map(|date| date.chars().take(10).collect::<String>())
+                .filter(|date| !date.is_empty());
+
+            let row = div()
+                .id(SharedString::from(format!(
+                    "workbench-tag-row-{}",
+                    tag.name
+                )))
+                .debug_selector(move || format!("workbench-tag-{debug_name}"))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .min_h(px(56.0))
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .when(index > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                .hover(move |s| s.bg(t.row_hover))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
+                        this.open_tag_menu(
+                            &menu_repo,
+                            &menu_name,
+                            menu_has_remote,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            cx,
+                        );
+                    }),
+                )
+                .child(icon("git-tag", IconSize::Md, t.text_secondary))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .scaled_fam(
+                                            REPOGLANCE_FONT_MONO,
+                                            TEXT_13,
+                                            px(20.0),
+                                            TextArea::Interface,
+                                        )
+                                        .semibold()
+                                        .fg(t.text_primary)
+                                        .child(tag.name.clone()),
+                                )
+                                .when(tag.annotated, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(1.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(t.border_default)
+                                            .bg(t.surface_subtle)
+                                            .text_color(t.text_secondary)
+                                            .text_size(px(11.0))
+                                            .font_weight(W_SEMIBOLD)
+                                            .child("Annotated"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    12.0,
+                                    px(18.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child(meta),
+                        ),
+                )
+                .when_some(date, |d, date| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .scaled_fam(
+                                REPOGLANCE_FONT_SANS,
+                                TEXT_11_5,
+                                px(16.0),
+                                TextArea::Interface,
+                            )
+                            .fg(t.text_muted)
+                            .child(date),
+                    )
+                });
+            tag_card = tag_card.child(row);
+        }
+
         div()
             .debug_selector(|| "workbench-branches".to_string())
             .flex()
@@ -2186,23 +2453,12 @@ impl VantageApp {
                     .w_full()
                     .max_w(px(920.0))
                     .mx_auto()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .text_size(px(TEXT_11_5))
-                            .font_weight(W_SEMIBOLD)
-                            .text_color(t.text_secondary)
-                            .child("Local & remote branches")
-                            .child(
-                                div()
-                                    .ml(px(4.0))
-                                    .opacity(0.8)
-                                    .child(repo.branches.len().to_string()),
-                            ),
-                    )
-                    .child(card),
+                    .gap(px(20.0))
+                    .when(!repo.branches.is_empty(), move |d| {
+                        d.child(branches_section)
+                    })
+                    .child(tag_header)
+                    .child(tag_card),
             )
             .into_any_element()
     }
@@ -2425,6 +2681,29 @@ fn segment_separator(t: RepoglanceTokens) -> Div {
         .h(px(16.0))
         .flex_shrink_0()
         .bg(t.border_subtle)
+}
+
+/// Small pill naming a tag on a commit row.
+fn tag_chip(t: RepoglanceTokens, name: &str) -> Div {
+    let debug = name.to_string();
+    div()
+        .debug_selector(move || format!("workbench-commit-tag-{debug}"))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .max_w(px(150.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(t.border_default)
+        .bg(t.surface_subtle)
+        .text_color(t.text_secondary)
+        .text_size(px(TEXT_10_5))
+        .font_weight(W_MEDIUM)
+        .child(icon("git-tag", IconSize::Xs, t.text_secondary))
+        .child(div().min_w(px(0.0)).truncate().child(name.to_string()))
 }
 
 /// Small keycap for keyboard hints (`Esc`, `⌘`, `↩`).

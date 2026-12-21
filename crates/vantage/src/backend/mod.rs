@@ -22,12 +22,12 @@ use anyhow::{anyhow, Context, Result};
 use tokio::runtime::Runtime;
 use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
 use vantage_core::git::ops;
-pub use vantage_core::git::refs::BranchDeleteOutcome;
 use vantage_core::git::refs::{
-    checkout_branch, create_branch, delete_branch, has_upstream, is_commit_on_remote,
-    list_branches, merge_into_current, rename_branch, sync_fetch, sync_pull, sync_push,
-    PullStrategy,
+    checkout_branch, create_branch, create_tag, delete_branch, delete_tag, has_upstream,
+    is_commit_on_remote, list_branches, list_tags, merge_into_current, push_all_tags, push_tag,
+    rename_branch, sync_fetch, sync_pull, sync_push, PullStrategy, TagInfo,
 };
+pub use vantage_core::git::refs::{BranchDeleteOutcome, TagDeleteOutcome};
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
 use vantage_core::git::status::query_repo_overview;
 use vantage_core::persist::{PersistedState, StateBackup, StatePersistence};
@@ -427,6 +427,64 @@ impl Backend {
         Ok(self
             .runtime
             .block_on(delete_branch(&self.runner, &repo_path, name, force))?)
+    }
+
+    /// Every local tag, freshly read from git for one repository.
+    ///
+    /// Tag prompts use this to confirm the tag they were opened on still
+    /// exists before writing, and to reject a duplicate name.
+    pub fn tags(&self, repo_id: &str) -> Result<Vec<TagInfo>> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(list_tags(&self.runner, &repo_path))
+            .map_err(Into::into)
+    }
+
+    /// Create a tag at `target` (HEAD when empty), annotated only when a
+    /// message is given. Invalid or duplicate names surface git's own error.
+    pub fn create_tag(
+        &self,
+        repo_id: &str,
+        name: &str,
+        target: Option<&str>,
+        annotated: bool,
+        message: Option<&str>,
+    ) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(create_tag(
+            &self.runner,
+            &repo_path,
+            name,
+            target,
+            annotated,
+            message,
+        ))?;
+        Ok(())
+    }
+
+    /// Push one tag to `origin` by its fully-qualified refspec.
+    pub fn push_tag(&self, repo_id: &str, name: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(push_tag(&self.runner, &repo_path, name))?;
+        Ok(())
+    }
+
+    /// Push every local tag to `origin`.
+    pub fn push_all_tags(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(push_all_tags(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Delete a local tag. When it is still on `origin`, the first attempt
+    /// returns [`TagDeleteOutcome::ExistsOnRemote`] and nothing is deleted.
+    pub fn delete_tag(&self, repo_id: &str, name: &str, force: bool) -> Result<TagDeleteOutcome> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(delete_tag(&self.runner, &repo_path, name, force))?)
     }
 
     /// Create a fresh repository under `parent` and register it.
