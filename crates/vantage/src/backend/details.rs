@@ -335,6 +335,8 @@ pub fn commits(
 /// so amend can restore the full original message and the full SHA so history
 /// can be matched against the upstream range.
 fn commit_entry(commit: vantage_core::state::CommitSummary, now: i64) -> CommitEntry {
+    let is_merge = commit.parents.len() > 1;
+    let has_parent = !commit.parents.is_empty();
     CommitEntry {
         sha: short_sha(&commit.sha, &commit.short),
         full_sha: commit.sha,
@@ -347,6 +349,8 @@ fn commit_entry(commit: vantage_core::state::CommitSummary, now: i64) -> CommitE
         },
         author_email: commit.author_email,
         relative_time: relative_iso_label(now, &commit.date),
+        is_merge,
+        has_parent,
     }
 }
 

@@ -1867,6 +1867,8 @@ mod tests {
             author: "Alex".to_string(),
             author_email: "alex@example.com".to_string(),
             relative_time: "1h ago".to_string(),
+            is_merge: false,
+            has_parent: true,
         }
     }
 

@@ -239,6 +239,10 @@ pub struct CommitEntry {
     /// The author's email, used to look up their GitHub photo for the row icon.
     pub author_email: String,
     pub relative_time: String,
+    /// True when the commit has more than one parent (a merge commit).
+    pub is_merge: bool,
+    /// False only for the root commit, which has no parent to move past.
+    pub has_parent: bool,
 }
 
 /// Who git will attribute the next commit to in a repository.
@@ -433,6 +437,8 @@ mod tests {
             author: "QA".to_string(),
             author_email: "qa@example.com".to_string(),
             relative_time: "just now".to_string(),
+            is_merge: false,
+            has_parent: true,
         }
     }
 
