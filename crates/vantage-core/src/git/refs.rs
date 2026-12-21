@@ -383,6 +383,46 @@ pub async fn get_remote_url(
     Ok(None)
 }
 
+/// Point the primary remote (`origin`) at `url`, adding it when the
+/// repository has no `origin` yet.
+///
+/// The URL is validated here rather than trusted to git: an empty value or
+/// one that starts with `-` would either erase the remote or be read as an
+/// option by the next git command.
+pub async fn set_remote_url(
+    runner: &GitRunner,
+    repo_path: &Path,
+    url: &str,
+) -> Result<(), AppError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(AppError::new("Validation", "Remote URL cannot be empty."));
+    }
+    if url.starts_with('-') {
+        return Err(AppError::new(
+            "Validation",
+            "Remote URL cannot start with '-'.",
+        ));
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(AppError::new(
+            "Validation",
+            "Remote URL cannot contain spaces or control characters.",
+        ));
+    }
+
+    let args: Vec<&str> = if get_remote_url(runner, repo_path).await?.is_some() {
+        vec!["remote", "set-url", "origin", url]
+    } else {
+        vec!["remote", "add", "origin", url]
+    };
+    let out = runner.run_write(repo_path, &args, 20).await?;
+    if !out.success() {
+        return Err(AppError::other(out.stderr));
+    }
+    Ok(())
+}
+
 pub async fn is_commit_on_remote(
     runner: &GitRunner,
     repo_path: &Path,
@@ -1029,6 +1069,41 @@ mod tests {
         assert!(validate_tag_name(&runner, " v1.0").await.is_err());
         assert!(validate_tag_name(&runner, "bad..name").await.is_err());
         assert!(validate_tag_name(&runner, "ends.lock").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_url_is_added_then_replaced_and_validated() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        assert_eq!(get_remote_url(&runner, &repo.path).await.unwrap(), None);
+
+        set_remote_url(&runner, &repo.path, "https://example.com/owner/repo.git")
+            .await
+            .expect("a missing origin is added");
+        assert_eq!(
+            get_remote_url(&runner, &repo.path).await.unwrap(),
+            Some("https://example.com/owner/repo.git".to_string())
+        );
+
+        set_remote_url(&runner, &repo.path, "git@example.com:owner/other.git")
+            .await
+            .expect("an existing origin is replaced");
+        assert_eq!(
+            get_remote_url(&runner, &repo.path).await.unwrap(),
+            Some("git@example.com:owner/other.git".to_string())
+        );
+
+        for bad in ["", "   ", "-dash", "has space"] {
+            assert!(
+                set_remote_url(&runner, &repo.path, bad).await.is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert_eq!(
+            get_remote_url(&runner, &repo.path).await.unwrap(),
+            Some("git@example.com:owner/other.git".to_string()),
+            "a refused URL must leave the existing remote alone"
+        );
     }
 
     #[tokio::test]

@@ -4,6 +4,8 @@
 //! v1 `Settings` object at the top level is deliberately left alone: it still
 //! contains terminal, viewer and commit settings that v2 does not expose.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use serde::{Deserialize, Serialize};
 use vantage_core::git::refs::PullStrategy;
 use vantage_core::persist::PersistedState;
@@ -14,6 +16,44 @@ use crate::model::NavSection;
 const SETTINGS_VERSION: u32 = 2;
 const EXTRA_KEY: &str = "vantage";
 const LEGACY_EXTRA_KEY: &str = "branchdeck";
+
+/// How timestamps in the repository rows and commit lists read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DateFormat {
+    /// "14m ago", "3h ago", matching the dashboard's time scale.
+    #[default]
+    Relative,
+    /// A local date and time, e.g. "2026-11-16 10:00".
+    Absolute,
+}
+
+impl DateFormat {
+    /// The active format, read by the backend's time labels.
+    ///
+    /// Like the font sizes, this is process-wide display state: it is
+    /// installed from [`UiSettings`] at startup and whenever the choice
+    /// changes, so every label formatter agrees without threading the setting
+    /// through every model call.
+    pub fn active() -> Self {
+        match DATE_FORMAT.load(Ordering::Relaxed) {
+            1 => Self::Absolute,
+            _ => Self::Relative,
+        }
+    }
+
+    pub fn install(self) {
+        DATE_FORMAT.store(
+            match self {
+                Self::Relative => 0,
+                Self::Absolute => 1,
+            },
+            Ordering::Relaxed,
+        );
+    }
+}
+
+static DATE_FORMAT: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -195,6 +235,22 @@ pub struct UiSettings {
     /// Off = 0. Otherwise one of 1, 5, 15, 30 or 60 minutes.
     pub auto_fetch_minutes: u32,
     pub fetch_on_launch: bool,
+    /// Re-read working trees in the background: on window focus and when the
+    /// filesystem watcher reports a change.
+    pub background_refresh: bool,
+    /// Ask before discarding uncommitted changes.
+    pub confirm_discard: bool,
+    /// Ask before resetting a branch to an older commit.
+    pub confirm_reset: bool,
+    /// Ask before deleting a branch. Force delete always asks.
+    pub confirm_branch_delete: bool,
+    /// Always underline link-like text, not only on hover.
+    pub link_underlines: bool,
+    /// Strengthen borders and secondary text beyond the standard palette.
+    pub high_contrast: bool,
+    /// Show the `+` / `-` marker in the diff gutter.
+    pub diff_markers: bool,
+    pub date_format: DateFormat,
     /// How `Pull` reconciles a branch that diverged from its upstream.
     pub pull_strategy: PullStrategy,
     /// Display fallback for a repository with no commits and no origin HEAD.
@@ -227,6 +283,14 @@ impl Default for UiSettings {
             sidebar_width: 256.0,
             auto_fetch_minutes: 0,
             fetch_on_launch: false,
+            background_refresh: true,
+            confirm_discard: true,
+            confirm_reset: true,
+            confirm_branch_delete: true,
+            link_underlines: false,
+            high_contrast: false,
+            diff_markers: true,
+            date_format: DateFormat::Relative,
             pull_strategy: PullStrategy::FastForward,
             default_branch: "main".to_string(),
             editor_command: String::new(),
@@ -373,6 +437,14 @@ mod tests {
         assert_eq!(settings.sort, SortOrder::Recent);
         assert_eq!(settings.auto_fetch_minutes, 0);
         assert!(!settings.fetch_on_launch);
+        assert!(settings.background_refresh);
+        assert!(settings.confirm_discard);
+        assert!(settings.confirm_reset);
+        assert!(settings.confirm_branch_delete);
+        assert!(!settings.link_underlines);
+        assert!(!settings.high_contrast);
+        assert!(settings.diff_markers);
+        assert_eq!(settings.date_format, DateFormat::Relative);
         assert_eq!(settings.pull_strategy, PullStrategy::FastForward);
         assert!(settings.editor_command.is_empty());
         assert!(settings.remember_window);
@@ -483,6 +555,14 @@ mod tests {
             sidebar_collapsed: true,
             auto_fetch_minutes: 15,
             fetch_on_launch: true,
+            background_refresh: false,
+            confirm_discard: false,
+            confirm_reset: false,
+            confirm_branch_delete: false,
+            link_underlines: true,
+            high_contrast: true,
+            diff_markers: false,
+            date_format: DateFormat::Absolute,
             default_branch: "trunk".to_string(),
             editor_command: "code --wait".to_string(),
             remember_window: false,
@@ -512,6 +592,14 @@ mod tests {
         assert!(loaded.sidebar_collapsed);
         assert_eq!(loaded.auto_fetch_minutes, 15);
         assert!(loaded.fetch_on_launch);
+        assert!(!loaded.background_refresh);
+        assert!(!loaded.confirm_discard);
+        assert!(!loaded.confirm_reset);
+        assert!(!loaded.confirm_branch_delete);
+        assert!(loaded.link_underlines);
+        assert!(loaded.high_contrast);
+        assert!(!loaded.diff_markers);
+        assert_eq!(loaded.date_format, DateFormat::Absolute);
         assert_eq!(loaded.default_branch, "trunk");
         assert_eq!(loaded.editor_command, "code --wait");
         assert!(!loaded.remember_window);
@@ -579,11 +667,76 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::Dark);
         assert_eq!(settings.default_view, DefaultView::Attention);
         assert_eq!(settings.sort, SortOrder::Changes);
+        // Fields added after this file was written fall back to their
+        // defaults instead of failing the whole load.
+        assert!(settings.confirm_discard);
+        assert!(settings.background_refresh);
+        assert_eq!(settings.date_format, DateFormat::Relative);
         // The groups object itself is untouched by settings parsing.
         assert_eq!(
             state.extra[EXTRA_KEY]["groups"],
             serde_json::json!(["Ungrouped", "SE"])
         );
+    }
+
+    #[test]
+    fn display_preferences_survive_sanitize() {
+        let settings = UiSettings {
+            date_format: DateFormat::Absolute,
+            high_contrast: true,
+            link_underlines: true,
+            diff_markers: false,
+            confirm_discard: false,
+            confirm_reset: false,
+            confirm_branch_delete: false,
+            background_refresh: false,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.date_format, DateFormat::Absolute);
+        assert!(settings.high_contrast);
+        assert!(settings.link_underlines);
+        assert!(!settings.diff_markers);
+        assert!(!settings.confirm_discard);
+        assert!(!settings.confirm_reset);
+        assert!(!settings.confirm_branch_delete);
+        assert!(!settings.background_refresh);
+    }
+
+    #[test]
+    fn pane_sizes_are_clamped_to_their_ranges() {
+        let too_small = UiSettings {
+            sidebar_width: 10.0,
+            right_panel_fraction: 0.95,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(too_small.sidebar_width, 200.0);
+        assert_eq!(too_small.right_panel_fraction, 0.8);
+
+        let too_large = UiSettings {
+            sidebar_width: 9_000.0,
+            right_panel_fraction: 0.1,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(too_large.sidebar_width, 360.0);
+        assert_eq!(too_large.right_panel_fraction, 0.3);
+    }
+
+    #[test]
+    fn date_format_round_trips_as_camel_case() {
+        let settings: UiSettings = serde_json::from_value(serde_json::json!({
+            "dateFormat": "absolute",
+        }))
+        .expect("a partial settings object loads with defaults");
+        assert_eq!(settings.date_format, DateFormat::Absolute);
+
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["dateFormat"], serde_json::json!("absolute"));
+
+        let defaults = serde_json::to_value(UiSettings::default()).unwrap();
+        assert_eq!(defaults["dateFormat"], serde_json::json!("relative"));
     }
 
     #[test]

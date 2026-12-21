@@ -763,6 +763,7 @@ impl VantageApp {
                                         .xs()
                                         .medium()
                                         .fg(theme.text_meta)
+                                        .when(crate::theme::link_underlines(), |d| d.underline())
                                         .hover(move |s| s.fg(theme.status_red).underline())
                                         .child("Cancel")
                                         .on_click(cx.listener(|this, _e, _w, cx| {
@@ -906,6 +907,7 @@ impl VantageApp {
                                         .min_w(px(0.0))
                                         .h(px(HIT_TARGET_MIN))
                                         .cursor_pointer()
+                                        .when(crate::theme::link_underlines(), |d| d.underline())
                                         .hover(|s| s.underline())
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             let opening = this.expanded_file.as_deref()
@@ -1644,6 +1646,7 @@ impl VantageApp {
                         .xs()
                         .medium()
                         .fg(theme.accent_text)
+                        .when(crate::theme::link_underlines(), |d| d.underline())
                         .hover(move |style| style.underline())
                         .child("Retry")
                         .on_click(cx.listener(|this, _e, _w, cx| this.retry_details(cx))),
@@ -2421,7 +2424,7 @@ pub(crate) fn preview_row(theme: &Theme, line: &crate::model::PreviewLine) -> Di
                 .flex_shrink_0()
                 .text_center()
                 .fg(color)
-                .child(sign),
+                .when(crate::theme::diff_markers(), |d| d.child(sign)),
         )
         .child(div().flex_1().fg(color).child(line.text.clone()))
 }

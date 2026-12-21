@@ -18,12 +18,13 @@ use crate::model::{
     ChangedFile, FileChangeStatus, NavSection, PreviewLine, RepoSyncState, Repository,
 };
 use crate::settings::{
-    DefaultView, Diagnostics, SettingsSection, SortOrder, ThemeChoice, UiSettings,
+    DateFormat, DefaultView, Diagnostics, SettingsSection, SortOrder, ThemeChoice, UiSettings,
 };
 use crate::theme::{
     alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
+use vantage_core::git::identity::{GitIdentity, IdentityScope};
 use vantage_core::persist::StateBackup;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -883,6 +884,9 @@ pub enum FieldId {
     ModalCustomGroup,
     SettingsBranch,
     SettingsEditor,
+    SettingsIdentityName,
+    SettingsIdentityEmail,
+    SettingsRemoteUrl,
     CommitMessage,
     CommitBody,
     BranchName,
@@ -903,6 +907,9 @@ impl FieldId {
             Self::ModalPath
                 | Self::ModalCustomGroup
                 | Self::SettingsBranch
+                | Self::SettingsIdentityName
+                | Self::SettingsIdentityEmail
+                | Self::SettingsRemoteUrl
                 | Self::BranchName
                 | Self::CloneUrl
                 | Self::CloneParent
@@ -1013,6 +1020,18 @@ pub struct VantageApp {
     settings_branch_focus: FocusHandle,
     pub settings_editor_field: FieldState,
     settings_editor_focus: FocusHandle,
+    /// Last identity read for the selected repository (or global only).
+    pub settings_identity: Option<GitIdentity>,
+    /// Which config layer the identity fields edit.
+    pub settings_identity_scope: IdentityScope,
+    /// Scroll position of the Settings content pane, reset per section.
+    pub settings_scroll: ScrollHandle,
+    pub settings_identity_name: FieldState,
+    settings_identity_name_focus: FocusHandle,
+    pub settings_identity_email: FieldState,
+    settings_identity_email_focus: FocusHandle,
+    pub settings_remote_field: FieldState,
+    settings_remote_focus: FocusHandle,
 
     pub backend: Option<std::sync::Arc<Backend>>,
     pub assignments: std::collections::BTreeMap<String, String>,
@@ -1170,6 +1189,8 @@ impl VantageApp {
             .map(|backend| backend.ui_settings())
             .unwrap_or_default();
         crate::theme::set_font_sizes(settings.font_sizes());
+        crate::theme::set_display_preferences(settings.link_underlines, settings.diff_markers);
+        settings.date_format.install();
         let quit_subscription = cx.on_app_quit(|app, _cx| {
             app.flush_state();
             async {}
@@ -1180,10 +1201,17 @@ impl VantageApp {
         let summary_focus = std::array::from_fn(|_| cx.focus_handle());
 
         Self {
-            theme: if settings.theme == ThemeChoice::Dark {
-                Theme::dark()
-            } else {
-                Theme::light()
+            theme: {
+                let theme = if settings.theme == ThemeChoice::Dark {
+                    Theme::dark()
+                } else {
+                    Theme::light()
+                };
+                if settings.high_contrast {
+                    theme.with_high_contrast()
+                } else {
+                    theme
+                }
             },
             settings: settings.clone(),
             last_saved_settings: settings.clone(),
@@ -1244,6 +1272,15 @@ impl VantageApp {
             settings_branch_focus: cx.focus_handle(),
             settings_editor_field: FieldState::new(),
             settings_editor_focus: cx.focus_handle(),
+            settings_identity: None,
+            settings_identity_scope: IdentityScope::Global,
+            settings_scroll: ScrollHandle::new(),
+            settings_identity_name: FieldState::new(),
+            settings_identity_name_focus: cx.focus_handle(),
+            settings_identity_email: FieldState::new(),
+            settings_identity_email_focus: cx.focus_handle(),
+            settings_remote_field: FieldState::new(),
+            settings_remote_focus: cx.focus_handle(),
 
             backend,
             assignments,
@@ -1336,6 +1373,9 @@ impl VantageApp {
     /// Refresh whenever the app becomes active. This is deliberately silent:
     /// the current rows remain visible until the fresh snapshot arrives.
     pub fn refresh_on_focus(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.background_refresh {
+            return;
+        }
         // The running scan already reads the workspace; queueing a second full
         // scan behind it would only repeat that work.
         if self.scan_in_flight {
@@ -1467,6 +1507,9 @@ impl VantageApp {
 
     /// Watch every scanned working tree; a debounced poll rescans on change.
     fn bind_watcher(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.background_refresh {
+            return;
+        }
         let roots: Vec<std::path::PathBuf> = self
             .repos
             .iter()
@@ -1525,10 +1568,19 @@ impl VantageApp {
 
             let dirty = this
                 .update(cx, |app, _| {
-                    app.watcher
+                    let dirty = app
+                        .watcher
                         .as_ref()
                         .map(|watcher| watcher.take_dirty())
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    // Drain the queue even while background refresh is off, so
+                    // old events do not replay as a burst when it is turned
+                    // back on.
+                    if app.settings.background_refresh {
+                        dirty
+                    } else {
+                        Vec::new()
+                    }
                 })
                 .unwrap_or_default();
 
@@ -2346,6 +2398,9 @@ impl VantageApp {
         } else {
             Theme::light()
         };
+        if self.settings.high_contrast {
+            self.theme = self.theme.with_high_contrast();
+        }
         self.save_settings(cx);
         cx.notify();
     }
@@ -2369,6 +2424,7 @@ impl VantageApp {
             .set(self.settings.editor_command.clone());
         self.diagnostics = Some(Diagnostics::collect(&self.state_path()));
         self.refresh_state_backups();
+        self.reload_settings_identity(cx);
         cx.notify();
     }
 
@@ -2416,11 +2472,26 @@ impl VantageApp {
     }
 
     pub fn apply_theme(&mut self, appearance: WindowAppearance) {
-        self.theme = if self.settings.theme.is_dark(appearance) {
+        let theme = if self.settings.theme.is_dark(appearance) {
             Theme::dark()
         } else {
             Theme::light()
         };
+        self.theme = if self.settings.high_contrast {
+            theme.with_high_contrast()
+        } else {
+            theme
+        };
+    }
+
+    /// Install the process-wide display switches (link underlines, diff
+    /// markers, date format) from the current settings.
+    pub fn apply_display_preferences(&mut self) {
+        crate::theme::set_display_preferences(
+            self.settings.link_underlines,
+            self.settings.diff_markers,
+        );
+        self.settings.date_format.install();
     }
 
     /// Install the current interface, commit-list and code text sizes.
@@ -2479,6 +2550,86 @@ impl VantageApp {
         cx.notify();
     }
 
+    pub fn set_background_refresh(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.background_refresh = enabled;
+        if enabled {
+            self.bind_watcher(cx);
+        }
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_confirm_discard(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.confirm_discard = enabled;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_confirm_reset(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.confirm_reset = enabled;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_confirm_branch_delete(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.confirm_branch_delete = enabled;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_link_underlines(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.link_underlines = enabled;
+        self.apply_display_preferences();
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_high_contrast(
+        &mut self,
+        enabled: bool,
+        appearance: WindowAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.high_contrast = enabled;
+        self.apply_theme(appearance);
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_diff_markers(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.diff_markers = enabled;
+        self.apply_display_preferences();
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_date_format(&mut self, format: DateFormat, cx: &mut Context<Self>) {
+        self.settings.date_format = format;
+        self.apply_display_preferences();
+        // Every stored label was formatted with the old choice, so drop the
+        // cached details and rescan the rows.
+        let ids: Vec<String> = self.repos.iter().map(|repo| repo.id.clone()).collect();
+        for id in ids {
+            self.details.invalidate(&id);
+        }
+        self.start_scan(cx);
+        self.refresh_selected_details(cx);
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_sidebar_width_setting(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.settings.sidebar_width = width.clamp(200.0, 360.0);
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_right_panel_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        self.settings.right_panel_fraction = fraction.clamp(0.3, 0.8);
+        self.save_settings(cx);
+        cx.notify();
+    }
+
     pub fn set_pull_strategy(
         &mut self,
         strategy: vantage_core::git::refs::PullStrategy,
@@ -2531,8 +2682,148 @@ impl VantageApp {
         self.settings_reset_confirm = false;
         self.apply_theme(appearance);
         self.apply_font_sizes();
+        self.apply_display_preferences();
+        self.reload_settings_identity(cx);
         if self.save_settings(cx) {
             self.show_toast("Preferences reset", cx);
+        }
+    }
+
+    /// Re-read the Git identity and origin URL for the Settings → Git rows.
+    ///
+    /// Failures leave the rows empty instead of interrupting the dialog: the
+    /// values may simply not exist yet (a repository with no origin).
+    pub fn reload_settings_identity(&mut self, cx: &mut Context<Self>) {
+        self.settings_identity = None;
+        self.settings_remote_field.clear();
+        let Some(backend) = self.backend.clone() else {
+            self.fill_identity_fields();
+            return;
+        };
+        let repo_id = self.selected_repo().map(|repo| repo.id.clone());
+
+        let identity = match backend.read_identity(repo_id.as_deref()) {
+            Ok(identity) => Ok(identity),
+            // The backend may not know a repository that only exists in the
+            // view (tests, or a row whose scan failed); fall back to global.
+            Err(_) if repo_id.is_some() => backend.read_identity(None),
+            Err(error) => Err(error),
+        };
+        if let Ok(identity) = identity {
+            self.settings_identity_scope =
+                if identity.local_name.is_some() || identity.local_email.is_some() {
+                    IdentityScope::Repo
+                } else {
+                    IdentityScope::Global
+                };
+            self.settings_identity = Some(identity);
+        }
+        self.fill_identity_fields();
+
+        if let Some(repo_id) = repo_id {
+            if let Ok(url) = backend.remote_url(&repo_id) {
+                self.settings_remote_field.set(url.unwrap_or_default());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Put the chosen scope's values into the identity fields.
+    fn fill_identity_fields(&mut self) {
+        let (name, email) = match (
+            self.settings_identity.as_ref(),
+            self.settings_identity_scope,
+        ) {
+            (Some(identity), IdentityScope::Repo) => {
+                (identity.local_name.clone(), identity.local_email.clone())
+            }
+            (Some(identity), IdentityScope::Global) => {
+                (identity.global_name.clone(), identity.global_email.clone())
+            }
+            _ => (None, None),
+        };
+        self.settings_identity_name.set(name.unwrap_or_default());
+        self.settings_identity_email.set(email.unwrap_or_default());
+    }
+
+    pub fn set_settings_identity_scope(&mut self, scope: IdentityScope, cx: &mut Context<Self>) {
+        self.settings_identity_scope = scope;
+        self.fill_identity_fields();
+        cx.notify();
+    }
+
+    /// Save the identity fields at the chosen scope. An empty field unsets
+    /// that key, which for the repository scope restores the global value.
+    pub fn commit_settings_identity(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let repo_id = self.selected_repo().map(|repo| repo.id.clone());
+        if self.settings_identity_scope == IdentityScope::Repo && repo_id.is_none() {
+            self.show_toast("Select a repository first", cx);
+            return;
+        }
+        let name = self.settings_identity_name.value.trim().to_string();
+        let email = self.settings_identity_email.value.trim().to_string();
+        let name = (!name.is_empty()).then_some(name.as_str());
+        let email = (!email.is_empty()).then_some(email.as_str());
+        match backend.write_identity(
+            repo_id.as_deref(),
+            self.settings_identity_scope,
+            name,
+            email,
+        ) {
+            Ok(()) => {
+                self.show_toast("Git author saved", cx);
+                if let Some(repo_id) = repo_id {
+                    self.details.invalidate(&repo_id);
+                    self.refresh_selected_details(cx);
+                }
+                self.reload_settings_identity(cx);
+            }
+            Err(error) => self.show_toast(format!("Could not save the Git author: {error}"), cx),
+        }
+    }
+
+    /// Drop the repository's `user.name` / `user.email` override.
+    pub fn clear_settings_identity_override(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(repo_id) = self.selected_repo().map(|repo| repo.id.clone()) else {
+            self.show_toast("Select a repository first", cx);
+            return;
+        };
+        match backend.write_identity(Some(&repo_id), IdentityScope::Repo, None, None) {
+            Ok(()) => {
+                self.show_toast("Repository author override cleared", cx);
+                self.details.invalidate(&repo_id);
+                self.refresh_selected_details(cx);
+                self.reload_settings_identity(cx);
+            }
+            Err(error) => self.show_toast(format!("Could not clear the override: {error}"), cx),
+        }
+    }
+
+    /// Save the origin URL for the selected repository.
+    pub fn commit_settings_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(repo_id) = self.selected_repo().map(|repo| repo.id.clone()) else {
+            self.show_toast("Select a repository first", cx);
+            return;
+        };
+        let url = self.settings_remote_field.value.trim().to_string();
+        match backend.set_remote_url(&repo_id, &url) {
+            Ok(()) => {
+                self.show_toast("Remote URL saved", cx);
+                self.details.invalidate(&repo_id);
+                self.refresh_selected_details(cx);
+                self.start_scan(cx);
+                self.reload_settings_identity(cx);
+            }
+            Err(error) => self.show_toast(format!("Could not save the remote: {error}"), cx),
         }
     }
 
@@ -3378,11 +3669,7 @@ impl VantageApp {
             }
             ContextAction::DeleteBranch { repo_id, name } => {
                 if self.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
-                    self.start_branch_prompt(
-                        repo_id,
-                        BranchPromptKind::Delete { name: name.clone() },
-                        cx,
-                    );
+                    self.request_branch_delete(repo_id, name.clone(), cx);
                 } else {
                     self.close_file_menu(cx);
                 }
@@ -3619,17 +3906,23 @@ impl VantageApp {
         if paths.is_empty() {
             return;
         }
+        let count = paths.len();
+        let action = ConfirmAction::DiscardRepository {
+            repo_id: repo_id.to_string(),
+            paths,
+        };
+        if !self.settings.confirm_discard {
+            self.run_confirm_action(action, cx);
+            return;
+        }
         self.confirm = Some(ConfirmPrompt {
-            title: format!("Discard {} changes in {}?", paths.len(), repo.name),
+            title: format!("Discard {count} changes in {}?", repo.name),
             body: "Every uncommitted edit in this repository is thrown away. A backup of the \
                    change is kept in the repository's refs, but the files go back to the last \
                    commit."
                 .to_string(),
             label: "Discard all",
-            action: ConfirmAction::DiscardRepository {
-                repo_id: repo_id.to_string(),
-                paths,
-            },
+            action,
         });
         cx.notify();
     }
@@ -3646,7 +3939,15 @@ impl VantageApp {
             return;
         };
         self.restore_focus = true;
-        match prompt.action {
+        self.run_confirm_action(prompt.action, cx);
+    }
+
+    /// Execute one already-decided destructive action.
+    ///
+    /// Shared by the confirm dialog and the "don't ask" preference paths, so
+    /// skipping a prompt can never change what the action does.
+    fn run_confirm_action(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        match action {
             ConfirmAction::MergeBranch { repo_id, target } => {
                 let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
                     return;
@@ -3902,14 +4203,19 @@ impl VantageApp {
             self.show_toast(refusal, cx);
             return;
         }
+        let action = ConfirmAction::ResetToCommit {
+            repo_id: repo_id.to_string(),
+            sha: sha.to_string(),
+        };
+        if !self.settings.confirm_reset {
+            self.run_confirm_action(action, cx);
+            return;
+        }
         self.confirm = Some(ConfirmPrompt {
             title: format!("Reset {} to {sha}?", repo.current_branch),
             body: reset_confirmation_body(sha),
             label: "Reset",
-            action: ConfirmAction::ResetToCommit {
-                repo_id: repo_id.to_string(),
-                sha: sha.to_string(),
-            },
+            action,
         });
         cx.notify();
     }
@@ -4515,6 +4821,19 @@ impl VantageApp {
         self.branch_field.clear();
         self.restore_focus = true;
         self.run_repo_op(&repo, cx, RepoOp::Branch, RepoOpReport::new(ok, fail), op);
+    }
+
+    /// Ask before deleting a branch, unless the user turned that prompt off.
+    ///
+    /// A force delete still always asks: it is the second, irreversible step.
+    pub fn request_branch_delete(&mut self, repo_id: &str, name: String, cx: &mut Context<Self>) {
+        if !self.settings.confirm_branch_delete {
+            if let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() {
+                self.run_branch_delete(&repo, name, false, cx);
+                return;
+            }
+        }
+        self.start_branch_prompt(repo_id, BranchPromptKind::Delete { name }, cx);
     }
 
     /// Delete a branch, trying the normal `-d` first. When git refuses because
@@ -6161,7 +6480,11 @@ impl VantageApp {
             FocusTarget::Field(id) => match id {
                 FieldId::NewGroup => self.is_adding_group,
                 FieldId::ModalPath | FieldId::ModalCustomGroup => self.is_add_modal_open,
-                FieldId::SettingsBranch | FieldId::SettingsEditor => self.is_settings_open,
+                FieldId::SettingsBranch
+                | FieldId::SettingsEditor
+                | FieldId::SettingsIdentityName
+                | FieldId::SettingsIdentityEmail
+                | FieldId::SettingsRemoteUrl => self.is_settings_open,
                 FieldId::CommitMessage | FieldId::CommitBody => self.commit_bar_visible(),
                 FieldId::BranchName => matches!(
                     self.branch_prompt.as_ref().map(|prompt| &prompt.kind),
@@ -6352,6 +6675,9 @@ impl VantageApp {
             FieldId::CommitMessage => &mut self.composers.active_mut().message,
             FieldId::CommitBody => &mut self.composers.active_mut().body,
             FieldId::SettingsEditor => &mut self.settings_editor_field,
+            FieldId::SettingsIdentityName => &mut self.settings_identity_name,
+            FieldId::SettingsIdentityEmail => &mut self.settings_identity_email,
+            FieldId::SettingsRemoteUrl => &mut self.settings_remote_field,
             FieldId::BranchName => &mut self.branch_field,
             FieldId::CloneUrl => &mut self.clone_url,
             FieldId::CloneParent => &mut self.clone_parent,
@@ -6370,6 +6696,9 @@ impl VantageApp {
             FieldId::CommitMessage => &self.composers.active().message,
             FieldId::CommitBody => &self.composers.active().body,
             FieldId::SettingsEditor => &self.settings_editor_field,
+            FieldId::SettingsIdentityName => &self.settings_identity_name,
+            FieldId::SettingsIdentityEmail => &self.settings_identity_email,
+            FieldId::SettingsRemoteUrl => &self.settings_remote_field,
             FieldId::BranchName => &self.branch_field,
             FieldId::CloneUrl => &self.clone_url,
             FieldId::CloneParent => &self.clone_parent,
@@ -6386,6 +6715,9 @@ impl VantageApp {
             FieldId::ModalCustomGroup => self.modal_custom_group_focus.clone(),
             FieldId::SettingsBranch => self.settings_branch_focus.clone(),
             FieldId::SettingsEditor => self.settings_editor_focus.clone(),
+            FieldId::SettingsIdentityName => self.settings_identity_name_focus.clone(),
+            FieldId::SettingsIdentityEmail => self.settings_identity_email_focus.clone(),
+            FieldId::SettingsRemoteUrl => self.settings_remote_focus.clone(),
             FieldId::CommitMessage => self.commit_focus.clone(),
             FieldId::CommitBody => self.commit_body_focus.clone(),
             FieldId::BranchName => self.branch_focus.clone(),
@@ -6490,6 +6822,10 @@ impl VantageApp {
             }
             FieldId::SettingsBranch => self.commit_settings_branch(cx),
             FieldId::SettingsEditor => self.commit_settings_editor(cx),
+            FieldId::SettingsIdentityName | FieldId::SettingsIdentityEmail => {
+                self.commit_settings_identity(cx)
+            }
+            FieldId::SettingsRemoteUrl => self.commit_settings_remote(cx),
             FieldId::CommitMessage => self.commit_selected(cx),
             FieldId::BranchName => self.submit_branch_prompt(cx),
             FieldId::CommitBody => self.commit_selected(cx),
@@ -8488,6 +8824,59 @@ mod tests {
     #[test]
     fn a_clean_tree_can_reach_the_reset_confirmation() {
         assert_eq!(reset_refusal(&repo_with(Vec::new())), None);
+    }
+
+    #[gpui::test]
+    fn destructive_prompts_can_be_turned_off(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![
+                    repo_with(vec![file("src/a.rs", false)]),
+                    repo_named("repo-2", "beta"),
+                ];
+                app.selected_repo_id = Some("repo-1".to_string());
+
+                // Discard: the prompt is the default.
+                app.settings.confirm_discard = true;
+                app.ask_discard_repo("repo-1", cx);
+                assert!(app.confirm.is_some(), "discard asks first");
+                app.cancel_confirm(cx);
+
+                app.settings.confirm_discard = false;
+                app.ask_discard_repo("repo-1", cx);
+                assert!(app.confirm.is_none(), "discard runs without a prompt");
+                assert!(app.busy_repos.contains_key("repo-1"));
+                app.busy_repos.clear();
+
+                // Reset.
+                app.selected_repo_id = Some("repo-2".to_string());
+                app.settings.confirm_reset = true;
+                app.ask_reset_commit("repo-2", "abc1234", cx);
+                assert!(app.confirm.is_some(), "reset asks first");
+                app.cancel_confirm(cx);
+
+                app.settings.confirm_reset = false;
+                app.ask_reset_commit("repo-2", "abc1234", cx);
+                assert!(app.confirm.is_none(), "reset runs without a prompt");
+                assert!(app.busy_repos.contains_key("repo-2"));
+                app.busy_repos.clear();
+
+                // Branch delete: the first prompt can be skipped, but a force
+                // delete stays behind its own confirmation.
+                app.settings.confirm_branch_delete = true;
+                app.request_branch_delete("repo-2", "feature".to_string(), cx);
+                assert!(app.branch_prompt.is_some(), "delete asks first");
+                app.cancel_branch_prompt(cx);
+
+                app.settings.confirm_branch_delete = false;
+                app.request_branch_delete("repo-2", "feature".to_string(), cx);
+                assert!(app.branch_prompt.is_none(), "delete runs without a prompt");
+                assert!(app.busy_repos.contains_key("repo-2"));
+            });
+        });
     }
 
     // ---- keyboard context and dialog focus -------------------------------

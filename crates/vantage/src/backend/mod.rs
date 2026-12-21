@@ -21,12 +21,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use tokio::runtime::Runtime;
 use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
+use vantage_core::git::identity::{self as git_identity, GitIdentity, IdentityScope};
 use vantage_core::git::ops;
 pub use vantage_core::git::refs::BranchDeleteOutcome;
 use vantage_core::git::refs::{
     checkout_branch, create_branch, delete_branch, has_upstream, is_commit_on_remote,
-    list_branches, merge_into_current, rename_branch, sync_fetch, sync_pull, sync_push,
-    PullStrategy,
+    list_branches, merge_into_current, rename_branch, set_remote_url as set_origin_url, sync_fetch,
+    sync_pull, sync_push, PullStrategy,
 };
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
 use vantage_core::git::status::query_repo_overview;
@@ -52,6 +53,27 @@ pub(crate) fn now_seconds() -> i64 {
         Ok(elapsed) => elapsed.as_secs().min(i64::MAX as u64) as i64,
         Err(_) => 0,
     }
+}
+
+/// A timestamp as the current Date format preference wants it: the relative
+/// scale by default, or a local date and time.
+pub(crate) fn display_time_label(now: i64, then: i64) -> String {
+    match crate::settings::DateFormat::active() {
+        crate::settings::DateFormat::Relative => relative_time_label(now, then),
+        crate::settings::DateFormat::Absolute => absolute_time_label(then),
+    }
+}
+
+/// `2026-11-16 10:00` in the machine's local time zone.
+pub(crate) fn absolute_time_label(then: i64) -> String {
+    chrono::DateTime::from_timestamp(then, 0)
+        .map(|moment| {
+            moment
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| relative_time_label(then, then))
 }
 
 /// `just now` / `14m ago` / `3h ago` / `2d ago` / `1w ago` / `3mo ago` /
@@ -622,6 +644,54 @@ impl Backend {
         Ok(Some(page))
     }
 
+    /// Global and (when a repository is given) repository-local Git identity.
+    pub fn read_identity(&self, repo_id: Option<&str>) -> Result<GitIdentity> {
+        let path = repo_id.map(|id| self.known_path(id)).transpose()?;
+        self.runtime
+            .block_on(git_identity::read_identity(&self.runner, path.as_deref()))
+            .map_err(Into::into)
+    }
+
+    /// Write `user.name` / `user.email` at the chosen scope. `None` clears the
+    /// key, which for the repository scope restores the global value.
+    pub fn write_identity(
+        &self,
+        repo_id: Option<&str>,
+        scope: IdentityScope,
+        name: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<()> {
+        let path = repo_id.map(|id| self.known_path(id)).transpose()?;
+        self.runtime
+            .block_on(git_identity::write_identity(
+                &self.runner,
+                path.as_deref(),
+                scope,
+                name,
+                email,
+            ))
+            .map_err(Into::into)
+    }
+
+    /// The `origin` URL for a repository, if it has one.
+    pub fn remote_url(&self, repo_id: &str) -> Result<Option<String>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(vantage_core::git::refs::get_remote_url(
+                &self.runner,
+                &repo_path,
+            ))?)
+    }
+
+    /// Add or replace the `origin` URL for a repository.
+    pub fn set_remote_url(&self, repo_id: &str, url: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(set_origin_url(&self.runner, &repo_path, url))?;
+        Ok(())
+    }
+
     /// Create a commit that undoes `sha`, leaving history intact.
     pub fn revert(&self, repo_id: &str, sha: &str) -> Result<String> {
         let repo_path = self.known_path(repo_id)?;
@@ -1167,6 +1237,67 @@ fn groups_section_is_empty(section: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_and_remote_round_trip_for_a_workspace_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let backend = Backend::with_state_path(dir.path().join("state.json")).unwrap();
+        backend
+            .runtime
+            .block_on(backend.runner.run_write(&repo_path, &["init"], 10))
+            .unwrap();
+        let repo = backend.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let id = repo.id;
+
+        // Repository scope only: the test must never rewrite the machine's
+        // global git identity.
+        backend
+            .write_identity(
+                Some(&id),
+                IdentityScope::Repo,
+                Some("Temp Author"),
+                Some("temp@example.com"),
+            )
+            .unwrap();
+        let identity = backend.read_identity(Some(&id)).unwrap();
+        assert_eq!(identity.local_name.as_deref(), Some("Temp Author"));
+        assert_eq!(identity.local_email.as_deref(), Some("temp@example.com"));
+        assert_eq!(identity.name_source, "repo");
+
+        assert_eq!(backend.remote_url(&id).unwrap(), None);
+        backend
+            .set_remote_url(&id, "https://example.com/owner/repo.git")
+            .unwrap();
+        assert_eq!(
+            backend.remote_url(&id).unwrap(),
+            Some("https://example.com/owner/repo.git".to_string())
+        );
+        assert!(
+            backend.set_remote_url(&id, "").is_err(),
+            "an empty URL must be refused"
+        );
+        assert_eq!(
+            backend.remote_url(&id).unwrap(),
+            Some("https://example.com/owner/repo.git".to_string())
+        );
+
+        backend
+            .write_identity(Some(&id), IdentityScope::Repo, None, None)
+            .unwrap();
+        assert_eq!(backend.read_identity(Some(&id)).unwrap().local_name, None);
+    }
+
+    #[test]
+    fn absolute_time_label_is_a_readable_local_stamp() {
+        // 2023-11-14T22:13:20Z; the local date may shift a few hours either
+        // way, but never out of the year.
+        let label = absolute_time_label(1_700_000_000);
+        assert!(label.starts_with("2023-"), "{label}");
+        assert_eq!(label.len(), "2023-11-14 22:13".len(), "{label}");
+        assert!(label.contains(':'), "{label}");
+    }
 
     #[test]
     fn groups_round_trip_through_the_state_extra() {

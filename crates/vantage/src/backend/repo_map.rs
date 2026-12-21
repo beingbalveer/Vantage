@@ -14,7 +14,7 @@ use vantage_core::GitRunner;
 
 use crate::model::{RepoSyncState, Repository};
 
-use super::{details, now_seconds, relative_time_label};
+use super::{details, display_time_label, now_seconds, relative_time_label};
 
 /// Shown instead of a branch name when HEAD is detached.
 const DETACHED: &str = "detached";
@@ -106,7 +106,11 @@ fn last_activity(status: &RepoStatus) -> (String, i64) {
         .as_deref()
         .and_then(parse_rfc3339_seconds)
     {
-        Some(then) => relative_activity(now_seconds(), then),
+        Some(then) => {
+            let now = now_seconds();
+            let (_, minutes) = relative_activity(now, then);
+            (display_time_label(now, then), minutes)
+        }
         None => (NO_COMMITS.to_string(), 0),
     }
 }
@@ -328,7 +332,9 @@ mod tests {
             ..status()
         };
         let (label, minutes) = last_activity(&dated);
-        assert!(label.ends_with("ago") || label == "just now", "{label}");
+        // The label follows the Date format preference (relative or
+        // absolute), so only its presence is asserted here.
+        assert!(!label.is_empty() && label != NO_COMMITS, "{label}");
         assert!(minutes > 0);
     }
 

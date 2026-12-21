@@ -81,6 +81,7 @@ impl StatusKind {
     /// Redundant emphasis only: callers always render [`StatusKind::icon`] and
     /// a word or count beside it. The label and glyph take the foreground step
     /// of the v2 status pair; [`badge`] paints the pair's own tint behind it.
+    #[allow(dead_code)]
     pub fn color(self, theme: &Theme) -> Rgba {
         let g = theme.repoglance;
         match self {
