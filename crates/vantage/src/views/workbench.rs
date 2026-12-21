@@ -95,6 +95,7 @@ impl VantageApp {
         } else {
             px(16.0)
         };
+        let operation_banner = self.render_operation_banner(&repo, cx);
 
         div()
             .debug_selector(|| "workbench".to_string())
@@ -106,6 +107,7 @@ impl VantageApp {
             .overflow_hidden()
             .bg(t.win)
             .child(self.render_workbench_toolbar(&repo, tab, compact, toolbar_left_pad, cx))
+            .when_some(operation_banner, |view, banner| view.child(banner))
             .child(
                 div()
                     .flex()
@@ -144,6 +146,118 @@ impl VantageApp {
             WorkbenchTab::Branches => InspectorTab::Branches,
         };
         cx.notify();
+    }
+
+    // ---- operation banner ------------------------------------------------
+
+    /// Warning strip for an in-progress merge/rebase/cherry-pick/revert/am.
+    ///
+    /// Sits above every tab's body so the operation and its remaining
+    /// conflicts stay visible while the user works. Returns `None` when the
+    /// repository is at rest, which is also what keeps the strip out of the
+    /// layout for normal repositories.
+    fn render_operation_banner(
+        &mut self,
+        repo: &Repository,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let kind = repo.operation?;
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let conflicts = repo.conflict_count();
+        let busy = self.repo_op(&repo.id).is_some();
+        let repo_id = repo.id.clone();
+
+        let subtitle = if conflicts == 0 {
+            "All conflicts resolved.".to_string()
+        } else {
+            format!(
+                "{conflicts} conflicted file{}",
+                if conflicts == 1 { "" } else { "s" }
+            )
+        };
+
+        let resolve = (conflicts > 0).then(|| {
+            let id = repo_id.clone();
+            banner_button(&theme, "Resolve conflicts…", "operation-banner-resolve")
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.open_conflict_dialog(&id, cx);
+                }))
+                .into_any_element()
+        });
+
+        let continue_button = if conflicts == 0 && !busy {
+            let id = repo_id.clone();
+            banner_button(&theme, "Continue", "operation-banner-continue").on_click(cx.listener(
+                move |this, _e, _w, cx| {
+                    this.ask_continue_operation(&id, cx);
+                },
+            ))
+        } else {
+            banner_button(&theme, "Continue", "operation-banner-continue").opacity(0.55)
+        };
+
+        let abort_button = if busy {
+            banner_button(&theme, "Abort", "operation-banner-abort").opacity(0.55)
+        } else {
+            let id = repo_id;
+            banner_button(&theme, "Abort", "operation-banner-abort").on_click(cx.listener(
+                move |this, _e, _w, cx| {
+                    this.ask_abort_operation(&id, cx);
+                },
+            ))
+        };
+
+        Some(
+            div()
+                .debug_selector(|| "operation-banner".to_string())
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(alpha(t.dirty.fg, 0.25))
+                .bg(t.dirty.bg)
+                .child(icon("alert-triangle", IconSize::Sm, t.dirty.fg))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    TEXT_13,
+                                    px(18.0),
+                                    TextArea::Interface,
+                                )
+                                .semibold()
+                                .fg(t.dirty.fg)
+                                .child(format!("{} in progress", kind.title())),
+                        )
+                        .child(
+                            div()
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    TEXT_11_5,
+                                    px(16.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text2)
+                                .child(subtitle),
+                        ),
+                )
+                .when_some(resolve, |banner, resolve| banner.child(resolve))
+                .child(continue_button)
+                .child(abort_button)
+                .into_any_element(),
+        )
     }
 
     // ---- toolbar ---------------------------------------------------------
@@ -1114,6 +1228,7 @@ impl VantageApp {
         let amending = self.composer().amending;
         let can_commit = !busy && message_ready && (amending || staged > 0);
         let dirty = !repo.uncommitted_files.is_empty();
+        let conflicts = repo.conflict_count();
 
         let label = if committing {
             if amending {
@@ -1202,7 +1317,28 @@ impl VantageApp {
             .child("Cancel")
             .on_click(cx.listener(|this, _e, _w, cx| this.cancel_amend(cx)));
 
-        let hint: AnyElement = if !dirty && !amending {
+        let hint: AnyElement = if conflicts > 0 {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(icon("alert-triangle", IconSize::Xs, t.diverged.fg))
+                .child(
+                    div()
+                        .scaled_fam(
+                            REPOGLANCE_FONT_SANS,
+                            TEXT_11_5,
+                            px(18.0),
+                            TextArea::Interface,
+                        )
+                        .fg(t.diverged.fg)
+                        .child(format!(
+                            "Resolve {conflicts} conflict{} before committing",
+                            if conflicts == 1 { "" } else { "s" }
+                        )),
+                )
+                .into_any_element()
+        } else if !dirty && !amending {
             div()
                 .scaled_fam(
                     REPOGLANCE_FONT_SANS,
@@ -2446,6 +2582,36 @@ fn keycap(label: &'static str, t: RepoglanceTokens) -> Div {
             TextArea::Interface,
         )
         .fg(t.text_secondary)
+        .child(label)
+}
+
+/// Compact bordered action used by the operation banner. `id` doubles as the
+/// debug selector so UI tests can click a control by the name in the plan.
+fn banner_button(theme: &Theme, label: &'static str, id: &'static str) -> Stateful<Div> {
+    let t = theme.repoglance;
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(t.border_default)
+        .bg(t.tile)
+        .cursor_pointer()
+        .scaled_fam(
+            REPOGLANCE_FONT_SANS,
+            TEXT_12_5,
+            px(18.0),
+            TextArea::Interface,
+        )
+        .medium()
+        .fg(t.text_primary)
+        .hover(move |s| s.bg(t.hover))
         .child(label)
 }
 

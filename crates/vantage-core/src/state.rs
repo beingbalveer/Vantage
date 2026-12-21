@@ -41,6 +41,8 @@ pub enum OperationKind {
     Rebase,
     CherryPick,
     Revert,
+    /// A `git am` patch series (mailbox apply).
+    Am,
 }
 
 impl OperationKind {
@@ -51,6 +53,18 @@ impl OperationKind {
             OperationKind::Rebase => "rebase",
             OperationKind::CherryPick => "cherry-pick",
             OperationKind::Revert => "revert",
+            OperationKind::Am => "am session",
+        }
+    }
+
+    /// Sentence-case name for a banner title ("Merge in progress").
+    pub fn title(&self) -> &'static str {
+        match self {
+            OperationKind::Merge => "Merge",
+            OperationKind::Rebase => "Rebase",
+            OperationKind::CherryPick => "Cherry-pick",
+            OperationKind::Revert => "Revert",
+            OperationKind::Am => "git am",
         }
     }
 }

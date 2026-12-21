@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use vantage_core::state::OperationKind;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileChangeStatus {
     Modified,
@@ -213,6 +215,9 @@ pub struct Repository {
     /// HEAD is not on a branch (`git checkout <sha>`), so there is no branch
     /// name to push or publish.
     pub is_detached: bool,
+    /// Merge/rebase/cherry-pick/revert/am that is in progress in this working
+    /// tree, from the overview scan. The workbench banner is driven by it.
+    pub operation: Option<OperationKind>,
     pub last_activity_label: String,
     pub last_activity_minutes: i64,
     pub uncommitted_files: Vec<ChangedFile>,
@@ -231,6 +236,18 @@ pub struct Repository {
 }
 
 impl Repository {
+    /// Paths git reports as unmerged in this working tree.
+    pub fn conflict_files(&self) -> impl Iterator<Item = &ChangedFile> {
+        self.uncommitted_files
+            .iter()
+            .filter(|file| file.status == FileChangeStatus::Conflicted)
+    }
+
+    /// Number of unmerged paths blocking a commit or the operation's Continue.
+    pub fn conflict_count(&self) -> usize {
+        self.conflict_files().count()
+    }
+
     /// Whether this commit has not reached the upstream (or, on a branch that
     /// tracks nothing, any remote). A repository with no remote has nothing to
     /// push to, so it gets no badges.
@@ -314,6 +331,7 @@ mod tests {
             behind_count: 0,
             has_upstream,
             is_detached: false,
+            operation: None,
             last_activity_label: "just now".to_string(),
             last_activity_minutes: 0,
             uncommitted_files: Vec::new(),
@@ -459,6 +477,29 @@ mod tests {
             diff_preview: Vec::new(),
             preview_truncated: false,
         }
+    }
+
+    #[test]
+    fn conflict_count_only_counts_unmerged_files() {
+        let mut repo = repo(true, true);
+        repo.uncommitted_files = vec![
+            changed_file("a.rs"),
+            ChangedFile {
+                status: FileChangeStatus::Conflicted,
+                ..changed_file("b.rs")
+            },
+            ChangedFile {
+                status: FileChangeStatus::Conflicted,
+                ..changed_file("c.rs")
+            },
+        ];
+        assert_eq!(repo.conflict_count(), 2);
+        assert_eq!(
+            repo.conflict_files()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b.rs", "c.rs"]
+        );
     }
 
     fn repo_with_status(id: &str, state: RepoSyncState) -> Repository {

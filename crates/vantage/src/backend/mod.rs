@@ -22,6 +22,7 @@ use anyhow::{anyhow, Context, Result};
 use tokio::runtime::Runtime;
 use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
 use vantage_core::git::ops;
+pub use vantage_core::git::ops::{ConflictEntry, ConflictSide};
 pub use vantage_core::git::refs::BranchDeleteOutcome;
 use vantage_core::git::refs::{
     checkout_branch, create_branch, delete_branch, has_upstream, is_commit_on_remote,
@@ -600,6 +601,40 @@ impl Backend {
             &format!("origin/{default}"),
         ))?;
         Ok(outcome.conflicted)
+    }
+
+    /// Every unmerged path in the repository, with the index stages git
+    /// recorded for it (base/ours/theirs). Drives the conflict dialog.
+    pub fn conflicts(&self, repo_id: &str) -> Result<Vec<ConflictEntry>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(ops::conflict_entries(&self.runner, &repo_path))?)
+    }
+
+    /// Resolve one conflicted path by taking `side`'s version and staging it.
+    /// A deletion conflict removes the file instead.
+    pub fn resolve_conflict(&self, repo_id: &str, path: &str, side: ConflictSide) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::resolve_conflict(&self.runner, &repo_path, path, side))?;
+        Ok(())
+    }
+
+    /// Finish the in-progress merge/rebase/cherry-pick/revert/am.
+    pub fn continue_operation(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::continue_operation(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Abandon the in-progress merge/rebase/cherry-pick/revert/am.
+    pub fn abort_operation(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::abort_operation(&self.runner, &repo_path))?;
+        Ok(())
     }
 
     /// The browser page for the repository's `origin`, when it is a hosted one.
