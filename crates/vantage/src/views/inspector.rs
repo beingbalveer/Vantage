@@ -1727,6 +1727,7 @@ impl VantageApp {
 
             let menu_repo = repo.id.clone();
             let menu_short = commit.sha.clone();
+            let menu_full = commit.full_sha.clone();
             let menu_subject = commit.message.clone();
             let menu_body = commit.body.clone();
             let can_amend = index == 0 && repo.commit_is_local_only(commit);
@@ -1746,6 +1747,7 @@ impl VantageApp {
                             this.open_commit_menu(
                                 &menu_repo,
                                 &menu_short,
+                                &menu_full,
                                 &menu_subject,
                                 &menu_body,
                                 can_amend,

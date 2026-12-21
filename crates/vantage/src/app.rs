@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::backend::details::RepoDetails;
-use crate::backend::{Backend, BranchDeleteOutcome};
+use crate::backend::{Backend, BranchDeleteOutcome, TagDeleteOutcome};
 use crate::model::{
     ChangedFile, DiffContext, DiffOptions, FileChangeStatus, NavSection, PreviewLine,
     RepoSyncState, Repository,
@@ -26,6 +26,7 @@ use crate::theme::{
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use crate::views::diff_search::{diff_scroll_offset, find_diff_matches, next_match_index};
+use vantage_core::git::refs::TagInfo;
 use vantage_core::persist::StateBackup;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,7 @@ pub enum RepoOp {
     Stash,
     Revert,
     Merge,
+    Tag,
 }
 
 impl RepoOp {
@@ -66,6 +68,7 @@ impl RepoOp {
             Self::Stash => "Stashing…",
             Self::Revert => "Reverting…",
             Self::Merge => "Merging…",
+            Self::Tag => "Updating tags…",
             Self::Pull => "Pulling…",
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
@@ -903,6 +906,10 @@ pub enum FieldId {
     DiffSearch,
     /// The Changes-tab file-list filter.
     ChangesFilter,
+    /// The tag dialog's name field (create).
+    TagName,
+    /// The tag dialog's message field (create; empty means lightweight).
+    TagMessage,
 }
 
 impl FieldId {
@@ -919,6 +926,8 @@ impl FieldId {
                 | Self::CloneParent
                 | Self::NewRepoName
                 | Self::NewRepoParent
+                | Self::TagName
+                | Self::TagMessage
         )
     }
 }
@@ -1046,6 +1055,8 @@ pub struct VantageApp {
     commit_body_focus: FocusHandle,
     /// A branch action waiting for its name or confirmation.
     pub branch_prompt: Option<BranchPrompt>,
+    /// A tag action waiting for its name/message or confirmation.
+    pub tag_prompt: Option<TagPrompt>,
     /// A destructive action waiting for its confirm.
     pub confirm: Option<ConfirmPrompt>,
     /// Stash list dialog: repository and its entries.
@@ -1080,6 +1091,11 @@ pub struct VantageApp {
     /// Name typed for the pending create/rename.
     pub branch_field: FieldState,
     branch_focus: FocusHandle,
+    /// Name and optional message typed for a pending tag create.
+    pub tag_name_field: FieldState,
+    pub tag_message_field: FieldState,
+    tag_name_focus: FocusHandle,
+    tag_message_focus: FocusHandle,
     /// The commit created from this session, while it is still the branch tip.
     pub last_commit: Option<LastCommit>,
     /// Paths the user ticked in the detail pane, per repository, until a commit
@@ -1280,6 +1296,7 @@ impl VantageApp {
             context_menu: None,
             commit_body_focus: cx.focus_handle(),
             branch_prompt: None,
+            tag_prompt: None,
             confirm: None,
             stash_modal: None,
             is_clone_modal_open: false,
@@ -1303,6 +1320,10 @@ impl VantageApp {
             sidebar_drag_start: None,
             branch_field: FieldState::new(),
             branch_focus: cx.focus_handle(),
+            tag_name_field: FieldState::new(),
+            tag_message_field: FieldState::new(),
+            tag_name_focus: cx.focus_handle(),
+            tag_message_focus: cx.focus_handle(),
             selection: std::collections::HashMap::new(),
             avatars: std::collections::HashMap::new(),
             avatars_pending: HashSet::new(),
@@ -1811,6 +1832,7 @@ impl VantageApp {
             repo.author = details.author.clone();
             repo.branches = details.branches.clone();
             repo.recent_commits = details.recent_commits.clone();
+            repo.tags = details.tags.clone();
             repo.local_only_commits = details.local_only_commits.clone();
         }
     }
@@ -1822,6 +1844,7 @@ impl VantageApp {
             repo.author = None;
             repo.branches.clear();
             repo.recent_commits.clear();
+            repo.tags.clear();
         }
     }
 
@@ -3443,6 +3466,7 @@ impl VantageApp {
         &mut self,
         repo_id: &str,
         short: &str,
+        full_sha: &str,
         subject: &str,
         body: &str,
         is_tip: bool,
@@ -3453,9 +3477,30 @@ impl VantageApp {
         self.context_menu = Some(ContextMenu::Commit {
             repo_id: repo_id.to_string(),
             short: short.to_string(),
+            full_sha: full_sha.to_string(),
             subject: subject.to_string(),
             body: body.to_string(),
             is_tip,
+            x,
+            y,
+        });
+        cx.notify();
+    }
+
+    /// Open the context menu for a tag at the pointer.
+    pub fn open_tag_menu(
+        &mut self,
+        repo_id: &str,
+        name: &str,
+        has_remote: bool,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenu::Tag {
+            repo_id: repo_id.to_string(),
+            name: name.to_string(),
+            has_remote,
             x,
             y,
         });
@@ -3563,6 +3608,36 @@ impl VantageApp {
             }
             ContextAction::ResetBranchHere { repo_id, sha } => {
                 self.ask_reset_commit(repo_id, sha, cx);
+            }
+            ContextAction::CreateTag { repo_id, target } => {
+                // Like the branch rows: the action belongs to the repository
+                // the menu came from, not whatever is selected now.
+                if self.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
+                    self.start_tag_prompt(
+                        repo_id,
+                        TagPromptKind::Create {
+                            target: target.clone(),
+                        },
+                        cx,
+                    );
+                } else {
+                    self.close_file_menu(cx);
+                }
+            }
+            ContextAction::PushTag { repo_id, name } => {
+                self.close_file_menu(cx);
+                self.push_tag(repo_id, name, cx);
+            }
+            ContextAction::DeleteTag { repo_id, name } => {
+                if self.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
+                    self.start_tag_prompt(
+                        repo_id,
+                        TagPromptKind::Delete { name: name.clone() },
+                        cx,
+                    );
+                } else {
+                    self.close_file_menu(cx);
+                }
             }
         }
     }
@@ -4736,6 +4811,191 @@ impl VantageApp {
         .detach();
     }
 
+    /// Start a tag action for `repo_id`, clearing the fields of the previous one.
+    ///
+    /// The repository is captured here, not read from the selection at submit
+    /// time, so a prompt can only ever write to the repository that opened it.
+    pub fn start_tag_prompt(&mut self, repo_id: &str, kind: TagPromptKind, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.tag_name_field.clear();
+        self.tag_message_field.clear();
+        self.tag_prompt = Some(TagPrompt {
+            repo_id: repo_id.to_string(),
+            kind,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_tag_prompt(&mut self, cx: &mut Context<Self>) {
+        self.tag_prompt = None;
+        self.tag_name_field.clear();
+        self.tag_message_field.clear();
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    /// Enter in either tag field (or the dialog's confirm button) runs the
+    /// action against the repository the prompt captured when it opened.
+    pub fn submit_tag_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.tag_prompt.clone() else {
+            return;
+        };
+        let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned()
+        else {
+            // The prompt outlived its repository. Refuse rather than acting on
+            // whichever repository happens to be selected now.
+            self.tag_prompt = None;
+            self.tag_name_field.clear();
+            self.tag_message_field.clear();
+            self.show_toast(
+                "The repository for this tag action is no longer in the workspace. Nothing was changed.",
+                cx,
+            );
+            return;
+        };
+
+        match &prompt.kind {
+            TagPromptKind::Delete { name } => self.run_tag_delete(&repo, name.clone(), false, cx),
+            TagPromptKind::ForceDelete { name } => {
+                self.run_tag_delete(&repo, name.clone(), true, cx)
+            }
+            TagPromptKind::Create { target } => {
+                let name = self.tag_name_field.value.trim().to_string();
+                let message = self.tag_message_field.value.trim().to_string();
+                if name.is_empty() {
+                    self.show_toast("Type a tag name first", cx);
+                    return;
+                }
+                // An empty message is a lightweight tag; any text makes it
+                // annotated, with that text as the annotation.
+                let annotated = !message.is_empty();
+                let target = target.clone();
+                let check = prompt.kind.clone();
+                let ok = format!("Created {name}");
+                let fail = format!("Could not create {name}");
+                self.tag_prompt = None;
+                self.tag_name_field.clear();
+                self.tag_message_field.clear();
+                self.restore_focus = true;
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Tag,
+                    RepoOpReport::new(ok, fail),
+                    move |backend, id| {
+                        validate_tag_prompt(&check, &backend.tags(id)?, &name)
+                            .map_err(anyhow::Error::msg)?;
+                        backend.create_tag(
+                            id,
+                            &name,
+                            target.as_deref(),
+                            annotated,
+                            annotated.then_some(message.as_str()),
+                        )
+                    },
+                );
+            }
+        }
+    }
+
+    /// Delete a tag, trying the normal path first. When the tag also exists on
+    /// origin the dialog stays open as an explicit force-delete confirmation;
+    /// nothing is force-deleted without that click.
+    fn run_tag_delete(
+        &mut self,
+        repo: &Repository,
+        name: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self
+            .busy_repos
+            .insert(repo.id.clone(), RepoOp::Tag)
+            .is_some()
+        {
+            return;
+        }
+        self.tag_prompt = None;
+        self.tag_name_field.clear();
+        self.tag_message_field.clear();
+        cx.notify();
+
+        let id = repo.id.clone();
+        let label = name.clone();
+        cx.spawn(async move |this, cx| {
+            let task_id = id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.delete_tag(&task_id, &name, force) })
+                .await;
+            this.update(cx, |app, cx| {
+                app.busy_repos.remove(&id);
+                match result {
+                    Ok(TagDeleteOutcome::Deleted) => {
+                        app.show_toast(format!("Deleted {label}"), cx);
+                    }
+                    Ok(TagDeleteOutcome::ExistsOnRemote) => {
+                        app.tag_prompt = Some(TagPrompt {
+                            repo_id: id.clone(),
+                            kind: TagPromptKind::ForceDelete {
+                                name: label.clone(),
+                            },
+                        });
+                    }
+                    Err(error) => {
+                        app.show_error_toast(format!("Could not delete {label}: {error}"), cx);
+                    }
+                }
+                app.invalidate_details(&id);
+                app.start_scan(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Push one tag from its row menu.
+    fn push_tag(&mut self, repo_id: &str, name: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let name = name.to_string();
+        let ok = format!("Pushed {name}");
+        let fail = format!("Could not push {name}");
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::Tag,
+            RepoOpReport::new(ok, fail),
+            move |backend, id| backend.push_tag(id, &name),
+        );
+    }
+
+    /// Push every local tag of one repository.
+    pub fn push_all_tags(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::Tag,
+            RepoOpReport::new(
+                "Pushed all tags".to_string(),
+                "Could not push tags".to_string(),
+            ),
+            move |backend, id| backend.push_all_tags(id),
+        );
+    }
+
     /// The stash list, with restore and drop per entry.
     fn render_stash_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
@@ -5337,6 +5597,145 @@ impl VantageApp {
             .into_any_element()
     }
 
+    /// Small dialog for a tag action: a name and optional message, or a
+    /// delete/force-delete confirmation.
+    fn render_tag_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let Some(prompt) = self.tag_prompt.clone() else {
+            return div().into_any_element();
+        };
+
+        // The dialog owns the keyboard while it is open. Delete prompts have no
+        // field, so the card itself takes focus and Escape still works.
+        if !self.modal_focus.contains_focused(window, cx) {
+            if matches!(
+                self.tag_prompt.as_ref().map(|prompt| &prompt.kind),
+                Some(TagPromptKind::Create { .. })
+            ) {
+                window.focus(&self.tag_name_focus);
+            } else {
+                window.focus(&self.modal_focus);
+            }
+        }
+
+        let (title, action_label, destructive) = match &prompt.kind {
+            TagPromptKind::Create { target } => {
+                let target = target
+                    .as_deref()
+                    .map(|sha| sha.chars().take(7).collect::<String>())
+                    .unwrap_or_else(|| "HEAD".to_string());
+                (format!("New tag at {target}"), "Create tag", false)
+            }
+            TagPromptKind::Delete { name } => (format!("Delete {name}?"), "Delete tag", true),
+            TagPromptKind::ForceDelete { name } => {
+                (format!("Force delete {name}?"), "Force delete", true)
+            }
+        };
+        let repo_label = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .map(|repo| repo.name.clone())
+            .unwrap_or_else(|| prompt.repo_id.clone());
+
+        let mut body = overlay_content();
+        body = body.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(W_MEDIUM)
+                .text_color(t.muted)
+                .child(format!("Repository: {repo_label}")),
+        );
+        match &prompt.kind {
+            TagPromptKind::Create { .. } => {
+                body = body
+                    .child(crate::ui::field_label(&theme, "Tag name"))
+                    .child(self.text_field(
+                        FieldId::TagName,
+                        "Tag name",
+                        crate::ui::FieldVariant::Form,
+                        window,
+                        cx,
+                    ))
+                    .child(crate::ui::field_label(&theme, "Message (optional)"))
+                    .child(self.text_field(
+                        FieldId::TagMessage,
+                        "Message (optional)",
+                        crate::ui::FieldVariant::Form,
+                        window,
+                        cx,
+                    ))
+                    .child(crate::ui::keyboard_hint(
+                        &theme,
+                        "Empty message creates a lightweight tag · Enter confirms · Esc cancels",
+                    ))
+            }
+            TagPromptKind::Delete { name } => {
+                body = body.child(
+                    overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg).child(
+                        format!(
+                        "{name} is removed from this repository only. If it also exists on origin \
+                         it stays there: Vantage checks first and asks before deleting a tag whose \
+                         remote copy would remain."
+                    ),
+                    ),
+                )
+            }
+            TagPromptKind::ForceDelete { name } => {
+                body = body.child(
+                    overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg).child(
+                        format!(
+                        "{name} still exists on origin, so only the local tag is deleted. The \
+                         remote tag stays until you delete it there. This cannot be undone locally."
+                    ),
+                    ),
+                )
+            }
+        }
+
+        let confirm_button = if destructive {
+            crate::ui::destructive_button(&theme, action_label)
+        } else {
+            crate::ui::primary_button(&theme, action_label, None)
+        };
+        let confirm = confirm_button
+            .id("tag-modal-confirm")
+            .debug_selector(|| "tag-modal-confirm".to_string())
+            .on_click(cx.listener(|this, _e, _w, cx| this.submit_tag_prompt(cx)));
+
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.cancel_tag_prompt(cx)),
+            )
+            .child(
+                overlay_card(&theme, 420.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, title))
+                    .child(body)
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("tag-modal-cancel")
+                                    .debug_selector(|| "tag-modal-cancel".to_string())
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| this.cancel_tag_prompt(cx)),
+                                    ),
+                            )
+                            .child(confirm),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Rewrite the tip commit instead of making a new one: both message fields
     /// are pre-filled from the commit so an untouched amend keeps its body.
     pub fn begin_amend(&mut self, subject: &str, body: &str, cx: &mut Context<Self>) {
@@ -5470,6 +5869,7 @@ impl VantageApp {
                                 | RepoOp::Revert
                                 | RepoOp::Stash
                                 | RepoOp::Undo
+                                | RepoOp::Tag
                         ) {
                             app.invalidate_details(&id);
                         }
@@ -6247,6 +6647,7 @@ impl VantageApp {
             || self.stash_modal.is_some()
             || self.confirm.is_some()
             || self.branch_prompt.is_some()
+            || self.tag_prompt.is_some()
     }
 
     /// The repository tiles are on screen and can take list navigation.
@@ -6295,6 +6696,8 @@ impl VantageApp {
             FieldId::RepoSearch,
             FieldId::DiffSearch,
             FieldId::ChangesFilter,
+            FieldId::TagName,
+            FieldId::TagMessage,
         ] {
             if handle == &self.field_focus(id) {
                 return Some(FocusTarget::Field(id));
@@ -6332,6 +6735,10 @@ impl VantageApp {
                 FieldId::RepoSearch => self.repo_list_visible(),
                 FieldId::DiffSearch => self.diff_search_visible(),
                 FieldId::ChangesFilter => self.changes_filter_visible(),
+                FieldId::TagName | FieldId::TagMessage => matches!(
+                    self.tag_prompt.as_ref().map(|prompt| &prompt.kind),
+                    Some(TagPromptKind::Create { .. })
+                ),
             },
         }
     }
@@ -6467,6 +6874,8 @@ impl VantageApp {
             self.close_settings(cx);
         } else if self.is_add_modal_open {
             self.close_add_modal(cx);
+        } else if self.tag_prompt.is_some() {
+            self.cancel_tag_prompt(cx);
         } else if self.branch_prompt.is_some() {
             self.cancel_branch_prompt(cx);
         } else if self.confirm.is_some() {
@@ -6522,6 +6931,8 @@ impl VantageApp {
             FieldId::RepoSearch => &mut self.repo_search,
             FieldId::DiffSearch => &mut self.diff_search,
             FieldId::ChangesFilter => &mut self.changes_filter,
+            FieldId::TagName => &mut self.tag_name_field,
+            FieldId::TagMessage => &mut self.tag_message_field,
         }
     }
 
@@ -6542,6 +6953,8 @@ impl VantageApp {
             FieldId::RepoSearch => &self.repo_search,
             FieldId::DiffSearch => &self.diff_search,
             FieldId::ChangesFilter => &self.changes_filter,
+            FieldId::TagName => &self.tag_name_field,
+            FieldId::TagMessage => &self.tag_message_field,
         }
     }
 
@@ -6562,6 +6975,8 @@ impl VantageApp {
             FieldId::RepoSearch => self.repo_search_focus.clone(),
             FieldId::DiffSearch => self.diff_search_focus.clone(),
             FieldId::ChangesFilter => self.changes_filter_focus.clone(),
+            FieldId::TagName => self.tag_name_focus.clone(),
+            FieldId::TagMessage => self.tag_message_focus.clone(),
         }
     }
 
@@ -6655,6 +7070,10 @@ impl VantageApp {
             cx.notify();
             return;
         }
+        if id == FieldId::TagName || id == FieldId::TagMessage {
+            self.cancel_tag_prompt(cx);
+            return;
+        }
         if id == FieldId::CommitMessage && self.composer().amending {
             self.cancel_amend(cx);
             return;
@@ -6700,6 +7119,7 @@ impl VantageApp {
             FieldId::CloneParent => self.submit_clone(cx),
             FieldId::NewRepoName => self.submit_new_repo(cx),
             FieldId::NewRepoParent => self.submit_new_repo(cx),
+            FieldId::TagName | FieldId::TagMessage => self.submit_tag_prompt(cx),
             // The search fields have no submit action of their own; Enter is
             // handled by the field wrapper (diff search) or ignored.
             FieldId::RepoSearch | FieldId::DiffSearch | FieldId::ChangesFilter => {}
@@ -6867,6 +7287,7 @@ impl Render for VantageApp {
                     y,
                     ..
                 } => (*x, *y, format!("{short}  {subject}")),
+                ContextMenu::Tag { name, x, y, .. } => (*x, *y, name.clone()),
             };
             let items = menu.rows();
             let width = CONTEXT_MENU_WIDTH;
@@ -6965,6 +7386,10 @@ impl Render for VantageApp {
         }
         if self.branch_prompt.is_some() {
             let modal = self.render_branch_modal(window, cx);
+            root = root.child(deferred(modal));
+        }
+        if self.tag_prompt.is_some() {
+            let modal = self.render_tag_modal(window, cx);
             root = root.child(deferred(modal));
         }
         if self.is_add_modal_open {
@@ -7217,6 +7642,28 @@ pub enum BranchPromptKind {
     ForceDelete { name: String },
 }
 
+/// An in-progress tag action, answered by the tag dialog.
+///
+/// `repo_id` is captured when the prompt opens. Submission always resolves that
+/// repository, never the current selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagPrompt {
+    pub repo_id: String,
+    pub kind: TagPromptKind,
+}
+
+/// The tag action a prompt is asking for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TagPromptKind {
+    /// Create a tag at `target` (full SHA), or at HEAD when `None`.
+    Create { target: Option<String> },
+    /// Delete a local tag after a confirm.
+    Delete { name: String },
+    /// Retry the delete after the tag was found on origin. Deletes the local
+    /// ref only; the remote tag stays.
+    ForceDelete { name: String },
+}
+
 /// Refuse a prompt whose branch has changed state since the menu opened.
 ///
 /// `branches` is a fresh listing from git for the prompt's repository. Git
@@ -7260,6 +7707,33 @@ fn validate_branch_prompt(
     }
 }
 
+/// Refuse a tag prompt whose tag has changed state since the menu opened.
+///
+/// `tags` is a fresh listing from git for the prompt's repository and `name`
+/// the name about to be written. Git still has the final say when the write
+/// runs; this catches the common case of a duplicate create or a tag that was
+/// deleted elsewhere while the dialog was open.
+fn validate_tag_prompt(kind: &TagPromptKind, tags: &[TagInfo], name: &str) -> Result<(), String> {
+    match kind {
+        TagPromptKind::Create { .. } => {
+            if tags.iter().any(|tag| tag.name == name) {
+                Err(format!("A tag named '{name}' already exists."))
+            } else {
+                Ok(())
+            }
+        }
+        TagPromptKind::Delete { name } | TagPromptKind::ForceDelete { name } => {
+            if tags.iter().any(|tag| tag.name == *name) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Tag '{name}' no longer exists, so nothing was deleted."
+                ))
+            }
+        }
+    }
+}
+
 /// A right-click menu, anchored at the pointer.
 #[derive(Clone, Debug)]
 pub enum ContextMenu {
@@ -7297,11 +7771,22 @@ pub enum ContextMenu {
     Commit {
         repo_id: String,
         short: String,
+        /// The full object name, the only safe target for a new tag.
+        full_sha: String,
         subject: String,
         /// The original description, carried so amend does not delete it.
         body: String,
         /// The tip commit is the only one that can be amended.
         is_tip: bool,
+        x: f32,
+        y: f32,
+    },
+    /// Actions for one tag.
+    Tag {
+        repo_id: String,
+        name: String,
+        /// Push rows are hidden when there is no origin to push to.
+        has_remote: bool,
         x: f32,
         y: f32,
     },
@@ -7430,6 +7915,7 @@ impl ContextMenu {
             Self::Commit {
                 repo_id,
                 short,
+                full_sha,
                 subject,
                 body,
                 is_tip,
@@ -7454,6 +7940,29 @@ impl ContextMenu {
                         body: body.clone(),
                     });
                 }
+                actions.push(ContextAction::CreateTag {
+                    repo_id: repo_id.clone(),
+                    target: Some(full_sha.clone()),
+                });
+                actions
+            }
+            Self::Tag {
+                repo_id,
+                name,
+                has_remote,
+                ..
+            } => {
+                let mut actions = Vec::new();
+                if *has_remote {
+                    actions.push(ContextAction::PushTag {
+                        repo_id: repo_id.clone(),
+                        name: name.clone(),
+                    });
+                }
+                actions.push(ContextAction::DeleteTag {
+                    repo_id: repo_id.clone(),
+                    name: name.clone(),
+                });
                 actions
             }
         };
@@ -7553,6 +8062,19 @@ pub enum ContextAction {
         repo_id: String,
         sha: String,
     },
+    CreateTag {
+        repo_id: String,
+        /// Full SHA of the commit to tag; `None` tags HEAD.
+        target: Option<String>,
+    },
+    PushTag {
+        repo_id: String,
+        name: String,
+    },
+    DeleteTag {
+        repo_id: String,
+        name: String,
+    },
 }
 
 impl ContextAction {
@@ -7581,6 +8103,9 @@ impl ContextAction {
             Self::AmendCommit { .. } => "Amend commit",
             Self::RevertCommit { .. } => "Revert commit",
             Self::ResetBranchHere { .. } => "Reset branch here",
+            Self::CreateTag { .. } => "Create tag here…",
+            Self::PushTag { .. } => "Push tag",
+            Self::DeleteTag { .. } => "Delete tag",
         }
     }
 
@@ -7592,6 +8117,7 @@ impl ContextAction {
                 | Self::RemoveFromList { .. }
                 | Self::DeleteBranch { .. }
                 | Self::ResetBranchHere { .. }
+                | Self::DeleteTag { .. }
         )
     }
 
@@ -7619,7 +8145,10 @@ impl ContextAction {
             | Self::DeleteBranch { repo_id, .. }
             | Self::AmendCommit { repo_id, .. }
             | Self::RevertCommit { repo_id, .. }
-            | Self::ResetBranchHere { repo_id, .. } => repo_id,
+            | Self::ResetBranchHere { repo_id, .. }
+            | Self::CreateTag { repo_id, .. }
+            | Self::PushTag { repo_id, .. }
+            | Self::DeleteTag { repo_id, .. } => repo_id,
         }
     }
 }
@@ -7999,6 +8528,7 @@ mod tests {
             uncommitted_files: files,
             branches: Vec::new(),
             recent_commits: Vec::new(),
+            tags: Vec::new(),
             local_only_commits: std::collections::HashSet::new(),
         }
     }
@@ -8091,6 +8621,7 @@ mod tests {
             author: None,
             branches: Vec::new(),
             recent_commits: Vec::new(),
+            tags: Vec::new(),
             local_only_commits: std::collections::HashSet::new(),
         }
     }
@@ -9985,9 +10516,20 @@ mod tests {
         ContextMenu::Commit {
             repo_id: "repo-1".to_string(),
             short: "abc1234".to_string(),
+            full_sha: "abc1234def5678".to_string(),
             subject: "Tighten the menu".to_string(),
             body: "The original description.".to_string(),
             is_tip,
+            x: 20.0,
+            y: 40.0,
+        }
+    }
+
+    fn tag_menu(has_remote: bool) -> ContextMenu {
+        ContextMenu::Tag {
+            repo_id: "repo-1".to_string(),
+            name: "v1.0".to_string(),
+            has_remote,
             x: 20.0,
             y: 40.0,
         }
@@ -10022,6 +10564,8 @@ mod tests {
             branch_menu(false, true),
             commit_menu(true),
             commit_menu(false),
+            tag_menu(true),
+            tag_menu(false),
         ];
 
         for menu in &menus {
@@ -10240,6 +10784,7 @@ mod tests {
                 ("Revert commit", false),
                 ("Reset branch here", true),
                 ("Amend commit", false),
+                ("Create tag here…", false),
             ]
         );
         assert_eq!(
@@ -10258,6 +10803,10 @@ mod tests {
                     subject: "Tighten the menu".to_string(),
                     body: "The original description.".to_string(),
                 },
+                ContextAction::CreateTag {
+                    repo_id: "repo-1".to_string(),
+                    target: Some("abc1234def5678".to_string()),
+                },
             ]
         );
 
@@ -10273,8 +10822,100 @@ mod tests {
                     repo_id: "repo-1".to_string(),
                     sha: "abc1234".to_string(),
                 },
+                ContextAction::CreateTag {
+                    repo_id: "repo-1".to_string(),
+                    target: Some("abc1234def5678".to_string()),
+                },
             ]
         );
+    }
+
+    #[test]
+    fn tag_menu_offers_push_only_when_a_remote_exists() {
+        let with_remote = tag_menu(true);
+        assert_eq!(
+            styled_labels(&with_remote),
+            vec![("Push tag", false), ("Delete tag", true)]
+        );
+        assert_eq!(
+            action_rows(&with_remote),
+            vec![
+                ContextAction::PushTag {
+                    repo_id: "repo-1".to_string(),
+                    name: "v1.0".to_string(),
+                },
+                ContextAction::DeleteTag {
+                    repo_id: "repo-1".to_string(),
+                    name: "v1.0".to_string(),
+                },
+            ]
+        );
+
+        let local_only = tag_menu(false);
+        assert_eq!(
+            action_rows(&local_only),
+            vec![ContextAction::DeleteTag {
+                repo_id: "repo-1".to_string(),
+                name: "v1.0".to_string(),
+            }],
+            "without an origin there is nothing to push to"
+        );
+    }
+
+    #[test]
+    fn repo_op_tag_names_its_progress() {
+        assert_eq!(RepoOp::Tag.in_progress_label(), "Updating tags…");
+    }
+
+    fn tag_info(name: &str) -> TagInfo {
+        TagInfo {
+            name: name.to_string(),
+            target: "abc1234".to_string(),
+            annotated: false,
+            message: None,
+            date: None,
+        }
+    }
+
+    #[test]
+    fn create_tag_prompt_refuses_a_duplicate_name() {
+        let error = validate_tag_prompt(
+            &TagPromptKind::Create { target: None },
+            &[tag_info("v1.0")],
+            "v1.0",
+        )
+        .expect_err("a duplicate tag must be refused before running git");
+        assert!(error.contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn create_tag_prompt_allows_head_when_no_commit_is_selected() {
+        assert!(
+            validate_tag_prompt(&TagPromptKind::Create { target: None }, &[], "v1.0").is_ok(),
+            "tagging HEAD needs no commit target"
+        );
+    }
+
+    #[test]
+    fn delete_tag_prompt_refuses_a_tag_that_disappeared() {
+        let error = validate_tag_prompt(
+            &TagPromptKind::Delete {
+                name: "v1.0".to_string(),
+            },
+            &[tag_info("v2.0")],
+            "v1.0",
+        )
+        .expect_err("a tag deleted elsewhere must not be deleted twice");
+        assert!(error.contains("no longer exists"), "{error}");
+
+        assert!(validate_tag_prompt(
+            &TagPromptKind::ForceDelete {
+                name: "v1.0".to_string()
+            },
+            &[tag_info("v1.0")],
+            "v1.0",
+        )
+        .is_ok());
     }
 
     #[test]
@@ -10505,5 +11146,625 @@ mod tests {
             );
             cx.notify();
         });
+    }
+
+    // ---- tags -------------------------------------------------------------
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A real git repository on disk, registered in a real backend.
+    struct TagFixture {
+        dir: PathBuf,
+        work: PathBuf,
+        repo_id: String,
+    }
+
+    impl TagFixture {
+        fn new(name: &str) -> (Self, Backend) {
+            let dir = temp_state_dir(name);
+            let work = dir.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            run_git(&work, &["init", "-q", "-b", "main"]);
+            run_git(&work, &["config", "user.name", "QA"]);
+            run_git(&work, &["config", "user.email", "qa@example.com"]);
+            run_git(&work, &["config", "commit.gpgsign", "false"]);
+            std::fs::write(work.join("a.txt"), "one\n").unwrap();
+            run_git(&work, &["add", "a.txt"]);
+            run_git(&work, &["commit", "-q", "-m", "first"]);
+
+            let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+            let repo = backend.add_repo(work.to_str().unwrap()).unwrap();
+            (
+                Self {
+                    dir,
+                    work,
+                    repo_id: repo.id,
+                },
+                backend,
+            )
+        }
+
+        fn head(&self) -> String {
+            run_git(&self.work, &["rev-parse", "HEAD"])
+        }
+
+        fn tags(&self) -> Vec<String> {
+            run_git(&self.work, &["tag", "-l"])
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// The object type `name` points at: `tag` for annotated, `commit` for
+        /// lightweight.
+        fn tag_object_type(&self, name: &str) -> String {
+            run_git(&self.work, &["cat-file", "-t", name])
+        }
+
+        /// Add a bare local origin, so push tests run against a real remote
+        /// ref without the network.
+        fn origin(&self) -> PathBuf {
+            let origin = self.dir.join("origin.git");
+            std::fs::create_dir_all(&origin).unwrap();
+            run_git(&origin, &["init", "-q", "--bare"]);
+            run_git(
+                &self.work,
+                &["remote", "add", "origin", origin.to_str().unwrap()],
+            );
+            origin
+        }
+
+        /// Add a bare local origin and push `tag` to it.
+        fn origin_with_tag(&self, tag: &str) -> PathBuf {
+            let origin = self.origin();
+            run_git(&self.work, &["tag", tag]);
+            let refspec = format!("refs/tags/{tag}:refs/tags/{tag}");
+            run_git(&self.work, &["push", "-q", "origin", &refspec]);
+            origin
+        }
+    }
+
+    impl Drop for TagFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    fn open_tag_window<'a>(
+        cx: &'a mut TestAppContext,
+        backend: Backend,
+        repo_id: &str,
+    ) -> (gpui::Entity<VantageApp>, &'a mut VisualTestContext) {
+        let repos = backend.snapshot().0;
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos = repos;
+                app.open_workspace(repo_id.to_string(), cx);
+            });
+        });
+        (app, window)
+    }
+
+    /// Let the details load and its result reach the UI.
+    fn settle(window: &mut VisualTestContext) {
+        for _ in 0..3 {
+            window.run_until_parked();
+            draw(window);
+        }
+    }
+
+    fn toast_message(window: &mut VisualTestContext, app: &gpui::Entity<VantageApp>) -> String {
+        window
+            .update(|_window, cx| {
+                app.read(cx)
+                    .toast
+                    .as_ref()
+                    .map(|toast| toast.message.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    #[gpui::test]
+    fn tag_prompt_focuses_the_name_then_tab_reaches_the_message(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        draw(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_tag_prompt("repo-1", TagPromptKind::Create { target: None }, cx);
+            });
+        });
+        draw(window);
+
+        let name = window.update(|_window, cx| app.read(cx).field_focus(FieldId::TagName));
+        let message = window.update(|_window, cx| app.read(cx).field_focus(FieldId::TagMessage));
+        assert!(
+            focused(window, &name),
+            "the tag dialog opens on its name field"
+        );
+
+        window.simulate_keystrokes("tab");
+        assert!(
+            focused(window, &message),
+            "Tab moves to the optional message"
+        );
+
+        window.simulate_keystrokes("shift-tab");
+        assert!(focused(window, &name), "Shift+Tab walks back");
+    }
+
+    #[gpui::test]
+    fn tag_prompt_keeps_its_repository_after_the_selection_changes(cx: &mut TestAppContext) {
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![repo_named("repo-1", "alpha"), repo_named("repo-2", "beta")];
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.start_tag_prompt(
+                    "repo-1",
+                    TagPromptKind::Delete {
+                        name: "v1.0".to_string(),
+                    },
+                    cx,
+                );
+
+                // The user moves to another repository before answering.
+                app.selected_repo_id = Some("repo-2".to_string());
+                app.submit_tag_prompt(cx);
+
+                assert!(
+                    app.busy_repos.contains_key("repo-1"),
+                    "the delete must run against the repository that opened the prompt"
+                );
+                assert!(
+                    !app.busy_repos.contains_key("repo-2"),
+                    "the selection at submit time must not receive the operation"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn tag_prompt_refuses_a_repository_that_is_gone(cx: &mut TestAppContext) {
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![repo_named("repo-2", "beta")];
+                app.selected_repo_id = Some("repo-2".to_string());
+                app.start_tag_prompt(
+                    "repo-1",
+                    TagPromptKind::Delete {
+                        name: "v1.0".to_string(),
+                    },
+                    cx,
+                );
+
+                app.submit_tag_prompt(cx);
+
+                assert!(
+                    app.busy_repos.is_empty(),
+                    "nothing may run when the prompt's repository is gone"
+                );
+                assert!(app.tag_prompt.is_none());
+                let toast = app
+                    .toast
+                    .as_ref()
+                    .map(|toast| toast.message.clone())
+                    .unwrap_or_default();
+                assert!(
+                    toast.contains("no longer in the workspace"),
+                    "expected a target error, got {toast:?}"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn enter_in_the_tag_prompt_creates_an_annotated_tag(cx: &mut TestAppContext) {
+        let (fixture, backend) = TagFixture::new("tag_create_annotated");
+        let (app, window) = open_tag_window(cx, backend, &fixture.repo_id);
+        settle(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_tag_prompt(&fixture.repo_id, TagPromptKind::Create { target: None }, cx);
+            });
+        });
+        draw(window);
+
+        window.simulate_input("v1.0");
+        window.simulate_keystrokes("tab");
+        window.simulate_input("Release 1.0");
+        window.simulate_keystrokes("enter");
+        settle(window);
+
+        assert_eq!(fixture.tags(), vec!["v1.0".to_string()]);
+        assert_eq!(
+            fixture.tag_object_type("v1.0"),
+            "tag",
+            "a message makes the tag annotated"
+        );
+        assert_eq!(
+            fixture.head(),
+            run_git(&fixture.work, &["rev-parse", "v1.0^{commit}"]),
+            "the tag points at HEAD"
+        );
+        assert!(
+            toast_message(window, &app).contains("Created v1.0"),
+            "a successful create reports itself"
+        );
+        assert!(
+            window.update(|_window, cx| app.read(cx).tag_prompt.is_none()),
+            "the dialog closes once the tag is created"
+        );
+    }
+
+    #[gpui::test]
+    fn an_empty_tag_message_creates_a_lightweight_tag(cx: &mut TestAppContext) {
+        let (fixture, backend) = TagFixture::new("tag_create_lightweight");
+        let (app, window) = open_tag_window(cx, backend, &fixture.repo_id);
+        settle(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_tag_prompt(&fixture.repo_id, TagPromptKind::Create { target: None }, cx);
+            });
+        });
+        draw(window);
+
+        window.simulate_input("v2.0");
+        window.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                // Whitespace-only text is not a message: trim decides.
+                app.tag_message_field.set("   ".to_string());
+            });
+        });
+        window.simulate_keystrokes("enter");
+        settle(window);
+
+        assert_eq!(fixture.tags(), vec!["v2.0".to_string()]);
+        assert_eq!(
+            fixture.tag_object_type("v2.0"),
+            "commit",
+            "an empty message keeps the tag lightweight"
+        );
+    }
+
+    #[gpui::test]
+    fn push_all_from_the_tags_header_pushes_every_tag(cx: &mut TestAppContext) {
+        let (fixture, backend) = TagFixture::new("tag_push_all");
+        let origin = fixture.origin();
+        run_git(&fixture.work, &["tag", "v1.0"]);
+        run_git(&fixture.work, &["tag", "v2.0"]);
+        let (app, window) = open_tag_window(cx, backend, &fixture.repo_id);
+        settle(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.inspector_tab = InspectorTab::Branches;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        let button = window
+            .debug_bounds("workbench-tags-push-all")
+            .expect("the Push all action is offered while a remote exists");
+        window.simulate_click(button.center(), Modifiers::none());
+        settle(window);
+
+        let remote = run_git(&origin, &["tag", "-l"]);
+        assert!(remote.lines().any(|tag| tag == "v1.0"), "{remote}");
+        assert!(remote.lines().any(|tag| tag == "v2.0"), "{remote}");
+    }
+
+    #[gpui::test]
+    fn branches_section_stays_empty_while_tags_render(cx: &mut TestAppContext) {
+        let app = cx.new(VantageApp::new);
+        app.update(cx, |app, _cx| {
+            let mut repo = repo_with(Vec::new());
+            repo.tags = vec![TagInfo {
+                name: "v1.0".to_string(),
+                target: "abc1234".to_string(),
+                annotated: false,
+                message: None,
+                date: None,
+            }];
+            app.repos = vec![repo];
+            app.selected_repo_id = Some("repo-1".to_string());
+            app.active_section = NavSection::Changes;
+            app.inspector_tab = InspectorTab::Branches;
+        });
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        draw(window);
+
+        assert!(
+            window.debug_bounds("workbench-tags").is_some(),
+            "tags still render when there is no branch card"
+        );
+        assert!(window.debug_bounds("workbench-tag-v1.0").is_some());
+    }
+
+    #[gpui::test]
+    fn commit_row_menu_targets_the_full_sha(cx: &mut TestAppContext) {
+        let (fixture, backend) = TagFixture::new("tag_commit_menu");
+        let (app, window) = open_tag_window(cx, backend, &fixture.repo_id);
+        settle(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.inspector_tab = InspectorTab::Commits;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        let short = window.update(|_window, cx| {
+            app.read(cx)
+                .selected_repo()
+                .and_then(|repo| repo.recent_commits.first())
+                .map(|commit| commit.sha.clone())
+                .expect("the fixture commit is listed")
+        });
+        let full = fixture.head();
+        let selector: &'static str =
+            Box::leak(format!("workbench-commit-{short}").into_boxed_str());
+        let bounds = window
+            .debug_bounds(selector)
+            .expect("the commit row is drawn");
+        window.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::none());
+        draw(window);
+
+        let menu = window
+            .update(|_window, cx| app.read(cx).context_menu.clone())
+            .expect("right-click opens the commit menu");
+        match &menu {
+            ContextMenu::Commit { full_sha, .. } => {
+                assert_eq!(full_sha, &full, "the menu carries the full object name");
+            }
+            other => panic!("expected a commit menu, got {other:?}"),
+        }
+
+        let action = action_rows(&menu)
+            .into_iter()
+            .find(|action| matches!(action, ContextAction::CreateTag { .. }))
+            .expect("the commit menu offers Create tag here");
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.run_context_action(&action, cx));
+        });
+
+        let prompt = window.update(|_window, cx| app.read(cx).tag_prompt.clone());
+        assert_eq!(
+            prompt.map(|prompt| prompt.kind),
+            Some(TagPromptKind::Create { target: Some(full) }),
+            "the prompt tags the commit the menu was opened on"
+        );
+    }
+
+    #[gpui::test]
+    fn tag_row_menu_deletes_after_a_confirm(cx: &mut TestAppContext) {
+        let (fixture, backend) = TagFixture::new("tag_row_delete");
+        run_git(&fixture.work, &["tag", "v1.0"]);
+        let (app, window) = open_tag_window(cx, backend, &fixture.repo_id);
+        settle(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.inspector_tab = InspectorTab::Branches;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        let bounds = window
+            .debug_bounds("workbench-tag-v1.0")
+            .expect("the tag row is drawn");
+        window.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::none());
+        draw(window);
+
+        let menu = window
+            .update(|_window, cx| app.read(cx).context_menu.clone())
+            .expect("right-click opens the tag menu");
+        let action = action_rows(&menu)
+            .into_iter()
+            .find(|action| matches!(action, ContextAction::DeleteTag { .. }))
+            .expect("the tag menu offers Delete tag");
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.run_context_action(&action, cx));
+        });
+        draw(window);
+
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).tag_prompt.as_ref().map(|p| p.kind.clone())),
+            Some(TagPromptKind::Delete {
+                name: "v1.0".to_string()
+            }),
+            "delete asks for a confirmation first"
+        );
+
+        let confirm = window
+            .debug_bounds("tag-modal-confirm")
+            .expect("the confirmation dialog renders its button");
+        window.simulate_click(confirm.center(), Modifiers::none());
+        settle(window);
+
+        assert!(fixture.tags().is_empty(), "the confirmed tag is gone");
+    }
+
+    #[gpui::test]
+    fn deleting_a_tag_that_exists_on_origin_asks_for_force(cx: &mut TestAppContext) {
+        let (fixture, backend) = TagFixture::new("tag_delete_force");
+        let origin = fixture.origin_with_tag("v1.0");
+        let (app, window) = open_tag_window(cx, backend, &fixture.repo_id);
+        settle(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_tag_prompt(
+                    &fixture.repo_id,
+                    TagPromptKind::Delete {
+                        name: "v1.0".to_string(),
+                    },
+                    cx,
+                );
+                app.submit_tag_prompt(cx);
+            });
+        });
+        settle(window);
+
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).tag_prompt.as_ref().map(|p| p.kind.clone())),
+            Some(TagPromptKind::ForceDelete {
+                name: "v1.0".to_string()
+            }),
+            "a tag that is still on origin needs an explicit second confirmation"
+        );
+        assert_eq!(
+            fixture.tags(),
+            vec!["v1.0".to_string()],
+            "the refused delete leaves the local tag alone"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.submit_tag_prompt(cx));
+        });
+        settle(window);
+
+        assert!(
+            fixture.tags().is_empty(),
+            "the forced retry deletes locally"
+        );
+        assert_eq!(
+            run_git(&origin, &["tag", "-l"]),
+            "v1.0",
+            "the remote tag is deliberately left behind"
+        );
+        assert!(
+            window.update(|_window, cx| app.read(cx).tag_prompt.is_none()),
+            "the dialog closes after the forced delete"
+        );
+    }
+
+    #[gpui::test]
+    fn workbench_shows_tags_and_commit_chips(cx: &mut TestAppContext) {
+        let (fixture, backend) = TagFixture::new("tag_workbench_render");
+        run_git(&fixture.work, &["tag", "v1.0"]);
+        let (app, window) = open_tag_window(cx, backend, &fixture.repo_id);
+        settle(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.inspector_tab = InspectorTab::Branches;
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("workbench-tags").is_some(),
+            "the Branches tab renders the Tags section"
+        );
+        assert!(
+            window.debug_bounds("workbench-tag-v1.0").is_some(),
+            "each tag gets its own row"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.inspector_tab = InspectorTab::Commits;
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("workbench-commit-tag-v1.0").is_some(),
+            "the commit the tag points at shows a tag chip"
+        );
+    }
+
+    #[gpui::test]
+    fn tags_header_offers_create_at_head(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Branches;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        let bounds = window
+            .debug_bounds("workbench-tag-new")
+            .expect("the Tags header offers a create action");
+        window.simulate_click(bounds.center(), Modifiers::none());
+        draw(window);
+
+        assert_eq!(
+            window.update(|_window, cx| {
+                app.read(cx)
+                    .tag_prompt
+                    .as_ref()
+                    .map(|prompt| prompt.kind.clone())
+            }),
+            Some(TagPromptKind::Create { target: None }),
+            "the header action tags HEAD"
+        );
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_tag_prompt(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Branches;
+                app.start_tag_prompt("repo-1", TagPromptKind::Create { target: None }, cx);
+            });
+        });
+        draw(window);
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).tag_prompt.is_none()),
+            "Escape in the name field cancels the create prompt"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_tag_prompt(
+                    "repo-1",
+                    TagPromptKind::Delete {
+                        name: "v1.0".to_string(),
+                    },
+                    cx,
+                );
+            });
+        });
+        draw(window);
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).tag_prompt.is_none()),
+            "Escape on the delete card cancels it too"
+        );
     }
 }

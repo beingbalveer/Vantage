@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use vantage_core::git::refs::TagInfo;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileChangeStatus {
@@ -272,6 +273,8 @@ pub struct Repository {
     pub branches: Vec<BranchInfo>,
     /// Lazily loaded for the selected repository; empty in overview snapshots.
     pub recent_commits: Vec<CommitEntry>,
+    /// Every local tag of the selected repository. Loaded with its details.
+    pub tags: Vec<TagInfo>,
     /// Full SHAs of commits reachable from HEAD that the upstream does not
     /// have — or, when the branch tracks nothing, that no remote has.
     ///
@@ -320,6 +323,26 @@ impl Repository {
             self.sync_state,
             RepoSyncState::Conflict | RepoSyncState::Behind
         ) || !self.uncommitted_files.is_empty()
+    }
+
+    /// Tags that point at this commit, in tag-list order.
+    ///
+    /// [`TagInfo::target`] is the peeled commit SHA, so an annotated tag matches
+    /// the commit row it decorates rather than the tag object.
+    pub fn tags_for_commit(&self, full_sha: &str) -> Vec<&TagInfo> {
+        self.tags
+            .iter()
+            .filter(|tag| tag.target == full_sha)
+            .collect()
+    }
+
+    /// Whether a tag with this exact name exists locally.
+    ///
+    /// Part of the tag model API; the Tags UI currently matches tags through
+    /// [`Self::tags_for_commit`].
+    #[allow(dead_code)]
+    pub fn has_tag(&self, name: &str) -> bool {
+        self.tags.iter().any(|tag| tag.name == name)
     }
 }
 
@@ -371,6 +394,7 @@ mod tests {
             uncommitted_files: Vec::new(),
             branches: Vec::new(),
             recent_commits: Vec::new(),
+            tags: Vec::new(),
             local_only_commits: HashSet::new(),
         }
     }
@@ -498,6 +522,40 @@ mod tests {
     fn an_attached_branch_has_no_push_blocker() {
         let repo = repo(true, true);
         assert_eq!(repo.push_blocked_reason(), None);
+    }
+
+    fn tag(name: &str, target: &str, annotated: bool) -> TagInfo {
+        TagInfo {
+            name: name.to_string(),
+            target: target.to_string(),
+            annotated,
+            message: annotated.then(|| format!("{name} message")),
+            date: None,
+        }
+    }
+
+    #[test]
+    fn tags_match_a_commit_by_their_peeled_target() {
+        let mut repo = repo(true, true);
+        repo.tags = vec![
+            tag("v1.0", "aaaaaaaa", false),
+            tag("release/1.0", "aaaaaaaa", true),
+            tag("v2.0", "bbbbbbbb", false),
+        ];
+
+        let at_first = repo.tags_for_commit("aaaaaaaa");
+        assert_eq!(
+            at_first
+                .iter()
+                .map(|tag| tag.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["v1.0", "release/1.0"],
+            "annotated tags match the commit they peel to"
+        );
+        assert!(repo.tags_for_commit("cccccccc").is_empty());
+
+        assert!(repo.has_tag("v2.0"));
+        assert!(!repo.has_tag("v2"));
     }
 
     fn changed_file(path: &str) -> ChangedFile {

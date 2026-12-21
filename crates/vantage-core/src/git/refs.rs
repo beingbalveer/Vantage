@@ -872,6 +872,72 @@ pub async fn push_all_tags(runner: &GitRunner, repo_path: &Path) -> Result<(), A
     Ok(())
 }
 
+/// What a tag delete did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagDeleteOutcome {
+    Deleted,
+    /// The tag is also on `origin`, so deleting only the local ref would leave
+    /// the remote one behind. Nothing was deleted; callers must ask for an
+    /// explicit second confirmation before retrying with `force`.
+    ExistsOnRemote,
+}
+
+/// Delete a local tag.
+///
+/// `force` deletes the local ref even when `origin` still has the tag; it is
+/// the caller's responsibility to gate that behind an explicit confirmation
+/// that says the remote tag stays. A normal call checks `origin` first (when
+/// it exists) so the user is not left with a local tag gone and a remote one
+/// silently still there. A failed `ls-remote` (e.g. offline) is returned as an
+/// error rather than guessed around; a deliberate retry can use `force`.
+pub async fn delete_tag(
+    runner: &GitRunner,
+    repo_path: &Path,
+    name: &str,
+    force: bool,
+) -> Result<TagDeleteOutcome, AppError> {
+    validate_tag_name(runner, name).await?;
+
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    if !tag_exists(runner, repo_path, name).await? {
+        return Err(AppError::new(
+            "Validation",
+            format!("Tag '{}' no longer exists.", name),
+        ));
+    }
+
+    if !force {
+        let origin = runner
+            .run_read(repo_path, &["remote", "get-url", "origin"])
+            .await?;
+        let has_origin = origin.success() && !origin.stdout_string().trim().is_empty();
+        if has_origin {
+            let refspec = format!("refs/tags/{}", name);
+            let remote = runner
+                .run_read(repo_path, &["ls-remote", "--tags", "origin", &refspec])
+                .await?;
+            if !remote.success() {
+                return Err(
+                    AppError::other(remote.stderr.trim().to_string()).with_stderr(remote.stderr)
+                );
+            }
+            if !remote.stdout_string().trim().is_empty() {
+                return Ok(TagDeleteOutcome::ExistsOnRemote);
+            }
+        }
+    }
+
+    let out = runner
+        .run_write(repo_path, &["tag", "-d", name], 20)
+        .await?;
+    if !out.success() {
+        return Err(AppError::other(out.stderr.trim().to_string()).with_stderr(out.stderr));
+    }
+    Ok(TagDeleteOutcome::Deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,6 +993,8 @@ mod tests {
 
     struct TempTestRepo {
         path: std::path::PathBuf,
+        /// Bare repositories added as `origin`, removed with the work tree.
+        bare_remotes: Vec<std::path::PathBuf>,
     }
 
     impl TempTestRepo {
@@ -949,7 +1017,32 @@ mod tests {
                 .await
                 .unwrap();
 
-            Self { path }
+            Self {
+                path,
+                bare_remotes: Vec::new(),
+            }
+        }
+
+        /// Add a bare local repository as `origin`, so push/delete tests run
+        /// against real git refs without touching the network.
+        async fn bare_origin(&mut self, runner: &GitRunner) -> std::path::PathBuf {
+            let remote =
+                std::env::temp_dir().join(format!("vantage_tag_remote_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&remote).unwrap();
+            runner
+                .run_write(&remote, &["init", "--bare"], 10)
+                .await
+                .unwrap();
+            runner
+                .run_write(
+                    &self.path,
+                    &["remote", "add", "origin", remote.to_str().unwrap()],
+                    10,
+                )
+                .await
+                .unwrap();
+            self.bare_remotes.push(remote.clone());
+            remote
         }
 
         async fn commit(
@@ -981,6 +1074,9 @@ mod tests {
     impl Drop for TempTestRepo {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
+            for remote in &self.bare_remotes {
+                let _ = fs::remove_dir_all(remote);
+            }
         }
     }
 
@@ -1115,6 +1211,145 @@ mod tests {
         let tags = list_tags(&runner, &repo.path).await.unwrap();
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].target, first);
+    }
+
+    #[tokio::test]
+    async fn create_tag_defaults_to_head() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let head = repo
+            .commit(&runner, "a.txt", "hello\n", "first commit")
+            .await;
+
+        create_tag(&runner, &repo.path, "v1.0", None, false, None)
+            .await
+            .expect("a tag without a target tags HEAD");
+
+        let tags = list_tags(&runner, &repo.path).await.unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].target, head);
+    }
+
+    #[tokio::test]
+    async fn delete_tag_removes_only_the_named_tag() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "hello\n", "first commit")
+            .await;
+        create_tag(&runner, &repo.path, "v1.0", None, false, None)
+            .await
+            .unwrap();
+        create_tag(&runner, &repo.path, "v2.0", None, false, None)
+            .await
+            .unwrap();
+
+        let outcome = delete_tag(&runner, &repo.path, "v1.0", false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, TagDeleteOutcome::Deleted);
+
+        let tags = list_tags(&runner, &repo.path).await.unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "v2.0", "only the named tag is removed");
+    }
+
+    #[tokio::test]
+    async fn delete_tag_reports_a_missing_tag() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "hello\n", "first commit")
+            .await;
+
+        let error = delete_tag(&runner, &repo.path, "nope", false)
+            .await
+            .expect_err("a missing tag cannot be deleted");
+        assert_eq!(error.code, "Validation");
+        assert!(error.message.contains("no longer exists"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn delete_tag_refuses_a_tag_present_on_origin_unless_forced() {
+        let runner = GitRunner::new();
+        let mut repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "hello\n", "first commit")
+            .await;
+        repo.bare_origin(&runner).await;
+        create_tag(&runner, &repo.path, "v1.0", None, false, None)
+            .await
+            .unwrap();
+        push_tag(&runner, &repo.path, "v1.0").await.unwrap();
+
+        // The tag exists on origin: the first attempt deletes nothing and says
+        // why, so the UI can ask before leaving the remote ref behind.
+        let outcome = delete_tag(&runner, &repo.path, "v1.0", false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, TagDeleteOutcome::ExistsOnRemote);
+        assert!(
+            list_tags(&runner, &repo.path)
+                .await
+                .unwrap()
+                .iter()
+                .any(|tag| tag.name == "v1.0"),
+            "a refused delete must keep the local tag"
+        );
+
+        let outcome = delete_tag(&runner, &repo.path, "v1.0", true).await.unwrap();
+        assert_eq!(outcome, TagDeleteOutcome::Deleted);
+        assert!(list_tags(&runner, &repo.path).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn push_tag_pushes_only_that_tag() {
+        let runner = GitRunner::new();
+        let mut repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "hello\n", "first commit")
+            .await;
+        repo.bare_origin(&runner).await;
+        create_tag(&runner, &repo.path, "v1.0", None, false, None)
+            .await
+            .unwrap();
+        create_tag(&runner, &repo.path, "v2.0", None, false, None)
+            .await
+            .unwrap();
+
+        push_tag(&runner, &repo.path, "v1.0").await.unwrap();
+
+        let remote = runner
+            .run_read(&repo.path, &["ls-remote", "--tags", "origin"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(remote.contains("refs/tags/v1.0"), "{remote}");
+        assert!(
+            !remote.contains("refs/tags/v2.0"),
+            "a single push must not carry the other tags: {remote}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_all_tags_pushes_every_tag() {
+        let runner = GitRunner::new();
+        let mut repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "hello\n", "first commit")
+            .await;
+        repo.bare_origin(&runner).await;
+        create_tag(&runner, &repo.path, "v1.0", None, false, None)
+            .await
+            .unwrap();
+        create_tag(&runner, &repo.path, "v2.0", None, true, Some("Release 2.0"))
+            .await
+            .unwrap();
+
+        push_all_tags(&runner, &repo.path).await.unwrap();
+
+        let remote = runner
+            .run_read(&repo.path, &["ls-remote", "--tags", "origin"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(remote.contains("refs/tags/v1.0"), "{remote}");
+        assert!(remote.contains("refs/tags/v2.0"), "{remote}");
     }
 
     #[tokio::test]

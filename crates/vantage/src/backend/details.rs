@@ -43,6 +43,8 @@ pub struct RepoDetails {
     pub author: Option<CommitIdentity>,
     pub branches: Vec<BranchInfo>,
     pub recent_commits: Vec<CommitEntry>,
+    /// Every local tag, in the ref order `for-each-ref` returns them.
+    pub tags: Vec<vantage_core::git::refs::TagInfo>,
     /// Commits on HEAD that no remote has; drives the local-only marker.
     pub local_only_commits: HashSet<String>,
 }
@@ -84,6 +86,7 @@ pub fn repo_details(
         author,
         branches,
         recent_commits,
+        tags: tags(rt, runner, path)?,
         local_only_commits,
     })
 }
@@ -259,6 +262,18 @@ fn branch_counts(has_upstream: bool, track: &str) -> (Option<u32>, Option<u32>) 
     } else {
         (None, None)
     }
+}
+
+// ---------------- Tags ----------------
+
+/// Every local tag of the repository, with its peeled target and annotation.
+pub fn tags(
+    rt: &tokio::runtime::Runtime,
+    runner: &GitRunner,
+    path: &Path,
+) -> Result<Vec<vantage_core::git::refs::TagInfo>, String> {
+    rt.block_on(refs::list_tags(runner, path))
+        .map_err(|error| error.message)
 }
 
 // ---------------- Commits ----------------
