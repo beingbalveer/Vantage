@@ -10180,6 +10180,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stale_conflict_load_never_reopens_the_dialog() {
+        let request = LoadRequest {
+            generation: 1,
+            repo_id: "repo-1".to_string(),
+            kind: LoadKind::Conflicts,
+        };
+        let mut dialog = conflict_dialog_with(Vec::new());
+        dialog.request = request.clone();
+        dialog.loading = true;
+
+        assert!(
+            !apply_conflict_result(None, &request, Ok(Vec::new())),
+            "a closed dialog ignores the load it started"
+        );
+
+        let newer = LoadRequest {
+            generation: 2,
+            ..request.clone()
+        };
+        assert!(!apply_conflict_result(
+            Some(&mut dialog),
+            &newer,
+            Ok(Vec::new())
+        ));
+        assert!(
+            dialog.loading,
+            "an older result leaves the newer load waiting"
+        );
+
+        assert!(apply_conflict_result(
+            Some(&mut dialog),
+            &request,
+            Ok(vec![ConflictEntry {
+                path: "f.txt".to_string(),
+                has_base: true,
+                has_ours: true,
+                has_theirs: true,
+            }])
+        ));
+        assert!(!dialog.loading);
+        assert_eq!(dialog.entries.len(), 1);
+    }
+
     #[gpui::test]
     fn a_commit_during_a_merge_keeps_the_selection_until_git_accepts(cx: &mut TestAppContext) {
         let backend = Backend::with_state_path(temp_state_dir("merge_commit")).unwrap();
