@@ -1159,6 +1159,17 @@ mod tests {
         cx.run_until_parked();
         assert!(
             cx.read(|cx| app.read(cx).settings.check_for_updates_on_launch),
+            "clicking the switch must update the launch-check preference"
+        );
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.flush_state());
+        });
+        let saved = std::fs::read_to_string(dir.join("state.json"))
+            .expect("the temp state file must receive the preference");
+        let loaded: vantage_core::persist::PersistedState =
+            serde_json::from_str(&saved).expect("the saved state must be valid JSON");
+        assert!(
+            crate::settings::UiSettings::from_state(&loaded).check_for_updates_on_launch,
             "clicking the switch must persist the launch-check preference"
         );
 

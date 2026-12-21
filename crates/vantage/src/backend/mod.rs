@@ -330,22 +330,33 @@ impl Backend {
     /// every event. Call [`Backend::flush_state`] before quitting.
     pub fn set_ui_settings(&self, settings: &UiSettings) -> Result<()> {
         let settings = settings.clone();
-        repos::update_state_debounced(move |state| {
+        let update = move |state: &mut PersistedState| {
             sets_ui_settings_in(state, &settings)
                 .map_err(|error| vantage_core::AppError::other(error.to_string()))
-        })
-        .context("save Vantage settings")
+        };
+        match &self.persistence {
+            Some(persistence) => persistence
+                .update_debounced(update)
+                .context("save Vantage settings"),
+            None => repos::update_state_debounced(update).context("save Vantage settings"),
+        }
     }
 
     /// Wait for queued preference writes to reach disk.
     pub fn flush_state(&self) -> Result<()> {
-        repos::flush_state().context("flush the workspace state")
+        match &self.persistence {
+            Some(persistence) => persistence.flush().context("flush the workspace state"),
+            None => repos::flush_state().context("flush the workspace state"),
+        }
     }
 
     /// The oldest asynchronous persistence problem, if any. The UI polls this
     /// so a failed debounced write still becomes a visible toast.
     pub fn take_state_notice(&self) -> Option<String> {
-        repos::take_state_notice()
+        match &self.persistence {
+            Some(persistence) => persistence.take_notice(),
+            None => repos::take_state_notice(),
+        }
     }
 
     /// Absolute path of the workspace state file, from the cached handle.
