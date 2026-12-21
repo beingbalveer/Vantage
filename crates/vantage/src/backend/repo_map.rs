@@ -57,6 +57,7 @@ pub fn map_repo(
         current_branch,
         author: None,
         sync_state: sync_state(status),
+        operation: status.operation,
         ahead_count: status.ahead as i32,
         behind_count: status.behind as i32,
         has_upstream: status.upstream.is_some(),

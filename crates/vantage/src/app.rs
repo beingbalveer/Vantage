@@ -24,7 +24,9 @@ use crate::theme::{
     alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
+use vantage_core::git::refs::{RebaseOutcome, SquashMergePlan};
 use vantage_core::persist::StateBackup;
+use vantage_core::state::OperationKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -50,6 +52,11 @@ pub enum RepoOp {
     Stash,
     Revert,
     Merge,
+    Rebase,
+    SquashMerge,
+    ForcePush,
+    /// Continue/abort of an in-progress merge, rebase, cherry-pick or revert.
+    Operation,
 }
 
 impl RepoOp {
@@ -64,6 +71,10 @@ impl RepoOp {
             Self::Stash => "Stashing…",
             Self::Revert => "Reverting…",
             Self::Merge => "Merging…",
+            Self::Rebase => "Rebasing…",
+            Self::SquashMerge => "Squash merging…",
+            Self::ForcePush => "Force pushing…",
+            Self::Operation => "Finishing operation…",
             Self::Pull => "Pulling…",
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
@@ -84,18 +95,31 @@ type BranchAction = Box<dyn FnOnce(&Backend, &str) -> anyhow::Result<()> + Send>
 /// Grouping these keeps [`VantageApp::run_repo_op`] down to the arguments that
 /// differ per call site.
 pub struct RepoOpReport<T = ()> {
-    ok_message: String,
+    ok_message: RepoOpMessage<T>,
     fail_message: String,
     on_success: Option<SuccessHook<T>>,
+}
+
+/// The success toast of an operation: fixed, or derived from what it returned
+/// (a rebase that paused on conflicts must not claim it finished).
+enum RepoOpMessage<T> {
+    Fixed(String),
+    FromResult(Box<dyn FnOnce(&T) -> String>),
 }
 
 impl<T> RepoOpReport<T> {
     pub fn new(ok_message: String, fail_message: String) -> Self {
         Self {
-            ok_message,
+            ok_message: RepoOpMessage::Fixed(ok_message),
             fail_message,
             on_success: None,
         }
+    }
+
+    /// Replace the success toast with one computed from the operation's result.
+    pub fn ok_message_with(mut self, message: impl FnOnce(&T) -> String + 'static) -> Self {
+        self.ok_message = RepoOpMessage::FromResult(Box::new(message));
+        self
     }
 
     /// Run `hook` on the UI thread when the operation returns successfully.
@@ -1020,6 +1044,13 @@ pub struct VantageApp {
     /// Repositories with a fetch/pull/push still running, and which one. Rows
     /// and the detail pane turn the running action into a spinner from this.
     pub busy_repos: std::collections::HashMap<String, RepoOp>,
+    /// Squash merges that stopped on conflicts, keyed by repository id, so the
+    /// operation banner can still offer Continue and Abort. Session-only: a
+    /// restart loses the banner, but the staged merge stays in the tree.
+    pub pending_squash_merges: std::collections::HashMap<String, PendingSquashMerge>,
+    /// Repositories whose rewritten history no longer contains the upstream
+    /// tip, so a normal push is rejected and the banner offers a force push.
+    pub force_push_hints: HashSet<String>,
     /// Right-click menu, at the pointer.
     pub context_menu: Option<ContextMenu>,
     commit_body_focus: FocusHandle,
@@ -1249,6 +1280,8 @@ impl VantageApp {
             assignments,
             is_scanning: false,
             busy_repos: std::collections::HashMap::new(),
+            pending_squash_merges: std::collections::HashMap::new(),
+            force_push_hints: HashSet::new(),
             last_commit: None,
             context_menu: None,
             commit_body_focus: cx.focus_handle(),
@@ -3012,13 +3045,19 @@ impl VantageApp {
         let branch = branch_name.to_string();
         let checkout_branch = branch.clone();
         cx.spawn(async move |this, cx| {
+            let task_id = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.checkout(&id, &checkout_branch) })
+                .spawn(async move { backend.checkout(&task_id, &checkout_branch) })
                 .await;
             this.update(cx, |app, cx| {
                 match result {
-                    Ok(()) => app.show_toast(format!("Checked out {branch}"), cx),
+                    Ok(()) => {
+                        // The force-push hint belongs to the branch that was
+                        // rewritten, not to whatever is checked out next.
+                        app.force_push_hints.remove(&id);
+                        app.show_toast(format!("Checked out {branch}"), cx);
+                    }
                     Err(error) => {
                         app.show_error_toast(format!("Checkout failed for {name}: {error}"), cx)
                     }
@@ -3081,11 +3120,18 @@ impl VantageApp {
         } else {
             format!("Pushed {branch} to origin from {name}")
         };
+        let repo_for_hint = repo.id.clone();
         self.run_repo_op(
             repo,
             cx,
             RepoOp::Push,
-            RepoOpReport::new(ok_message, format!("Push failed for {name}")),
+            RepoOpReport::new(ok_message, format!("Push failed for {name}")).on_success(
+                move |app, ()| {
+                    // A normal push only succeeds when no force push was
+                    // needed, so a stale hint can go.
+                    app.force_push_hints.remove(&repo_for_hint);
+                },
+            ),
             |backend, repo_id| backend.push(repo_id),
         );
     }
@@ -3119,6 +3165,15 @@ impl VantageApp {
             self.show_toast("Select a repository first", cx);
             return;
         };
+        // A merge/rebase/cherry-pick/revert owns the tree until it is finished
+        // or aborted; the operation banner is the way through it.
+        if repo.operation.is_some() {
+            self.show_toast(
+                "Finish or abort the operation in progress before committing",
+                cx,
+            );
+            return;
+        }
         // Read this repository's own composer. The message/body captured here
         // are what the job submits, even if the selection moves on meanwhile.
         let composer = self.composer().clone();
@@ -3158,6 +3213,9 @@ impl VantageApp {
                     // repository's composer stays untouched.
                     app.composers.clear_for(&record_repo);
                     app.selection.remove(&record_repo);
+                    // A commit made from the composer also finishes a paused
+                    // squash merge, so its banner must not linger.
+                    app.pending_squash_merges.remove(&record_repo);
                     app.last_commit = Some(LastCommit {
                         repo_id: record_repo,
                         short,
@@ -3199,6 +3257,9 @@ impl VantageApp {
                     // The commit spent these ticks; the rescan reports the real
                     // index state from here on.
                     app.selection.remove(&record_repo);
+                    // A commit made from the composer also finishes a paused
+                    // squash merge, so its banner must not linger.
+                    app.pending_squash_merges.remove(&record_repo);
                     app.last_commit = Some(LastCommit {
                         repo_id: record_repo,
                         short,
@@ -3348,6 +3409,12 @@ impl VantageApp {
             }
             ContextAction::MergeBranch { repo_id, branch } => {
                 self.ask_merge_branch(repo_id, branch, cx);
+            }
+            ContextAction::RebaseCurrentOnto { repo_id, branch } => {
+                self.ask_rebase_branch(repo_id, branch, cx);
+            }
+            ContextAction::SquashMergeBranch { repo_id, branch } => {
+                self.ask_squash_merge(repo_id, branch, cx);
             }
             ContextAction::CompareWithCurrent { repo_id, branch } => {
                 self.compare_with_branch(repo_id, branch, cx);
@@ -3661,6 +3728,131 @@ impl VantageApp {
                         format!("Could not merge {target}"),
                     ),
                     move |backend, id| backend.merge(id, &target_for_op).map(|_| ()),
+                );
+            }
+            ConfirmAction::RebaseBranch { repo_id, target } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let target_for_op = target.clone();
+                let target_for_message = target.clone();
+                let repo_for_hint = repo_id.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Rebase,
+                    RepoOpReport::new(String::new(), format!("Could not rebase onto {target}"))
+                        .ok_message_with(move |outcome: &RebaseOutcome| {
+                            if outcome.conflicted {
+                                format!(
+                                    "Rebase onto {target_for_message} paused. Resolve conflicts, then Continue or Abort."
+                                )
+                            } else if outcome.force_push_required {
+                                format!(
+                                    "Rebased onto {target_for_message}. Force push required to update the remote."
+                                )
+                            } else {
+                                format!("Rebased onto {target_for_message}.")
+                            }
+                        })
+                        .on_success(move |app, outcome: RebaseOutcome| {
+                            if outcome.force_push_required {
+                                app.force_push_hints.insert(repo_for_hint.clone());
+                            }
+                        }),
+                    move |backend, id| backend.rebase(id, &target_for_op),
+                );
+            }
+            ConfirmAction::SquashMergeBranch {
+                repo_id,
+                branch,
+                message,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let branch_for_op = branch.clone();
+                let branch_for_message = branch.clone();
+                let message_for_op = message.clone();
+                let pending = PendingSquashMerge {
+                    repo_id: repo_id.clone(),
+                    branch,
+                    message,
+                };
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::SquashMerge,
+                    RepoOpReport::new(
+                        String::new(),
+                        format!("Could not squash merge {branch_for_message}"),
+                    )
+                    .ok_message_with(move |conflicted: &bool| {
+                        if *conflicted {
+                            format!(
+                                "Squash merge from {branch_for_message} paused on conflicts. Resolve them, then Continue or Abort."
+                            )
+                        } else {
+                            format!("Squashed {branch_for_message} into the current branch.")
+                        }
+                    })
+                    .on_success(move |app, conflicted| {
+                        if conflicted {
+                            app.pending_squash_merges
+                                .insert(pending.repo_id.clone(), pending);
+                        }
+                    }),
+                    move |backend, id| backend.squash_merge(id, &branch_for_op, &message_for_op),
+                );
+            }
+            ConfirmAction::ForcePush { repo_id } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let repo_for_hint = repo_id.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::ForcePush,
+                    RepoOpReport::new(
+                        "Force pushed with --force-with-lease".to_string(),
+                        "Could not force push".to_string(),
+                    )
+                    .on_success(move |app, ()| {
+                        app.force_push_hints.remove(&repo_for_hint);
+                    }),
+                    move |backend, id| backend.force_push(id),
+                );
+            }
+            ConfirmAction::AbortOperation { repo_id } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let repo_for_cleanup = repo_id.clone();
+                let squash = self
+                    .pending_squash_merges
+                    .get(&repo_id)
+                    .map(|pending| pending.message.clone());
+                let (label, op): (String, BranchAction) = match squash {
+                    Some(_) => (
+                        "Aborted the squash merge".to_string(),
+                        Box::new(move |backend, id| backend.squash_merge_abort(id)),
+                    ),
+                    None => (
+                        "Aborted the operation".to_string(),
+                        Box::new(move |backend, id| backend.abort_operation(id)),
+                    ),
+                };
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Operation,
+                    RepoOpReport::new(label, "Could not abort the operation".to_string())
+                        .on_success(move |app, ()| {
+                            app.pending_squash_merges.remove(&repo_for_cleanup);
+                            app.force_push_hints.remove(&repo_for_cleanup);
+                        }),
+                    op,
                 );
             }
             ConfirmAction::UpdateFromDefault { repo_id } => {
@@ -3977,6 +4169,220 @@ impl VantageApp {
             },
         });
         cx.notify();
+    }
+
+    /// Ask before rebasing the current branch onto another one. Rebase
+    /// rewrites the branch's commits, so the confirmation spells that out.
+    pub fn ask_rebase_branch(&mut self, repo_id: &str, target: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        if repo.operation.is_some() {
+            self.show_toast(
+                "Finish or abort the operation in progress before starting another one",
+                cx,
+            );
+            return;
+        }
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Rebase {} onto {target}?", repo.current_branch),
+            body: format!(
+                "This rewrites history: every commit on {} is replayed on top of {target}, \
+                 so their hashes change. If the branch was already pushed, a force push is \
+                 required afterwards. If the branches conflict, the rebase pauses and you \
+                 can Continue or Abort from the banner.",
+                repo.current_branch
+            ),
+            label: "Rebase",
+            action: ConfirmAction::RebaseBranch {
+                repo_id: repo_id.to_string(),
+                target: target.to_string(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Ask before folding a branch into the current one. The prepared commit
+    /// message is read from git first so the confirmation shows exactly what
+    /// the squashed commit will say.
+    pub fn ask_squash_merge(&mut self, repo_id: &str, branch: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        if repo.operation.is_some() {
+            self.show_toast(
+                "Finish or abort the operation in progress before starting another one",
+                cx,
+            );
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let id = repo_id.to_string();
+        let target = branch.to_string();
+        cx.spawn(async move |this, cx| {
+            let task_id = id.clone();
+            let task_branch = target.clone();
+            let plan = cx
+                .background_executor()
+                .spawn(async move { backend.squash_merge_plan(&task_id, &task_branch) })
+                .await;
+            this.update(cx, |app, cx| match plan {
+                Ok(plan) => app.open_squash_merge_confirm(&id, plan, cx),
+                Err(error) => {
+                    app.show_error_toast(format!("Could not prepare the squash merge: {error}"), cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show the confirmation for a prepared squash merge.
+    fn open_squash_merge_confirm(
+        &mut self,
+        repo_id: &str,
+        plan: SquashMergePlan,
+        cx: &mut Context<Self>,
+    ) {
+        let commits = if plan.commit_count == 1 {
+            "1 commit becomes".to_string()
+        } else {
+            format!("{} commits become", plan.commit_count)
+        };
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Squash merge {} into {}?", plan.branch, plan.current),
+            body: format!(
+                "{commits} one commit on {} with this message:\n\n{}",
+                plan.current, plan.message
+            ),
+            label: "Squash merge",
+            action: ConfirmAction::SquashMergeBranch {
+                repo_id: repo_id.to_string(),
+                branch: plan.branch,
+                message: plan.message,
+            },
+        });
+        cx.notify();
+    }
+
+    /// Hide the force-push hint without pushing (the branch stays rewritten).
+    pub fn dismiss_force_push_hint(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.force_push_hints.remove(repo_id);
+        cx.notify();
+    }
+
+    /// Ask before overwriting the remote branch with rewritten history.
+    pub fn ask_force_push(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Force push {}?", repo.current_branch),
+            body: "The remote branch is overwritten with your rewritten history using \
+                   --force-with-lease. Commits that exist only on the remote are lost. The \
+                   lease refuses the push if the remote moved since your last fetch."
+                .to_string(),
+            label: "Force push",
+            action: ConfirmAction::ForcePush {
+                repo_id: repo_id.to_string(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Ask before abandoning an in-progress operation or a paused squash merge.
+    pub fn ask_abort_operation(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let squash = self.pending_squash_merges.contains_key(repo_id);
+        let what = if squash {
+            "squash merge".to_string()
+        } else {
+            repo.operation
+                .map(|kind| kind.label().to_string())
+                .unwrap_or_else(|| "operation".to_string())
+        };
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Abort the {what}?"),
+            body: if squash {
+                "The staged squash changes and any conflict resolutions are discarded; the \
+                 branch returns to its last commit."
+                    .to_string()
+            } else {
+                "The operation is abandoned and the working tree returns to the state before \
+                 it started. Conflict resolutions are discarded."
+                    .to_string()
+            },
+            label: "Abort",
+            action: ConfirmAction::AbortOperation {
+                repo_id: repo_id.to_string(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Continue whichever operation the banner shows for a repository: a
+    /// paused rebase/merge, or a squash merge waiting for its commit.
+    pub fn continue_repository_operation(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+
+        if let Some(pending) = self.pending_squash_merges.get(repo_id).cloned() {
+            let message = pending.message.clone();
+            let repo_for_cleanup = repo_id.to_string();
+            self.run_repo_op(
+                &repo,
+                cx,
+                RepoOp::Operation,
+                RepoOpReport::new(
+                    "Created the squash commit".to_string(),
+                    "Could not continue the squash merge".to_string(),
+                )
+                .on_success(move |app, ()| {
+                    app.pending_squash_merges.remove(&repo_for_cleanup);
+                }),
+                move |backend, id| backend.squash_merge_continue(id, &message),
+            );
+            return;
+        }
+
+        let rebasing = repo.operation == Some(OperationKind::Rebase);
+        let repo_for_hint = repo_id.to_string();
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::Operation,
+            RepoOpReport::new(
+                "Operation finished".to_string(),
+                "Could not continue the operation".to_string(),
+            )
+            .ok_message_with(move |force_push: &bool| {
+                if *force_push {
+                    "Operation finished. Force push required to update the remote.".to_string()
+                } else {
+                    "Operation finished".to_string()
+                }
+            })
+            .on_success(move |app, force_push| {
+                if force_push {
+                    app.force_push_hints.insert(repo_for_hint.clone());
+                }
+            }),
+            move |backend, id| {
+                backend.continue_operation(id)?;
+                if rebasing {
+                    backend.push_needs_force(id)
+                } else {
+                    Ok(false)
+                }
+            },
+        );
     }
 
     /// Ask before pulling the default branch into the current one.
@@ -5003,6 +5409,151 @@ impl VantageApp {
             )
     }
 
+    /// Banner above the detail content when a repository is mid-operation, a
+    /// squash merge waits for its commit, or a rewritten branch needs a force
+    /// push. Rendered by both the workbench and the dashboard inspector.
+    pub fn render_operation_banner(
+        &self,
+        repo: &Repository,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let state = operation_banner(
+            repo,
+            self.pending_squash_merges.get(&repo.id),
+            self.force_push_hints.contains(&repo.id),
+        )?;
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let busy = self.busy_repos.contains_key(&repo.id);
+        let repo_id = repo.id.clone();
+
+        let (title, body, tone): (String, String, gpui::Rgba) = match &state {
+            OperationBanner::InProgress {
+                kind,
+                has_conflicts,
+            } => (
+                format!("A {} is in progress", kind.label()),
+                if *has_conflicts {
+                    "Resolve the conflicted files and stage them, then Continue. Abort restores \
+                     the branch to its state before the operation."
+                        .to_string()
+                } else {
+                    "Continue finishes it. Abort restores the branch to its state before the \
+                     operation."
+                        .to_string()
+                },
+                t.diverged.fg,
+            ),
+            OperationBanner::SquashMerge {
+                branch,
+                has_conflicts,
+            } => (
+                format!("Squash merge from {branch} is waiting"),
+                if *has_conflicts {
+                    "Resolve the conflicted files and stage them, then Continue to create the \
+                     squashed commit. Abort discards the merge."
+                        .to_string()
+                } else {
+                    "Continue creates the squashed commit with its prepared message. Abort \
+                     discards the merge."
+                        .to_string()
+                },
+                t.diverged.fg,
+            ),
+            OperationBanner::ForcePush => (
+                "Force push required".to_string(),
+                "The rebase rewrote commits that already exist on the remote, so a normal push \
+                 is rejected. Force push uses --force-with-lease."
+                    .to_string(),
+                t.ci_run,
+            ),
+        };
+
+        let mut buttons = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
+        match &state {
+            OperationBanner::InProgress { has_conflicts, .. }
+            | OperationBanner::SquashMerge { has_conflicts, .. } => {
+                let continue_id = repo_id.clone();
+                let abort_id = repo_id.clone();
+                if *has_conflicts || busy {
+                    buttons = buttons.child(crate::ui::disabled_button(&theme, "Continue"));
+                } else {
+                    buttons = buttons.child(
+                        crate::ui::secondary_button(&theme, "Continue", None)
+                            .id("operation-continue")
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.continue_repository_operation(&continue_id, cx);
+                            })),
+                    );
+                }
+                buttons = buttons.child(
+                    crate::ui::secondary_button(&theme, "Abort", None)
+                        .id("operation-abort")
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.ask_abort_operation(&abort_id, cx);
+                        })),
+                );
+            }
+            OperationBanner::ForcePush => {
+                let force_id = repo_id.clone();
+                let dismiss_id = repo_id.clone();
+                buttons = buttons
+                    .child(
+                        crate::ui::secondary_button(&theme, "Dismiss", None)
+                            .id("force-push-dismiss")
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.dismiss_force_push_hint(&dismiss_id, cx);
+                            })),
+                    )
+                    .child(
+                        crate::ui::primary_button(&theme, "Force push", Some("cloud-up"))
+                            .id("force-push")
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.ask_force_push(&force_id, cx);
+                            })),
+                    );
+            }
+        }
+
+        Some(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(16.0))
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(alpha(tone, 0.30))
+                .bg(alpha(tone, 0.08))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .min_w(px(0.0))
+                        .child(crate::ui::icon(
+                            "alert-triangle",
+                            crate::ui::IconSize::Sm,
+                            tone,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w(px(0.0))
+                                .child(div().sm().semibold().fg(tone).child(title))
+                                .child(div().xs().fg(t.text2).child(body)),
+                        ),
+                )
+                .child(buttons)
+                .into_any_element(),
+        )
+    }
+
     /// Small dialog for a destructive action: what will happen, and one way out.
     fn render_confirm_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
@@ -5307,18 +5858,26 @@ impl VantageApp {
                             RepoOp::Amend
                                 | RepoOp::Branch
                                 | RepoOp::Commit
+                                | RepoOp::ForcePush
                                 | RepoOp::Merge
+                                | RepoOp::Operation
                                 | RepoOp::Pull
+                                | RepoOp::Rebase
                                 | RepoOp::Revert
+                                | RepoOp::SquashMerge
                                 | RepoOp::Stash
                                 | RepoOp::Undo
                         ) {
                             app.invalidate_details(&id);
                         }
+                        let ok_message = match report.ok_message {
+                            RepoOpMessage::Fixed(message) => message,
+                            RepoOpMessage::FromResult(message) => message(&value),
+                        };
                         if let Some(on_success) = report.on_success {
                             on_success(app, value);
                         }
-                        app.show_toast(report.ok_message, cx);
+                        app.show_toast(ok_message, cx);
                     }
                     Err(error) => {
                         app.show_error_toast(format!("{}: {error}", report.fail_message), cx)
@@ -6883,6 +7442,56 @@ fn apply_stash_result(
     true
 }
 
+/// A squash merge that stopped on conflicts, kept so the operation banner can
+/// finish it with the prepared message or abandon it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSquashMerge {
+    pub repo_id: String,
+    pub branch: String,
+    pub message: String,
+}
+
+/// What the operation banner offers for one repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationBanner {
+    /// A merge, rebase, cherry-pick or revert is in progress.
+    InProgress {
+        kind: vantage_core::state::OperationKind,
+        has_conflicts: bool,
+    },
+    /// A squash merge from this branch stopped on conflicts.
+    SquashMerge { branch: String, has_conflicts: bool },
+    /// History was rewritten and the upstream moved, so a normal push would be
+    /// rejected.
+    ForcePush,
+}
+
+/// Pick the banner for `repo`: an in-progress operation first, then a paused
+/// squash merge, then a pending force push.
+pub fn operation_banner(
+    repo: &Repository,
+    pending_squash: Option<&PendingSquashMerge>,
+    force_push_hinted: bool,
+) -> Option<OperationBanner> {
+    let has_conflicts = repo
+        .uncommitted_files
+        .iter()
+        .any(|file| file.status == FileChangeStatus::Conflicted);
+    if let Some(kind) = repo.operation {
+        return Some(OperationBanner::InProgress {
+            kind,
+            has_conflicts,
+        });
+    }
+    if let Some(pending) = pending_squash {
+        return Some(OperationBanner::SquashMerge {
+            branch: pending.branch.clone(),
+            has_conflicts,
+        });
+    }
+    force_push_hinted.then_some(OperationBanner::ForcePush)
+}
+
 /// A destructive action waiting for confirmation.
 #[derive(Clone, Debug)]
 pub struct ConfirmPrompt {
@@ -6894,11 +7503,39 @@ pub struct ConfirmPrompt {
 
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
-    DiscardRepository { repo_id: String, paths: Vec<String> },
-    ForgetRepository { repo_id: String },
-    MergeBranch { repo_id: String, target: String },
-    UpdateFromDefault { repo_id: String },
-    ResetToCommit { repo_id: String, sha: String },
+    DiscardRepository {
+        repo_id: String,
+        paths: Vec<String>,
+    },
+    ForgetRepository {
+        repo_id: String,
+    },
+    MergeBranch {
+        repo_id: String,
+        target: String,
+    },
+    RebaseBranch {
+        repo_id: String,
+        target: String,
+    },
+    SquashMergeBranch {
+        repo_id: String,
+        branch: String,
+        message: String,
+    },
+    UpdateFromDefault {
+        repo_id: String,
+    },
+    ResetToCommit {
+        repo_id: String,
+        sha: String,
+    },
+    ForcePush {
+        repo_id: String,
+    },
+    AbortOperation {
+        repo_id: String,
+    },
 }
 
 /// A commit opened in the detail view: its files, and which one is on screen.
@@ -7201,6 +7838,14 @@ impl ContextMenu {
                         repo_id: repo_id.clone(),
                         branch: name.clone(),
                     });
+                    actions.push(ContextAction::RebaseCurrentOnto {
+                        repo_id: repo_id.clone(),
+                        branch: name.clone(),
+                    });
+                    actions.push(ContextAction::SquashMergeBranch {
+                        repo_id: repo_id.clone(),
+                        branch: name.clone(),
+                    });
                     actions.push(ContextAction::CompareWithCurrent {
                         repo_id: repo_id.clone(),
                         branch: name.clone(),
@@ -7321,6 +7966,14 @@ pub enum ContextAction {
         repo_id: String,
         branch: String,
     },
+    RebaseCurrentOnto {
+        repo_id: String,
+        branch: String,
+    },
+    SquashMergeBranch {
+        repo_id: String,
+        branch: String,
+    },
     CompareWithCurrent {
         repo_id: String,
         branch: String,
@@ -7371,6 +8024,8 @@ impl ContextAction {
             Self::CloseDetailsPanel { .. } => "Close details panel",
             Self::CheckoutBranch { .. } => "Checkout branch",
             Self::MergeBranch { .. } => "Merge into current branch",
+            Self::RebaseCurrentOnto { .. } => "Rebase current onto this",
+            Self::SquashMergeBranch { .. } => "Squash merge into current",
             Self::CompareWithCurrent { .. } => "Compare with current",
             Self::NewBranchFrom { .. } => "New branch from this branch",
             Self::RenameCurrentBranch { .. } => "Rename current branch",
@@ -7410,6 +8065,8 @@ impl ContextAction {
             | Self::CloseDetailsPanel { repo_id }
             | Self::CheckoutBranch { repo_id, .. }
             | Self::MergeBranch { repo_id, .. }
+            | Self::RebaseCurrentOnto { repo_id, .. }
+            | Self::SquashMergeBranch { repo_id, .. }
             | Self::CompareWithCurrent { repo_id, .. }
             | Self::NewBranchFrom { repo_id, .. }
             | Self::RenameCurrentBranch { repo_id, .. }
@@ -7787,6 +8444,7 @@ mod tests {
             current_branch: "main".to_string(),
             author: None,
             sync_state: RepoSyncState::Modified,
+            operation: None,
             ahead_count: 0,
             behind_count: 0,
             has_upstream: true,
@@ -8481,6 +9139,99 @@ mod tests {
                     toast.contains("no longer in the workspace"),
                     "expected a target error, got {toast:?}"
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn rebase_confirmation_explains_the_rewrite(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![repo_named("repo-1", "alpha")];
+                app.ask_rebase_branch("repo-1", "feature", cx);
+
+                let prompt = app.confirm.clone().expect("rebase asks for confirmation");
+                assert_eq!(prompt.title, "Rebase main onto feature?");
+                assert!(
+                    prompt.body.contains("rewrites history"),
+                    "the confirmation must explain the rewrite: {}",
+                    prompt.body
+                );
+                assert!(
+                    prompt.body.contains("force push"),
+                    "the confirmation warns about the force push: {}",
+                    prompt.body
+                );
+                assert!(matches!(
+                    prompt.action,
+                    ConfirmAction::RebaseBranch { ref target, .. } if target == "feature"
+                ));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn rebase_is_refused_while_another_operation_runs(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut repo = repo_named("repo-1", "alpha");
+                repo.operation = Some(OperationKind::Merge);
+                app.repos = vec![repo];
+
+                app.ask_rebase_branch("repo-1", "feature", cx);
+
+                assert!(
+                    app.confirm.is_none(),
+                    "a second history rewrite must not start"
+                );
+                let toast = app
+                    .toast
+                    .as_ref()
+                    .map(|toast| toast.message.clone())
+                    .unwrap_or_default();
+                assert!(
+                    toast.contains("operation in progress"),
+                    "expected an explanation, got {toast:?}"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn squash_confirmation_shows_the_prepared_message(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![repo_named("repo-1", "alpha")];
+                app.open_squash_merge_confirm(
+                    "repo-1",
+                    SquashMergePlan {
+                        branch: "feature".to_string(),
+                        current: "main".to_string(),
+                        commit_count: 2,
+                        message: "Squash merge feature into main\n\n- feat: one\n- fix: two"
+                            .to_string(),
+                    },
+                    cx,
+                );
+
+                let prompt = app.confirm.clone().expect("squash asks for confirmation");
+                assert_eq!(prompt.title, "Squash merge feature into main?");
+                assert!(prompt.body.contains("2 commits become one commit"));
+                assert!(prompt.body.contains("- feat: one"));
+                assert!(prompt.body.contains("- fix: two"));
+                assert!(matches!(
+                    prompt.action,
+                    ConfirmAction::SquashMergeBranch { ref branch, .. } if branch == "feature"
+                ));
             });
         });
     }
@@ -9781,6 +10532,8 @@ mod tests {
             vec![
                 ("Checkout branch", false),
                 ("Merge into current branch", false),
+                ("Rebase current onto this", false),
+                ("Squash merge into current", false),
                 ("Compare with current", false),
                 ("New branch from this branch", false),
                 ("Delete branch", true),
@@ -9794,6 +10547,14 @@ mod tests {
                     branch: "feature".to_string(),
                 },
                 ContextAction::MergeBranch {
+                    repo_id: "repo-1".to_string(),
+                    branch: "feature".to_string(),
+                },
+                ContextAction::RebaseCurrentOnto {
+                    repo_id: "repo-1".to_string(),
+                    branch: "feature".to_string(),
+                },
+                ContextAction::SquashMergeBranch {
                     repo_id: "repo-1".to_string(),
                     branch: "feature".to_string(),
                 },
@@ -9839,6 +10600,14 @@ mod tests {
                     repo_id: "repo-1".to_string(),
                     branch: "feature".to_string(),
                 },
+                ContextAction::RebaseCurrentOnto {
+                    repo_id: "repo-1".to_string(),
+                    branch: "feature".to_string(),
+                },
+                ContextAction::SquashMergeBranch {
+                    repo_id: "repo-1".to_string(),
+                    branch: "feature".to_string(),
+                },
                 ContextAction::CompareWithCurrent {
                     repo_id: "repo-1".to_string(),
                     branch: "feature".to_string(),
@@ -9848,6 +10617,57 @@ mod tests {
                     base: "feature".to_string(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn operation_banner_prefers_a_running_operation_over_hints() {
+        let mut repo = repo_with(Vec::new());
+        assert_eq!(operation_banner(&repo, None, false), None);
+        assert_eq!(
+            operation_banner(&repo, None, true),
+            Some(OperationBanner::ForcePush),
+            "a pending force push is shown on an otherwise quiet repository"
+        );
+
+        let pending = PendingSquashMerge {
+            repo_id: repo.id.clone(),
+            branch: "feature".to_string(),
+            message: "Squash merge feature into main".to_string(),
+        };
+        assert_eq!(
+            operation_banner(&repo, Some(&pending), true),
+            Some(OperationBanner::SquashMerge {
+                branch: "feature".to_string(),
+                has_conflicts: false,
+            }),
+            "a paused squash merge outranks a force-push hint"
+        );
+
+        repo.operation = Some(OperationKind::Rebase);
+        assert_eq!(
+            operation_banner(&repo, Some(&pending), true),
+            Some(OperationBanner::InProgress {
+                kind: OperationKind::Rebase,
+                has_conflicts: false,
+            }),
+            "an in-progress operation outranks everything"
+        );
+    }
+
+    #[test]
+    fn operation_banner_flags_conflicted_files() {
+        let mut repo = repo_with(vec![ChangedFile {
+            status: FileChangeStatus::Conflicted,
+            ..file("src/lib.rs", false)
+        }]);
+        repo.operation = Some(OperationKind::Merge);
+        assert_eq!(
+            operation_banner(&repo, None, false),
+            Some(OperationBanner::InProgress {
+                kind: OperationKind::Merge,
+                has_conflicts: true,
+            })
         );
     }
 

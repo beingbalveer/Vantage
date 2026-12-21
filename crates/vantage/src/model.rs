@@ -205,6 +205,9 @@ pub struct Repository {
     /// details.
     pub author: Option<CommitIdentity>,
     pub sync_state: RepoSyncState,
+    /// In-progress merge/rebase/cherry-pick/revert, if any. The operation
+    /// banner offers Continue and Abort for it.
+    pub operation: Option<vantage_core::state::OperationKind>,
     pub ahead_count: i32,
     pub behind_count: i32,
     /// The checked-out branch tracks a remote branch, so `Push` needs no
@@ -310,6 +313,7 @@ mod tests {
             current_branch: "main".to_string(),
             author: None,
             sync_state: RepoSyncState::Ahead,
+            operation: None,
             ahead_count: 0,
             behind_count: 0,
             has_upstream,

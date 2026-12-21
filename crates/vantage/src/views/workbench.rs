@@ -106,6 +106,9 @@ impl VantageApp {
             .overflow_hidden()
             .bg(t.win)
             .child(self.render_workbench_toolbar(&repo, tab, compact, toolbar_left_pad, cx))
+            .when_some(self.render_operation_banner(&repo, cx), |shell, banner| {
+                shell.child(div().px(px(12.0)).pt(px(10.0)).child(banner))
+            })
             .child(
                 div()
                     .flex()

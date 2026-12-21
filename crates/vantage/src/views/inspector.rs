@@ -47,6 +47,9 @@ impl VantageApp {
             .border_color(theme.divider)
             .child(self.render_inspector_header(&repo, layout.compact_inspector(), cx))
             .child(self.render_inspector_tabs(&repo, cx))
+            .when_some(self.render_operation_banner(&repo, cx), |panel, banner| {
+                panel.child(div().px(px(16.0)).pt(px(12.0)).child(banner))
+            })
             .child({
                 // A commit view owns its own scrolling: the file list and the
                 // diff each scroll, the tab around them does not.

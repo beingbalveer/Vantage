@@ -24,9 +24,11 @@ use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
 use vantage_core::git::ops;
 pub use vantage_core::git::refs::BranchDeleteOutcome;
 use vantage_core::git::refs::{
-    checkout_branch, create_branch, delete_branch, has_upstream, is_commit_on_remote,
-    list_branches, merge_into_current, rename_branch, sync_fetch, sync_pull, sync_push,
-    PullStrategy,
+    checkout_branch, create_branch, delete_branch, force_push_with_lease, has_upstream,
+    is_commit_on_remote, list_branches, merge_into_current, prepare_squash_merge,
+    push_requires_force, rebase_onto, rename_branch, squash_merge, squash_merge_abort,
+    squash_merge_continue, sync_fetch, sync_pull, sync_push, PullStrategy, RebaseOutcome,
+    SquashMergePlan,
 };
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
 use vantage_core::git::status::query_repo_overview;
@@ -584,6 +586,87 @@ impl Backend {
             self.runtime
                 .block_on(merge_into_current(&self.runner, &repo_path, target))?;
         Ok(outcome.conflicted)
+    }
+
+    /// Replay the current branch's commits on top of `target`.
+    ///
+    /// Returns whether the rebase paused on conflicts and whether the rewritten
+    /// branch now needs a force push. A paused rebase is finished with
+    /// [`Backend::continue_operation`] or abandoned with
+    /// [`Backend::abort_operation`].
+    pub fn rebase(&self, repo_id: &str, target: &str) -> Result<RebaseOutcome> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(rebase_onto(&self.runner, &repo_path, target))?)
+    }
+
+    /// What a squash merge of `branch` into the current branch would fold:
+    /// the commit count and the prepared commit message.
+    pub fn squash_merge_plan(&self, repo_id: &str, branch: &str) -> Result<SquashMergePlan> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(prepare_squash_merge(&self.runner, &repo_path, branch))?)
+    }
+
+    /// Squash `branch` into the current branch and commit the result with
+    /// `message`. Returns whether git stopped on conflicts.
+    pub fn squash_merge(&self, repo_id: &str, branch: &str, message: &str) -> Result<bool> {
+        let repo_path = self.known_path(repo_id)?;
+        let outcome =
+            self.runtime
+                .block_on(squash_merge(&self.runner, &repo_path, branch, message))?;
+        Ok(outcome.conflicted)
+    }
+
+    /// Finish an in-progress merge/rebase/cherry-pick/revert.
+    pub fn continue_operation(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::continue_operation(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Abandon an in-progress merge/rebase/cherry-pick/revert.
+    pub fn abort_operation(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::abort_operation(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Commit a resolved squash merge with its prepared message.
+    pub fn squash_merge_continue(&self, repo_id: &str, message: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(squash_merge_continue(&self.runner, &repo_path, message))?;
+        Ok(())
+    }
+
+    /// Abandon a conflicted squash merge, restoring the branch to HEAD.
+    pub fn squash_merge_abort(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(squash_merge_abort(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Force push the current branch with `--force-with-lease`.
+    pub fn force_push(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(force_push_with_lease(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Whether the current branch's upstream has commits it lacks, which is
+    /// when a normal push is rejected after a history rewrite.
+    pub fn push_needs_force(&self, repo_id: &str) -> Result<bool> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(push_requires_force(&self.runner, &repo_path))?)
     }
 
     /// Fetch, then merge `origin/<default>` into the current branch.

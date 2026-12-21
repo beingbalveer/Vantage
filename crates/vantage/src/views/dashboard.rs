@@ -1764,6 +1764,7 @@ mod tests {
             current_branch: "main".to_string(),
             author: None,
             sync_state: RepoSyncState::Clean,
+            operation: None,
             ahead_count: 0,
             behind_count: 0,
             has_upstream: true,
