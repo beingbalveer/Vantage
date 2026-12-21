@@ -1312,6 +1312,7 @@ impl VantageApp {
             .medium()
             .fg(t.text_muted)
             .cursor_pointer()
+            .when(crate::theme::link_underlines(), |d| d.underline())
             .hover(move |s| s.fg(t.diverged.fg).underline())
             .child("Cancel")
             .on_click(cx.listener(|this, _e, _w, cx| this.cancel_amend(cx)));

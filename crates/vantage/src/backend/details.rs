@@ -18,7 +18,7 @@ use vantage_core::git::worktrees::{self, WorktreeInfo};
 use vantage_core::git::{diff, log, refs};
 use vantage_core::{repos, AppError, GitRunner};
 
-use super::{now_seconds, relative_time_label};
+use super::{display_time_label, now_seconds};
 use crate::model::{BranchInfo, ChangedFile, CommitEntry, FileChangeStatus};
 
 /// Commits listed per branch panel.
@@ -147,7 +147,7 @@ pub fn branches(
                 behind: tip.and_then(|tip| tip.behind),
                 last_commit_time: tip
                     .and_then(|tip| tip.seconds)
-                    .map(|seconds| relative_time_label(now, seconds))
+                    .map(|seconds| display_time_label(now, seconds))
                     .unwrap_or_default(),
                 name,
             },
@@ -1039,17 +1039,27 @@ fn origin_url(repo_path: &Path) -> Result<Option<String>, String> {
 
 // ---------------- Relative time ----------------
 
-/// Labels for git's `%aI` timestamps (`2024-05-06T07:08:09+02:00`).
+/// Epoch seconds for git's `%aI` timestamps (`2024-05-06T07:08:09+02:00`).
+fn iso_seconds(stamp: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .ok()
+        .map(|moment| moment.timestamp())
+}
+
+/// The display label for an ISO timestamp, in the active Date format.
 fn relative_iso_label(now: i64, stamp: &str) -> String {
-    match chrono::DateTime::parse_from_rfc3339(stamp) {
-        Ok(moment) => relative_time_label(now, moment.timestamp()),
-        Err(_) => UNKNOWN_AUTHOR.to_string(),
+    match iso_seconds(stamp) {
+        Some(then) => display_time_label(now, then),
+        None => UNKNOWN_AUTHOR.to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The label tests below assert the relative scale itself, independent of
+    // the process-wide Date format preference.
+    use crate::backend::relative_time_label;
 
     #[test]
     fn commit_entries_keep_the_body_for_amend() {
@@ -1094,7 +1104,7 @@ mod tests {
         let stamp = chrono::DateTime::from_timestamp(now - 120, 0)
             .unwrap()
             .to_rfc3339();
-        assert_eq!(relative_iso_label(now, &stamp), "2m ago");
+        assert_eq!(iso_seconds(&stamp), Some(now - 120));
         assert_eq!(relative_iso_label(now, ""), UNKNOWN_AUTHOR);
     }
 

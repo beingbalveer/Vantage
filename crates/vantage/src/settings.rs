@@ -4,6 +4,8 @@
 //! v1 `Settings` object at the top level is deliberately left alone: it still
 //! contains terminal, viewer and commit settings that v2 does not expose.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use serde::{Deserialize, Serialize};
 use vantage_core::git::refs::{DirtyAction, PullStrategy};
 use vantage_core::persist::PersistedState;
@@ -11,9 +13,47 @@ use vantage_core::state::{validate_branch_name, Theme as LegacyTheme, WindowBoun
 
 use crate::model::{DiffContext, NavSection};
 
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 const EXTRA_KEY: &str = "vantage";
 const LEGACY_EXTRA_KEY: &str = "branchdeck";
+
+/// How timestamps in the repository rows and commit lists read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DateFormat {
+    /// "14m ago", "3h ago", matching the dashboard's time scale.
+    #[default]
+    Relative,
+    /// A local date and time, e.g. "2026-11-16 10:00".
+    Absolute,
+}
+
+impl DateFormat {
+    /// The active format, read by the backend's time labels.
+    ///
+    /// Like the font sizes, this is process-wide display state: it is
+    /// installed from [`UiSettings`] at startup and whenever the choice
+    /// changes, so every label formatter agrees without threading the setting
+    /// through every model call.
+    pub fn active() -> Self {
+        match DATE_FORMAT.load(Ordering::Relaxed) {
+            1 => Self::Absolute,
+            _ => Self::Relative,
+        }
+    }
+
+    pub fn install(self) {
+        DATE_FORMAT.store(
+            match self {
+                Self::Relative => 0,
+                Self::Absolute => 1,
+            },
+            Ordering::Relaxed,
+        );
+    }
+}
+
+static DATE_FORMAT: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,6 +303,22 @@ pub struct UiSettings {
     pub check_for_updates_on_launch: bool,
     /// RFC 3339 timestamp of the last completed update check, if any.
     pub last_update_check: Option<String>,
+    /// Re-read working trees in the background: on window focus and when the
+    /// filesystem watcher reports a change.
+    pub background_refresh: bool,
+    /// Ask before discarding uncommitted changes.
+    pub confirm_discard: bool,
+    /// Ask before resetting a branch to an older commit.
+    pub confirm_reset: bool,
+    /// Ask before deleting a branch. Force delete always asks.
+    pub confirm_branch_delete: bool,
+    /// Always underline link-like text, not only on hover.
+    pub link_underlines: bool,
+    /// Strengthen borders and secondary text beyond the standard palette.
+    pub high_contrast: bool,
+    /// Show the `+` / `-` marker in the diff gutter.
+    pub diff_markers: bool,
+    pub date_format: DateFormat,
     /// How `Pull` reconciles a branch that diverged from its upstream.
     pub pull_strategy: PullStrategy,
     /// What happens when switching branches with uncommitted changes.
@@ -310,6 +366,14 @@ impl Default for UiSettings {
             fetch_on_launch: false,
             check_for_updates_on_launch: false,
             last_update_check: None,
+            background_refresh: true,
+            confirm_discard: true,
+            confirm_reset: true,
+            confirm_branch_delete: true,
+            link_underlines: false,
+            high_contrast: false,
+            diff_markers: true,
+            date_format: DateFormat::Relative,
             pull_strategy: PullStrategy::FastForward,
             checkout_default: CheckoutDefault::Ask,
             default_branch: "main".to_string(),
@@ -356,15 +420,15 @@ impl UiSettings {
     /// Clamp persisted values so a hand-edited state file cannot produce a
     /// giant window or an unsupported interval.
     pub fn sanitized(mut self) -> Self {
+        let saved_version = self.version;
         // Version 2 raised the default type scale for readability. Existing
         // version-1 files carry the old defaults, so lift them once; a later
         // user choice is preserved because it is already version 2.
-        if self.version < 2 {
+        if saved_version < 2 {
             self.interface_font_size = crate::theme::DEFAULT_INTERFACE_TEXT_SIZE;
             self.commit_font_size = crate::theme::DEFAULT_COMMIT_TEXT_SIZE;
             self.code_font_size = crate::theme::DEFAULT_CODE_TEXT_SIZE;
         }
-        self.version = SETTINGS_VERSION;
         if !matches!(self.auto_fetch_minutes, 0 | 1 | 5 | 15 | 30 | 60) {
             self.auto_fetch_minutes = 0;
         }
@@ -386,9 +450,10 @@ impl UiSettings {
         if !self.right_panel_fraction.is_finite() {
             self.right_panel_fraction = 0.67;
         }
-        // 0.5 was the old default; move those settings to the new one so the
-        // pane opens wider without the user having to drag it.
-        if (self.right_panel_fraction - 0.5).abs() < f32::EPSILON {
+        // Version 2's 0.5 default moved to 0.67; migrate those files once.
+        // Version 3 offers 0.5 as an explicit "Half" preset, so leave it alone
+        // there.
+        if saved_version < 3 && (self.right_panel_fraction - 0.5).abs() < f32::EPSILON {
             self.right_panel_fraction = 0.67;
         }
         self.right_panel_fraction = self.right_panel_fraction.clamp(0.3, 0.8);
@@ -413,6 +478,7 @@ impl UiSettings {
         );
         self.auto_push_repos
             .retain(|repo_id| !repo_id.trim().is_empty());
+        self.version = SETTINGS_VERSION;
         self
     }
 
@@ -466,6 +532,14 @@ mod tests {
         assert!(!settings.fetch_on_launch);
         assert!(!settings.check_for_updates_on_launch);
         assert!(settings.last_update_check.is_none());
+        assert!(settings.background_refresh);
+        assert!(settings.confirm_discard);
+        assert!(settings.confirm_reset);
+        assert!(settings.confirm_branch_delete);
+        assert!(!settings.link_underlines);
+        assert!(!settings.high_contrast);
+        assert!(settings.diff_markers);
+        assert_eq!(settings.date_format, DateFormat::Relative);
         assert_eq!(settings.pull_strategy, PullStrategy::FastForward);
         assert_eq!(settings.checkout_default, CheckoutDefault::Ask);
         assert!(settings.editor_command.is_empty());
@@ -519,7 +593,7 @@ mod tests {
             ..UiSettings::default()
         }
         .sanitized();
-        assert_eq!(settings.version, 2);
+        assert_eq!(settings.version, 3);
         assert_eq!(
             settings.interface_font_size,
             crate::theme::DEFAULT_INTERFACE_TEXT_SIZE
@@ -565,11 +639,25 @@ mod tests {
     #[test]
     fn the_old_half_width_pane_moves_to_two_thirds() {
         let settings = UiSettings {
+            version: 2,
             right_panel_fraction: 0.5,
             ..UiSettings::default()
         }
         .sanitized();
         assert_eq!(settings.right_panel_fraction, 0.67);
+    }
+
+    #[test]
+    fn half_width_preset_survives_a_current_version_reload() {
+        let saved = UiSettings {
+            right_panel_fraction: 0.5,
+            ..UiSettings::default()
+        };
+        let loaded: UiSettings = serde_json::from_value(serde_json::to_value(&saved).unwrap())
+            .expect("settings round trip");
+        let settings = loaded.sanitized();
+        assert_eq!(settings.right_panel_fraction, 0.5);
+        assert_eq!(settings.version, 3);
     }
 
     #[test]
@@ -602,6 +690,14 @@ mod tests {
             fetch_on_launch: true,
             check_for_updates_on_launch: true,
             last_update_check: Some("2026-12-21T10:30:00Z".to_string()),
+            background_refresh: false,
+            confirm_discard: false,
+            confirm_reset: false,
+            confirm_branch_delete: false,
+            link_underlines: true,
+            high_contrast: true,
+            diff_markers: false,
+            date_format: DateFormat::Absolute,
             default_branch: "trunk".to_string(),
             editor_command: "code --wait".to_string(),
             alternate_editor_command: "zed".to_string(),
@@ -640,6 +736,14 @@ mod tests {
             loaded.last_update_check.as_deref(),
             Some("2026-12-21T10:30:00Z")
         );
+        assert!(!loaded.background_refresh);
+        assert!(!loaded.confirm_discard);
+        assert!(!loaded.confirm_reset);
+        assert!(!loaded.confirm_branch_delete);
+        assert!(loaded.link_underlines);
+        assert!(loaded.high_contrast);
+        assert!(!loaded.diff_markers);
+        assert_eq!(loaded.date_format, DateFormat::Absolute);
         assert_eq!(loaded.default_branch, "trunk");
         assert_eq!(loaded.editor_command, "code --wait");
         assert_eq!(loaded.alternate_editor_command, "zed");
@@ -757,6 +861,11 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::Dark);
         assert_eq!(settings.default_view, DefaultView::Attention);
         assert_eq!(settings.sort, SortOrder::Changes);
+        // Fields added after this file was written fall back to their
+        // defaults instead of failing the whole load.
+        assert!(settings.confirm_discard);
+        assert!(settings.background_refresh);
+        assert_eq!(settings.date_format, DateFormat::Relative);
         // The groups object itself is untouched by settings parsing.
         assert_eq!(
             state.extra[EXTRA_KEY]["groups"],
@@ -771,6 +880,66 @@ mod tests {
         assert!(formatted.contains(':'), "{formatted}");
         assert_ne!(formatted, "2026-12-21T10:30:00Z");
         assert_eq!(format_update_check_time("just now"), "just now");
+    }
+
+    #[test]
+    fn display_preferences_survive_sanitize() {
+        let settings = UiSettings {
+            date_format: DateFormat::Absolute,
+            high_contrast: true,
+            link_underlines: true,
+            diff_markers: false,
+            confirm_discard: false,
+            confirm_reset: false,
+            confirm_branch_delete: false,
+            background_refresh: false,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.date_format, DateFormat::Absolute);
+        assert!(settings.high_contrast);
+        assert!(settings.link_underlines);
+        assert!(!settings.diff_markers);
+        assert!(!settings.confirm_discard);
+        assert!(!settings.confirm_reset);
+        assert!(!settings.confirm_branch_delete);
+        assert!(!settings.background_refresh);
+    }
+
+    #[test]
+    fn pane_sizes_are_clamped_to_their_ranges() {
+        let too_small = UiSettings {
+            sidebar_width: 10.0,
+            right_panel_fraction: 0.95,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(too_small.sidebar_width, 200.0);
+        assert_eq!(too_small.right_panel_fraction, 0.8);
+
+        let too_large = UiSettings {
+            sidebar_width: 9_000.0,
+            right_panel_fraction: 0.1,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(too_large.sidebar_width, 360.0);
+        assert_eq!(too_large.right_panel_fraction, 0.3);
+    }
+
+    #[test]
+    fn date_format_round_trips_as_camel_case() {
+        let settings: UiSettings = serde_json::from_value(serde_json::json!({
+            "dateFormat": "absolute",
+        }))
+        .expect("a partial settings object loads with defaults");
+        assert_eq!(settings.date_format, DateFormat::Absolute);
+
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["dateFormat"], serde_json::json!("absolute"));
+
+        let defaults = serde_json::to_value(UiSettings::default()).unwrap();
+        assert_eq!(defaults["dateFormat"], serde_json::json!("relative"));
     }
 
     #[test]

@@ -114,10 +114,11 @@ this change pretends to have fixed.
    metrics. A click moves the caret to the end; double-click selects the whole
    line; drag-select and word-select are unavailable. Composition, dead keys and
    emoji pickers do not work. This needs a real editable-text primitive.
-5. **No reduced-motion or high-contrast variants.** The spinner animation and
-   palettes are fixed. System appearance (light/dark) is followed, but neither
-   `prefers-reduced-motion` nor a high-contrast palette exists in this toolkit
-   version.
+5. **No reduced-motion variant, and high contrast is a manual switch.** The
+   spinner animation is fixed. System appearance (light/dark) is followed, and
+   Settings → Appearance now has a High contrast toggle that strengthens edges
+   and secondary text, but `prefers-reduced-motion` and a system high-contrast
+   appearance are not detected in this toolkit version.
 6. **No automated visual checks.** Contrast and target sizes have unit tests;
    focus rings, tooltip placement and actual screen-reader output do not have a
    headless assertion because GPUI 0.2.2 offers no inspection API for them.

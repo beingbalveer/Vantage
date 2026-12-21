@@ -18,7 +18,7 @@
 #![allow(dead_code)]
 
 use gpui::{px, rgb, FontWeight, Pixels, Rgba};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const FONT_SANS: &str = "Public Sans";
 /// The design uses Geist for sans, display, headline, title, body and label;
@@ -277,6 +277,28 @@ pub fn font_sizes() -> FontSizes {
         commit: COMMIT_TEXT_MILLI.load(Ordering::Relaxed) as f32 / 1000.0,
         code: CODE_TEXT_MILLI.load(Ordering::Relaxed) as f32 / 1000.0,
     }
+}
+
+static LINK_UNDERLINES: AtomicBool = AtomicBool::new(false);
+static DIFF_MARKERS: AtomicBool = AtomicBool::new(true);
+
+/// Install the display choices that every view reads while painting.
+///
+/// High contrast is not here: it changes the palette itself, so
+/// [`Theme::with_high_contrast`] applies it when the theme is built.
+pub fn set_display_preferences(link_underlines: bool, diff_markers: bool) {
+    LINK_UNDERLINES.store(link_underlines, Ordering::Relaxed);
+    DIFF_MARKERS.store(diff_markers, Ordering::Relaxed);
+}
+
+/// Whether link-like text is always underlined instead of only on hover.
+pub fn link_underlines() -> bool {
+    LINK_UNDERLINES.load(Ordering::Relaxed)
+}
+
+/// Whether diff rows paint their `+` / `-` gutter marker.
+pub fn diff_markers() -> bool {
+    DIFF_MARKERS.load(Ordering::Relaxed)
 }
 
 /// Scale a font size for one text area using the active settings.
@@ -608,6 +630,40 @@ impl RepoglanceTokens {
             status_del_bg: rgb(0x3e201e),
         }
     }
+
+    /// A stronger-edge palette for the High contrast switch: borders and
+    /// secondary text move up the ladder while surfaces keep their identity,
+    /// so layout and status hues still read the same.
+    pub fn high_contrast(mut self, dark: bool) -> Self {
+        if !dark {
+            self.line = alpha(rgb(0x000000), 0.28);
+            self.sel = alpha(rgb(0x000000), 0.16);
+            self.hover = alpha(rgb(0x000000), 0.10);
+            self.muted = rgb(0x3c3c42);
+            self.text2 = rgb(0x26262a);
+            self.border_subtle = rgb(0xb8c2cf);
+            self.border_default = rgb(0x8fa0b3);
+            self.border_hover = rgb(0x64748b);
+            self.border_control = rgb(0x4b5a6e);
+            self.text_muted = rgb(0x3b4757);
+            self.text_secondary = rgb(0x334155);
+            self.text_placeholder = rgb(0x475569);
+        } else {
+            self.line = alpha(rgb(0xffffff), 0.30);
+            self.sel = alpha(rgb(0xffffff), 0.20);
+            self.hover = alpha(rgb(0xffffff), 0.12);
+            self.muted = rgb(0xc7c7cc);
+            self.text2 = rgb(0xebebef);
+            self.border_subtle = alpha(rgb(0xffffff), 0.30);
+            self.border_default = alpha(rgb(0xffffff), 0.40);
+            self.border_hover = alpha(rgb(0xffffff), 0.52);
+            self.border_control = alpha(rgb(0xffffff), 0.62);
+            self.text_muted = rgb(0xc7c7cc);
+            self.text_secondary = rgb(0xebebef);
+            self.text_placeholder = rgb(0xc7c7cc);
+        }
+        self
+    }
 }
 
 /// Semantic colour roles resolved per appearance. Each one is the light-mode
@@ -928,6 +984,41 @@ impl Theme {
             focus_ring: rgb(DESIGN_SKY_400),
         }
     }
+
+    /// Apply the High contrast preference to this palette.
+    ///
+    /// Only edges and secondary text are strengthened; surfaces, accents and
+    /// status pairs keep their meaning, so every view keeps its hierarchy and
+    /// only gains separation.
+    pub fn with_high_contrast(mut self) -> Self {
+        self.repoglance = self.repoglance.high_contrast(self.is_dark);
+        if self.is_dark {
+            self.divider = alpha(rgb(0xffffff), 0.30);
+            self.border_strong = alpha(rgb(0xffffff), 0.45);
+            self.row_border = alpha(rgb(0xffffff), 0.28);
+            self.field_border = alpha(rgb(0xffffff), 0.40);
+            self.secondary_border = alpha(rgb(0xffffff), 0.40);
+            self.text_meta = rgb(0xd4d4d8);
+            self.text_body = rgb(0xf4f4f5);
+            self.placeholder = rgb(0xd4d4d8);
+            self.label_muted = rgb(0xe4e4e7);
+            self.icon_idle = rgb(0xa1a1aa);
+            self.diff_meta = rgb(0xd4d4d8);
+        } else {
+            self.divider = rgb(0x94a3b8);
+            self.border_strong = rgb(0x64748b);
+            self.row_border = rgb(0xcbd5e1);
+            self.field_border = rgb(0x94a3b8);
+            self.secondary_border = rgb(0x94a3b8);
+            self.text_meta = rgb(0x3b4757);
+            self.text_body = rgb(0x334155);
+            self.placeholder = rgb(0x475569);
+            self.label_muted = rgb(0x334155);
+            self.icon_idle = rgb(0x475569);
+            self.diff_meta = rgb(0x334155);
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -1118,6 +1209,32 @@ mod tests {
                 theme.focus_ring,
                 theme.panel,
                 3.0,
+            );
+        }
+    }
+
+    #[test]
+    fn high_contrast_strengthens_edges_without_losing_aa() {
+        for (appearance, base) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let strong = base.with_high_contrast();
+            assert!(
+                contrast(strong.text_meta, strong.panel) >= contrast(base.text_meta, base.panel),
+                "{appearance} high contrast must not weaken secondary text"
+            );
+            assert_text_contrast(
+                &format!("{appearance} high-contrast text_meta on panel"),
+                strong.text_meta,
+                strong.panel,
+            );
+            assert_text_contrast(
+                &format!("{appearance} high-contrast repoglance muted on win"),
+                strong.repoglance.muted,
+                strong.repoglance.win,
+            );
+            let edge = |theme: Theme| contrast(theme.divider, theme.panel);
+            assert!(
+                edge(strong) >= edge(base),
+                "{appearance} high contrast must strengthen dividers"
             );
         }
     }

@@ -196,6 +196,7 @@ impl VantageApp {
                                     .text_size(px(13.0))
                                     .font_weight(W_MEDIUM)
                                     .text_color(g.accent)
+                                    .when(crate::theme::link_underlines(), |d| d.underline())
                                     .hover(|style| style.underline())
                                     .child("Scan Folder for Repositories…"),
                             )
