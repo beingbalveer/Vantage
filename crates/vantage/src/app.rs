@@ -2424,7 +2424,16 @@ impl VantageApp {
             .set(self.settings.editor_command.clone());
         self.diagnostics = Some(Diagnostics::collect(&self.state_path()));
         self.refresh_state_backups();
+        self.settings_identity_scope = IdentityScope::Global;
         self.reload_settings_identity(cx);
+        if self.selected_repo().is_some()
+            && self.settings_identity.as_ref().is_some_and(|identity| {
+                identity.local_name.is_some() || identity.local_email.is_some()
+            })
+        {
+            self.settings_identity_scope = IdentityScope::Repo;
+            self.fill_identity_fields();
+        }
         cx.notify();
     }
 
@@ -2683,6 +2692,7 @@ impl VantageApp {
         self.apply_theme(appearance);
         self.apply_font_sizes();
         self.apply_display_preferences();
+        self.settings_identity_scope = IdentityScope::Global;
         self.reload_settings_identity(cx);
         if self.save_settings(cx) {
             self.show_toast("Preferences reset", cx);
@@ -2701,6 +2711,9 @@ impl VantageApp {
             return;
         };
         let repo_id = self.selected_repo().map(|repo| repo.id.clone());
+        if repo_id.is_none() {
+            self.settings_identity_scope = IdentityScope::Global;
+        }
 
         let identity = match backend.read_identity(repo_id.as_deref()) {
             Ok(identity) => Ok(identity),
@@ -2710,12 +2723,6 @@ impl VantageApp {
             Err(error) => Err(error),
         };
         if let Ok(identity) = identity {
-            self.settings_identity_scope =
-                if identity.local_name.is_some() || identity.local_email.is_some() {
-                    IdentityScope::Repo
-                } else {
-                    IdentityScope::Global
-                };
             self.settings_identity = Some(identity);
         }
         self.fill_identity_fields();
@@ -2799,6 +2806,7 @@ impl VantageApp {
                 self.show_toast("Repository author override cleared", cx);
                 self.details.invalidate(&repo_id);
                 self.refresh_selected_details(cx);
+                self.settings_identity_scope = IdentityScope::Global;
                 self.reload_settings_identity(cx);
             }
             Err(error) => self.show_toast(format!("Could not clear the override: {error}"), cx),
@@ -4827,6 +4835,7 @@ impl VantageApp {
     ///
     /// A force delete still always asks: it is the second, irreversible step.
     pub fn request_branch_delete(&mut self, repo_id: &str, name: String, cx: &mut Context<Self>) {
+        self.context_menu = None;
         if !self.settings.confirm_branch_delete {
             if let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() {
                 self.run_branch_delete(&repo, name, false, cx);
@@ -8877,6 +8886,49 @@ mod tests {
                 assert!(app.busy_repos.contains_key("repo-2"));
             });
         });
+    }
+
+    #[gpui::test]
+    fn identity_scope_stays_on_the_layer_the_user_chose(cx: &mut gpui::TestAppContext) {
+        let dir = temp_state_dir("identity_scope");
+        let repo_path = dir.join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&repo_path)
+            .status()
+            .expect("git init")
+            .success());
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let repo = backend.add_repo(repo_path.to_str().unwrap()).unwrap();
+        backend
+            .write_identity(
+                Some(&repo.id),
+                IdentityScope::Repo,
+                Some("Local Author"),
+                Some("local@example.com"),
+            )
+            .unwrap();
+        let id = repo.id.clone();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![repo];
+                app.selected_repo_id = Some(id);
+                app.open_settings(cx);
+                assert_eq!(app.settings_identity_scope, IdentityScope::Repo);
+
+                app.set_settings_identity_scope(IdentityScope::Global, cx);
+                app.reload_settings_identity(cx);
+                assert_eq!(
+                    app.settings_identity_scope,
+                    IdentityScope::Global,
+                    "a reload must not jump back to the repository scope"
+                );
+            });
+        });
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ---- keyboard context and dialog focus -------------------------------

@@ -13,7 +13,7 @@ use vantage_core::state::{validate_branch_name, Theme as LegacyTheme, WindowBoun
 
 use crate::model::NavSection;
 
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 const EXTRA_KEY: &str = "vantage";
 const LEGACY_EXTRA_KEY: &str = "branchdeck";
 
@@ -332,15 +332,15 @@ impl UiSettings {
     /// Clamp persisted values so a hand-edited state file cannot produce a
     /// giant window or an unsupported interval.
     pub fn sanitized(mut self) -> Self {
+        let saved_version = self.version;
         // Version 2 raised the default type scale for readability. Existing
         // version-1 files carry the old defaults, so lift them once; a later
         // user choice is preserved because it is already version 2.
-        if self.version < 2 {
+        if saved_version < 2 {
             self.interface_font_size = crate::theme::DEFAULT_INTERFACE_TEXT_SIZE;
             self.commit_font_size = crate::theme::DEFAULT_COMMIT_TEXT_SIZE;
             self.code_font_size = crate::theme::DEFAULT_CODE_TEXT_SIZE;
         }
-        self.version = SETTINGS_VERSION;
         if !matches!(self.auto_fetch_minutes, 0 | 1 | 5 | 15 | 30 | 60) {
             self.auto_fetch_minutes = 0;
         }
@@ -361,9 +361,10 @@ impl UiSettings {
         if !self.right_panel_fraction.is_finite() {
             self.right_panel_fraction = 0.67;
         }
-        // 0.5 was the old default; move those settings to the new one so the
-        // pane opens wider without the user having to drag it.
-        if (self.right_panel_fraction - 0.5).abs() < f32::EPSILON {
+        // Version 2's 0.5 default moved to 0.67; migrate those files once.
+        // Version 3 offers 0.5 as an explicit "Half" preset, so leave it alone
+        // there.
+        if saved_version < 3 && (self.right_panel_fraction - 0.5).abs() < f32::EPSILON {
             self.right_panel_fraction = 0.67;
         }
         self.right_panel_fraction = self.right_panel_fraction.clamp(0.3, 0.8);
@@ -386,6 +387,7 @@ impl UiSettings {
             &[11.0, 12.0, 13.0, 14.0, 16.0],
             crate::theme::DEFAULT_CODE_TEXT_SIZE,
         );
+        self.version = SETTINGS_VERSION;
         self
     }
 
@@ -474,7 +476,7 @@ mod tests {
             ..UiSettings::default()
         }
         .sanitized();
-        assert_eq!(settings.version, 2);
+        assert_eq!(settings.version, 3);
         assert_eq!(
             settings.interface_font_size,
             crate::theme::DEFAULT_INTERFACE_TEXT_SIZE
@@ -520,11 +522,25 @@ mod tests {
     #[test]
     fn the_old_half_width_pane_moves_to_two_thirds() {
         let settings = UiSettings {
+            version: 2,
             right_panel_fraction: 0.5,
             ..UiSettings::default()
         }
         .sanitized();
         assert_eq!(settings.right_panel_fraction, 0.67);
+    }
+
+    #[test]
+    fn half_width_preset_survives_a_current_version_reload() {
+        let saved = UiSettings {
+            right_panel_fraction: 0.5,
+            ..UiSettings::default()
+        };
+        let loaded: UiSettings = serde_json::from_value(serde_json::to_value(&saved).unwrap())
+            .expect("settings round trip");
+        let settings = loaded.sanitized();
+        assert_eq!(settings.right_panel_fraction, 0.5);
+        assert_eq!(settings.version, 3);
     }
 
     #[test]

@@ -587,7 +587,7 @@ impl VantageApp {
             setting_row(
                 &theme,
                 "Sidebar width",
-                "The sidebar also remembers a width you drag.",
+                "Width of the workspace sidebar while it is expanded.",
                 sidebar_choices,
             )
             .into_any_element(),
