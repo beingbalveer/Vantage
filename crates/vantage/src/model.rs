@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use vantage_core::git::refs::TagInfo;
-use vantage_core::state::OperationKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileChangeStatus {
@@ -259,6 +258,9 @@ pub struct Repository {
     /// details.
     pub author: Option<CommitIdentity>,
     pub sync_state: RepoSyncState,
+    /// In-progress merge/rebase/cherry-pick/revert, if any. The operation
+    /// banner offers Continue and Abort for it.
+    pub operation: Option<vantage_core::state::OperationKind>,
     pub ahead_count: i32,
     pub behind_count: i32,
     /// The checked-out branch tracks a remote branch, so `Push` needs no
@@ -267,9 +269,6 @@ pub struct Repository {
     /// HEAD is not on a branch (`git checkout <sha>`), so there is no branch
     /// name to push or publish.
     pub is_detached: bool,
-    /// Merge/rebase/cherry-pick/revert/am that is in progress in this working
-    /// tree, from the overview scan. The workbench banner is driven by it.
-    pub operation: Option<OperationKind>,
     pub last_activity_label: String,
     pub last_activity_minutes: i64,
     pub uncommitted_files: Vec<ChangedFile>,
@@ -417,11 +416,11 @@ mod tests {
             current_branch: "main".to_string(),
             author: None,
             sync_state: RepoSyncState::Ahead,
+            operation: None,
             ahead_count: 0,
             behind_count: 0,
             has_upstream,
             is_detached: false,
-            operation: None,
             last_activity_label: "just now".to_string(),
             last_activity_minutes: 0,
             uncommitted_files: Vec::new(),

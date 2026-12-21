@@ -1,7 +1,9 @@
 use crate::error::AppError;
+use crate::git::ops::get_real_git_dir;
 use crate::git::runner::GitRunner;
 use crate::git::stash::{stash_pop_locked, stash_push_locked};
-use crate::state::{BranchInfo, CheckoutResult};
+use crate::git::status::detect_operation;
+use crate::state::{BranchInfo, CheckoutResult, OperationKind};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -195,6 +197,500 @@ pub async fn merge_into_current(
         return Ok(MergeOutcome { conflicted: true });
     }
     Err(AppError::other(stderr))
+}
+
+// ---------------- Guided rebase / squash merge / force push ----------------
+
+/// What a started rebase left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebaseOutcome {
+    /// The rebase paused (usually on conflicts) and waits for continue/abort.
+    pub conflicted: bool,
+    /// The rewritten branch no longer contains its upstream tip, so a normal
+    /// push would be rejected and the UI must offer a force push.
+    pub force_push_required: bool,
+}
+
+/// What a squash merge left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SquashMergeOutcome {
+    /// `git merge --squash` stopped on conflicts; the index keeps the
+    /// unmerged entries until the user resolves them, continues or aborts.
+    pub conflicted: bool,
+}
+
+/// Everything the confirmation dialog needs before a squash merge: which
+/// commits are folded and the message the squashed commit will carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SquashMergePlan {
+    pub branch: String,
+    pub current: String,
+    pub commit_count: u32,
+    pub message: String,
+}
+
+/// The prepared squash-merge commit message: one subject line naming both
+/// branches, then the squashed commits' subjects so the result stays readable
+/// in history.
+pub fn squash_merge_message(branch: &str, current: &str, subjects: &[String]) -> String {
+    let mut message = format!("Squash merge {branch} into {current}");
+    let subjects: Vec<&str> = subjects
+        .iter()
+        .map(|subject| subject.trim())
+        .filter(|subject| !subject.is_empty())
+        .collect();
+    if !subjects.is_empty() {
+        message.push_str("\n\n");
+        for (index, subject) in subjects.iter().enumerate() {
+            if index > 0 {
+                message.push('\n');
+            }
+            message.push_str("- ");
+            message.push_str(subject);
+        }
+    }
+    message
+}
+
+/// Refuse a history rewrite while another operation already owns the tree.
+async fn ensure_no_operation_in_progress(
+    runner: &GitRunner,
+    repo_path: &Path,
+) -> Result<(), AppError> {
+    let git_dir = get_real_git_dir(runner, repo_path).await?;
+    if let Some(kind) = detect_operation(&git_dir) {
+        return Err(AppError::conflict(format!(
+            "A {} is in progress. Continue or abort it before starting another operation.",
+            kind.label()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a history rewrite on a dirty tree: git would either reject it or
+/// carry unrelated edits through the rewrite, and the UI cannot offer a
+/// per-file choice from here.
+async fn ensure_clean_worktree(
+    runner: &GitRunner,
+    repo_path: &Path,
+    action: &str,
+) -> Result<(), AppError> {
+    if working_tree_dirty(runner, repo_path).await? {
+        return Err(AppError::dirty(format!(
+            "Working tree has uncommitted changes. Commit or stash them before {action}."
+        )));
+    }
+    Ok(())
+}
+
+/// The checked-out branch, or a clear error for a detached HEAD.
+async fn require_current_branch(runner: &GitRunner, repo_path: &Path) -> Result<String, AppError> {
+    current_branch_name(runner, repo_path)
+        .await?
+        .ok_or_else(|| {
+            AppError::new(
+                "DetachedHead",
+                "HEAD is detached. Check out a branch before rewriting history.",
+            )
+        })
+}
+
+/// A branch name must resolve to a commit before it is handed to git.
+async fn ensure_branch_exists(
+    runner: &GitRunner,
+    repo_path: &Path,
+    branch: &str,
+) -> Result<(), AppError> {
+    let spec = format!("{branch}^{{commit}}");
+    let out = runner
+        .run_read(repo_path, &["rev-parse", "--verify", "--quiet", &spec])
+        .await?;
+    if !out.success() {
+        return Err(AppError::not_found(format!(
+            "Branch '{branch}' no longer exists. Refresh the branch list and try again."
+        )));
+    }
+    Ok(())
+}
+
+/// Paths still carrying unmerged index entries.
+async fn unmerged_paths_in(runner: &GitRunner, repo_path: &Path) -> Result<Vec<String>, AppError> {
+    let out = runner
+        .run_read(repo_path, &["ls-files", "-u", "-z"])
+        .await?;
+    if !out.success() {
+        return Err(AppError::other(out.stderr));
+    }
+    Ok(crate::git::status::parse_unmerged_ls_files(&out.stdout))
+}
+
+fn conflict_paths_message(reason: &str, paths: &[String]) -> String {
+    let mut message = reason.to_string();
+    if !paths.is_empty() {
+        message.push_str("\n\nFiles with conflicts:");
+        for path in paths {
+            message.push_str("\n  ");
+            message.push_str(path);
+        }
+    }
+    message
+}
+
+/// Whether the current branch tracks an upstream that has commits it does not
+/// contain, which is exactly when `git push` is rejected and a force push is
+/// required after a rewrite.
+pub async fn push_requires_force(runner: &GitRunner, repo_path: &Path) -> Result<bool, AppError> {
+    let upstream = runner
+        .run_read(
+            repo_path,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        )
+        .await?;
+    if !upstream.success() {
+        return Ok(false);
+    }
+    let behind = runner
+        .run_read(repo_path, &["rev-list", "--count", "HEAD..@{u}"])
+        .await?;
+    if !behind.success() {
+        return Ok(false);
+    }
+    Ok(behind.stdout_string().trim().parse::<u32>().unwrap_or(0) > 0)
+}
+
+/// Replay the current branch's commits on top of `target`.
+///
+/// This rewrites history, so it is refused while another operation runs, on a
+/// dirty tree, and onto itself. A paused rebase (normally a conflict) is
+/// reported through [`RebaseOutcome::conflicted`] instead of an error: the
+/// tree is left exactly as the command line would leave it, and the existing
+/// continue/abort helpers finish or abandon it.
+pub async fn rebase_onto(
+    runner: &GitRunner,
+    repo_path: &Path,
+    target: &str,
+) -> Result<RebaseOutcome, AppError> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(AppError::new("Validation", "Pick a branch to rebase onto."));
+    }
+
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    ensure_no_operation_in_progress(runner, repo_path).await?;
+    let current = require_current_branch(runner, repo_path).await?;
+    if current == target {
+        return Err(AppError::new(
+            "Validation",
+            format!("Cannot rebase '{current}' onto itself. Pick another branch."),
+        ));
+    }
+    ensure_branch_exists(runner, repo_path, target).await?;
+    ensure_clean_worktree(
+        runner,
+        repo_path,
+        &format!("rebasing '{current}' onto '{target}'"),
+    )
+    .await?;
+
+    let out = runner
+        .run_env(
+            Some(repo_path),
+            &["rebase", target],
+            120,
+            true,
+            &[("GIT_EDITOR", "true")],
+        )
+        .await?;
+
+    if out.success() {
+        let force_push_required = push_requires_force(runner, repo_path)
+            .await
+            .unwrap_or(false);
+        return Ok(RebaseOutcome {
+            conflicted: false,
+            force_push_required,
+        });
+    }
+
+    // A rebase that stopped leaves its operation directory behind; anything
+    // else is a plain failure (bad target, hooks, permissions) and is surfaced.
+    let git_dir = get_real_git_dir(runner, repo_path).await?;
+    if detect_operation(&git_dir) == Some(OperationKind::Rebase) {
+        return Ok(RebaseOutcome {
+            conflicted: true,
+            force_push_required: false,
+        });
+    }
+    Err(AppError::other(out.stderr.trim().to_string()).with_stderr(out.stderr))
+}
+
+/// Read what a squash merge would fold and the message it would commit, so the
+/// confirmation can show the real prepared message before anything runs.
+pub async fn prepare_squash_merge(
+    runner: &GitRunner,
+    repo_path: &Path,
+    branch: &str,
+) -> Result<SquashMergePlan, AppError> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err(AppError::new(
+            "Validation",
+            "Pick a branch to squash merge.",
+        ));
+    }
+    let current = require_current_branch(runner, repo_path).await?;
+    if current == branch {
+        return Err(AppError::new(
+            "Validation",
+            format!("Cannot squash merge '{current}' into itself."),
+        ));
+    }
+    ensure_branch_exists(runner, repo_path, branch).await?;
+
+    let range = format!("{current}..{branch}");
+    let out = runner
+        .run_read(repo_path, &["log", "--format=%s", &range])
+        .await?;
+    if !out.success() {
+        return Err(AppError::other(out.stderr));
+    }
+    let subjects: Vec<String> = out
+        .stdout_string()
+        .lines()
+        .map(str::trim)
+        .filter(|subject| !subject.is_empty())
+        .map(str::to_string)
+        .collect();
+    if subjects.is_empty() {
+        return Err(AppError::new(
+            "Validation",
+            format!("Nothing to squash: '{branch}' has no commits that '{current}' does not already have."),
+        ));
+    }
+
+    Ok(SquashMergePlan {
+        message: squash_merge_message(branch, &current, &subjects),
+        branch: branch.to_string(),
+        current,
+        commit_count: subjects.len() as u32,
+    })
+}
+
+/// Squash every change of `branch` into one staged change on the current
+/// branch, then commit it with `message`.
+///
+/// Conflicts leave the index unmerged (like the command line) and return
+/// [`SquashMergeOutcome::conflicted`]; the caller resolves and then continues
+/// with [`squash_merge_continue`] or aborts with [`squash_merge_abort`].
+pub async fn squash_merge(
+    runner: &GitRunner,
+    repo_path: &Path,
+    branch: &str,
+    message: &str,
+) -> Result<SquashMergeOutcome, AppError> {
+    let branch = branch.trim();
+    if message.trim().is_empty() {
+        return Err(AppError::new(
+            "Validation",
+            "The squashed commit needs a message.",
+        ));
+    }
+
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    ensure_no_operation_in_progress(runner, repo_path).await?;
+    let current = require_current_branch(runner, repo_path).await?;
+    if current == branch {
+        return Err(AppError::new(
+            "Validation",
+            format!("Cannot squash merge '{current}' into itself."),
+        ));
+    }
+    ensure_branch_exists(runner, repo_path, branch).await?;
+    ensure_clean_worktree(
+        runner,
+        repo_path,
+        &format!("squash merging '{branch}' into '{current}'"),
+    )
+    .await?;
+
+    let out = runner
+        .run_env(
+            Some(repo_path),
+            &["merge", "--squash", branch],
+            120,
+            true,
+            &[("GIT_EDITOR", "true")],
+        )
+        .await?;
+    if !out.success() {
+        // A squash merge records no MERGE_HEAD, so unmerged entries are the
+        // only reliable sign that git stopped for conflicts.
+        let conflicts = unmerged_paths_in(runner, repo_path).await?;
+        if !conflicts.is_empty() {
+            return Ok(SquashMergeOutcome { conflicted: true });
+        }
+        return Err(AppError::other(out.stderr.trim().to_string()).with_stderr(out.stderr));
+    }
+
+    // `Already up to date` exits successfully but stages nothing.
+    let staged = runner
+        .run_read(repo_path, &["diff", "--cached", "--quiet"])
+        .await?;
+    if staged.success() {
+        return Err(AppError::new(
+            "Validation",
+            format!("Nothing to squash: '{branch}' changed nothing in '{current}'."),
+        ));
+    }
+
+    let commit = runner
+        .run_env(
+            Some(repo_path),
+            &["commit", "-m", message],
+            60,
+            true,
+            &[("GIT_EDITOR", "true")],
+        )
+        .await?;
+    if !commit.success() {
+        return Err(AppError::other(format!(
+            "Squash commit failed: {}. The squashed changes are still staged; commit them or discard them.",
+            commit.stderr.trim()
+        ))
+        .with_stderr(commit.stderr));
+    }
+
+    Ok(SquashMergeOutcome { conflicted: false })
+}
+
+/// Commit a resolved squash merge. Refuses while unmerged paths remain (the
+/// message lists them) and while a different operation owns the tree.
+pub async fn squash_merge_continue(
+    runner: &GitRunner,
+    repo_path: &Path,
+    message: &str,
+) -> Result<(), AppError> {
+    if message.trim().is_empty() {
+        return Err(AppError::new(
+            "Validation",
+            "The squashed commit needs a message.",
+        ));
+    }
+
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    if let Ok(git_dir) = get_real_git_dir(runner, repo_path).await {
+        if let Some(kind) = detect_operation(&git_dir) {
+            return Err(AppError::conflict(format!(
+                "A {} is in progress. Use the operation's own Continue instead.",
+                kind.label()
+            )));
+        }
+    }
+
+    let conflicts = unmerged_paths_in(runner, repo_path).await?;
+    if !conflicts.is_empty() {
+        return Err(AppError::conflict(conflict_paths_message(
+            "Resolve every conflicted file, then continue the squash merge.",
+            &conflicts,
+        )));
+    }
+
+    let staged = runner
+        .run_read(repo_path, &["diff", "--cached", "--quiet"])
+        .await?;
+    if staged.success() {
+        return Err(AppError::other("Nothing is staged to commit."));
+    }
+
+    let commit = runner
+        .run_env(
+            Some(repo_path),
+            &["commit", "-m", message],
+            60,
+            true,
+            &[("GIT_EDITOR", "true")],
+        )
+        .await?;
+    if !commit.success() {
+        return Err(AppError::other(commit.stderr.trim().to_string()).with_stderr(commit.stderr));
+    }
+    Ok(())
+}
+
+/// Abandon a conflicted squash merge, restoring the index and conflicted files
+/// to HEAD. Unrelated local edits are kept (`reset --merge`, not `--hard`).
+pub async fn squash_merge_abort(runner: &GitRunner, repo_path: &Path) -> Result<(), AppError> {
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    if let Ok(git_dir) = get_real_git_dir(runner, repo_path).await {
+        if let Some(kind) = detect_operation(&git_dir) {
+            return Err(AppError::conflict(format!(
+                "A {} is in progress. Abort it from the operation's own controls.",
+                kind.label()
+            )));
+        }
+    }
+
+    let out = runner
+        .run_write(repo_path, &["reset", "--merge", "HEAD"], 30)
+        .await?;
+    if !out.success() {
+        return Err(AppError::other(out.stderr.trim().to_string()).with_stderr(out.stderr));
+    }
+    if let Ok(git_dir) = get_real_git_dir(runner, repo_path).await {
+        let _ = std::fs::remove_file(git_dir.join("SQUASH_MSG"));
+    }
+    Ok(())
+}
+
+/// Force push the current branch with `--force-with-lease`, which refuses to
+/// overwrite a remote that moved since the last fetch.
+pub async fn force_push_with_lease(runner: &GitRunner, repo_path: &Path) -> Result<(), AppError> {
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    let branch = require_current_branch(runner, repo_path).await?;
+    let upstream = runner
+        .run_read(
+            repo_path,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        )
+        .await?;
+    if !upstream.success() {
+        return Err(AppError::new(
+            "Validation",
+            format!("'{branch}' has no upstream, so there is nothing to force push to. Publish it first."),
+        ));
+    }
+
+    let out = runner
+        .run_write(
+            repo_path,
+            &["push", "--force-with-lease", "origin", &branch],
+            120,
+        )
+        .await?;
+    if !out.success() {
+        let stderr = out.stderr.clone();
+        if stderr.contains("stale info") || stderr.contains("[rejected]") {
+            return Err(AppError::other(
+                "The remote branch moved since the last fetch, so the force push was refused. Fetch, review the remote branch, then try again.",
+            )
+            .with_stderr(stderr));
+        }
+        return Err(AppError::other(stderr.trim().to_string()).with_stderr(stderr));
+    }
+    Ok(())
 }
 
 pub async fn sync_fetch(runner: &GitRunner, repo_path: &Path) -> Result<(), AppError> {
@@ -1603,5 +2099,397 @@ mod tests {
             "the error must tell the user how to recover: {}",
             error.message
         );
+    }
+
+    // ---- guided rebase / squash merge ----
+
+    /// A repository with `main` and `feature` branches. `feature` gets one
+    /// commit per entry in `feature_files`, `main` one per entry in
+    /// `main_files`, each writing its own file so the first setup has no
+    /// conflicts unless a test makes both sides touch the same file.
+    async fn two_branch_repo(
+        runner: &GitRunner,
+        main_files: &[(&str, &str)],
+        feature_files: &[(&str, &str)],
+    ) -> TempTestRepo {
+        let repo = TempTestRepo::new(runner).await;
+        repo.commit(runner, "base.txt", "base\n", "base").await;
+        // Make sure the initial branch is named `main` regardless of the
+        // machine's init.defaultBranch.
+        runner
+            .run_write(&repo.path, &["checkout", "-q", "-B", "main"], 10)
+            .await
+            .unwrap();
+        for (file, contents) in main_files {
+            repo.commit(runner, file, contents, &format!("main: {file}"))
+                .await;
+        }
+        runner
+            .run_write(&repo.path, &["checkout", "-q", "-b", "feature"], 10)
+            .await
+            .unwrap();
+        for (file, contents) in feature_files {
+            repo.commit(runner, file, contents, &format!("feature: {file}"))
+                .await;
+        }
+        repo
+    }
+
+    /// `main` and `feature` both change `shared.txt` from a common base, so
+    /// any merge or rebase between them conflicts. Leaves `feature` checked
+    /// out.
+    async fn conflicted_repo(runner: &GitRunner) -> TempTestRepo {
+        let repo = TempTestRepo::new(runner).await;
+        repo.commit(runner, "shared.txt", "base\n", "base").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-q", "-B", "main"], 10)
+            .await
+            .unwrap();
+        repo.commit(runner, "shared.txt", "main\n", "main: shared")
+            .await;
+        runner
+            .run_write(
+                &repo.path,
+                &["checkout", "-q", "-b", "feature", "HEAD~1"],
+                10,
+            )
+            .await
+            .unwrap();
+        repo.commit(runner, "shared.txt", "feature\n", "feature: shared")
+            .await;
+        repo
+    }
+
+    async fn head_subject(runner: &GitRunner, repo: &TempTestRepo) -> String {
+        runner
+            .run_read(&repo.path, &["log", "-1", "--format=%s"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn squash_message_names_both_branches_and_lists_subjects() {
+        assert_eq!(
+            squash_merge_message("feature", "main", &[]),
+            "Squash merge feature into main"
+        );
+        assert_eq!(
+            squash_merge_message(
+                "feature",
+                "main",
+                &["feat: one".to_string(), "fix: two".to_string()]
+            ),
+            "Squash merge feature into main\n\n- feat: one\n- fix: two"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_squash_merge_refuses_current_and_merged_branches() {
+        let runner = GitRunner::new();
+        let repo = two_branch_repo(&runner, &[], &[("f.txt", "f\n")]).await;
+
+        let same = prepare_squash_merge(&runner, &repo.path, "feature").await;
+        assert!(same.is_err(), "cannot squash a branch into itself");
+
+        // With feature checked out, main has no commits feature lacks.
+        let merged = prepare_squash_merge(&runner, &repo.path, "main").await;
+        let error = merged.expect_err("main has nothing feature does not already have");
+        assert!(
+            error.message.contains("Nothing to squash"),
+            "{}",
+            error.message
+        );
+
+        let missing = prepare_squash_merge(&runner, &repo.path, "no-such-branch").await;
+        assert_eq!(missing.unwrap_err().code, "NotFound");
+    }
+
+    #[tokio::test]
+    async fn squash_merge_folds_the_branch_into_one_commit() {
+        let runner = GitRunner::new();
+        let repo =
+            two_branch_repo(&runner, &[], &[("one.txt", "one\n"), ("two.txt", "two\n")]).await;
+        runner
+            .run_write(&repo.path, &["checkout", "-q", "main"], 10)
+            .await
+            .unwrap();
+
+        let plan = prepare_squash_merge(&runner, &repo.path, "feature")
+            .await
+            .expect("feature has two commits to squash");
+        assert_eq!(plan.commit_count, 2);
+        assert_eq!(plan.current, "main");
+        assert!(plan.message.contains("feature: one.txt"));
+        assert!(plan.message.contains("feature: two.txt"));
+
+        let outcome = squash_merge(&runner, &repo.path, "feature", &plan.message)
+            .await
+            .expect("squash merge succeeds");
+        assert!(!outcome.conflicted);
+
+        assert_eq!(
+            head_subject(&runner, &repo).await,
+            "Squash merge feature into main"
+        );
+        assert!(repo.path.join("one.txt").exists());
+        assert!(repo.path.join("two.txt").exists());
+        // Exactly one commit was added on main.
+        let count = runner
+            .run_read(&repo.path, &["rev-list", "--count", "main"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert_eq!(count.trim(), "2", "base + one squashed commit");
+        // The tree is clean afterwards.
+        let status = runner
+            .run_read(&repo.path, &["status", "--porcelain"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(status.trim().is_empty(), "status: {status}");
+    }
+
+    #[tokio::test]
+    async fn squash_merge_conflict_can_be_aborted_then_continued() {
+        let runner = GitRunner::new();
+        let repo = conflicted_repo(&runner).await;
+        runner
+            .run_write(&repo.path, &["checkout", "-q", "main"], 10)
+            .await
+            .unwrap();
+        let before = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        let outcome = squash_merge(&runner, &repo.path, "feature", "Squash feature")
+            .await
+            .expect("a conflict is an outcome, not a failure");
+        assert!(outcome.conflicted);
+
+        // Abort restores the pre-merge tree and index.
+        squash_merge_abort(&runner, &repo.path).await.unwrap();
+        let after_abort = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(after_abort, before, "abort must not move HEAD");
+        let status = runner
+            .run_read(&repo.path, &["status", "--porcelain"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(status.trim().is_empty(), "status after abort: {status}");
+
+        // Retry, resolve, and continue with the prepared message.
+        let outcome = squash_merge(&runner, &repo.path, "feature", "Squash feature")
+            .await
+            .unwrap();
+        assert!(outcome.conflicted);
+
+        let still_conflicted = squash_merge_continue(&runner, &repo.path, "Squash feature").await;
+        let error = still_conflicted.expect_err("unresolved paths block the commit");
+        assert_eq!(error.code, "Conflict");
+        assert!(
+            error.message.contains("shared.txt"),
+            "the error names the file: {}",
+            error.message
+        );
+
+        fs::write(repo.path.join("shared.txt"), "resolved\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "shared.txt"], 10)
+            .await
+            .unwrap();
+        squash_merge_continue(&runner, &repo.path, "Squash feature")
+            .await
+            .unwrap();
+        assert_eq!(head_subject(&runner, &repo).await, "Squash feature");
+    }
+
+    #[tokio::test]
+    async fn rebase_replays_commits_and_reports_conflicts() {
+        let runner = GitRunner::new();
+        let repo = conflicted_repo(&runner).await;
+
+        let outcome = rebase_onto(&runner, &repo.path, "main")
+            .await
+            .expect("a paused rebase is an outcome, not a failure");
+        assert!(outcome.conflicted);
+        assert!(!outcome.force_push_required);
+
+        // The operation is detectable, so the banner can offer Continue/Abort.
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::Rebase));
+
+        // Second start while one is in progress is refused.
+        let again = rebase_onto(&runner, &repo.path, "main").await;
+        assert_eq!(again.unwrap_err().code, "Conflict");
+
+        fs::write(repo.path.join("shared.txt"), "resolved\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "shared.txt"], 10)
+            .await
+            .unwrap();
+        crate::git::ops::continue_operation(&runner, &repo.path)
+            .await
+            .expect("continue finishes the rebase");
+        assert!(
+            detect_operation(&get_real_git_dir(&runner, &repo.path).await.unwrap()).is_none(),
+            "the rebase directory is gone after continue"
+        );
+        // The replayed commit now sits on top of main, so it is no longer in
+        // `main..feature`; read the branch log itself.
+        let log = runner
+            .run_read(&repo.path, &["log", "--oneline", "-3", "feature"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(log.contains("feature: shared"), "log: {log}");
+    }
+
+    #[tokio::test]
+    async fn rebase_onto_replays_cleanly_without_force_push() {
+        let runner = GitRunner::new();
+        let repo = two_branch_repo(&runner, &[("m.txt", "m\n")], &[("f.txt", "f\n")]).await;
+
+        let outcome = rebase_onto(&runner, &repo.path, "main")
+            .await
+            .expect("no conflicts");
+        assert!(!outcome.conflicted);
+        assert!(
+            !outcome.force_push_required,
+            "a branch with no upstream has nothing to force push"
+        );
+
+        let contains_main = runner
+            .run_read(
+                &repo.path,
+                &["merge-base", "--is-ancestor", "main", "feature"],
+            )
+            .await
+            .unwrap();
+        assert!(contains_main.success(), "feature now sits on top of main");
+        assert!(repo.path.join("m.txt").exists());
+        assert!(repo.path.join("f.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn rebase_onto_refuses_dirty_tree_and_self() {
+        let runner = GitRunner::new();
+        let repo = two_branch_repo(&runner, &[], &[("f.txt", "f\n")]).await;
+        runner
+            .run_write(&repo.path, &["checkout", "-q", "main"], 10)
+            .await
+            .unwrap();
+
+        let same = rebase_onto(&runner, &repo.path, "main").await;
+        assert_eq!(same.unwrap_err().code, "Validation");
+
+        fs::write(repo.path.join("dirty.txt"), "dirty\n").unwrap();
+        let dirty = rebase_onto(&runner, &repo.path, "feature").await;
+        assert_eq!(dirty.unwrap_err().code, "Dirty");
+    }
+
+    #[tokio::test]
+    async fn push_requires_force_detects_a_moved_upstream() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let base = repo.commit(&runner, "a.txt", "one\n", "base").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-q", "-B", "main"], 10)
+            .await
+            .unwrap();
+
+        // A local stand-in for origin/main plus the branch config `@{u}` reads.
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "refs/remotes/origin/main", &base],
+                10,
+            )
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["config", "branch.main.remote", "origin"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(
+                &repo.path,
+                &["config", "branch.main.merge", "refs/heads/main"],
+                10,
+            )
+            .await
+            .unwrap();
+        // `@{u}` is only resolved when the remote exists; no network is used.
+        runner
+            .run_write(
+                &repo.path,
+                &[
+                    "config",
+                    "remote.origin.url",
+                    "https://example.invalid/repo.git",
+                ],
+                10,
+            )
+            .await
+            .unwrap();
+        runner
+            .run_write(
+                &repo.path,
+                &[
+                    "config",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+                10,
+            )
+            .await
+            .unwrap();
+
+        let ahead = repo.commit(&runner, "a.txt", "two\n", "local ahead").await;
+        assert!(
+            !push_requires_force(&runner, &repo.path).await.unwrap(),
+            "a branch that contains its upstream can push normally"
+        );
+
+        // The upstream keeps the pushed tip while the local branch is
+        // rewritten back, exactly what a rebase leaves behind.
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "refs/remotes/origin/main", &ahead],
+                10,
+            )
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["reset", "-q", "--hard", &base], 10)
+            .await
+            .unwrap();
+        assert!(push_requires_force(&runner, &repo.path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn force_push_refuses_a_branch_without_upstream() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "one\n", "base").await;
+
+        let error = force_push_with_lease(&runner, &repo.path)
+            .await
+            .expect_err("a branch with no upstream has nothing to force push");
+        assert_eq!(error.code, "Validation");
+        assert!(error.message.contains("no upstream"), "{}", error.message);
     }
 }

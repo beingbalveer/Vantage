@@ -25,12 +25,14 @@ use vantage_core::git::ops;
 pub use vantage_core::git::ops::{ConflictEntry, ConflictSide};
 use vantage_core::git::refs::{
     checkout_branch, commit_exists, create_branch, create_tag, delete_branch, delete_tag,
-    has_upstream, list_branches, list_tags, merge_into_current, push_all_tags, push_tag,
-    rename_branch, sync_fetch, sync_pull, sync_push, PullStrategy, TagInfo,
+    force_push_with_lease, has_upstream, list_branches, list_tags, merge_into_current,
+    prepare_squash_merge, push_all_tags, push_requires_force, push_tag, rebase_onto, rename_branch,
+    squash_merge, squash_merge_abort, squash_merge_continue, sync_fetch, sync_pull, sync_push,
+    PullStrategy, RebaseOutcome, SquashMergePlan, TagInfo,
 };
 pub use vantage_core::git::refs::{BranchDeleteOutcome, TagDeleteOutcome};
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
-use vantage_core::git::status::query_repo_overview;
+use vantage_core::git::status::query_repo_status_snapshot;
 use vantage_core::persist::{PersistedState, StateBackup, StatePersistence};
 use vantage_core::{repos, CancelToken, GitRunner, RepoEntry};
 
@@ -663,6 +665,71 @@ impl Backend {
         Ok(outcome.conflicted)
     }
 
+    /// Replay the current branch's commits on top of `target`.
+    ///
+    /// Returns whether the rebase paused on conflicts and whether the rewritten
+    /// branch now needs a force push. A paused rebase is finished with
+    /// [`Backend::continue_operation`] or abandoned with
+    /// [`Backend::abort_operation`].
+    pub fn rebase(&self, repo_id: &str, target: &str) -> Result<RebaseOutcome> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(rebase_onto(&self.runner, &repo_path, target))?)
+    }
+
+    /// What a squash merge of `branch` into the current branch would fold:
+    /// the commit count and the prepared commit message.
+    pub fn squash_merge_plan(&self, repo_id: &str, branch: &str) -> Result<SquashMergePlan> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(prepare_squash_merge(&self.runner, &repo_path, branch))?)
+    }
+
+    /// Squash `branch` into the current branch and commit the result with
+    /// `message`. Returns whether git stopped on conflicts.
+    pub fn squash_merge(&self, repo_id: &str, branch: &str, message: &str) -> Result<bool> {
+        let repo_path = self.known_path(repo_id)?;
+        let outcome =
+            self.runtime
+                .block_on(squash_merge(&self.runner, &repo_path, branch, message))?;
+        Ok(outcome.conflicted)
+    }
+
+    /// Commit a resolved squash merge with its prepared message.
+    pub fn squash_merge_continue(&self, repo_id: &str, message: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(squash_merge_continue(&self.runner, &repo_path, message))?;
+        Ok(())
+    }
+
+    /// Abandon a conflicted squash merge, restoring the branch to HEAD.
+    pub fn squash_merge_abort(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(squash_merge_abort(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Force push the current branch with `--force-with-lease`.
+    pub fn force_push(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(force_push_with_lease(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Whether the current branch's upstream has commits it lacks, which is
+    /// when a normal push is rejected after a history rewrite.
+    pub fn push_needs_force(&self, repo_id: &str) -> Result<bool> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(push_requires_force(&self.runner, &repo_path))?)
+    }
+
     /// Fetch, then merge `origin/<default>` into the current branch.
     pub fn update_from_default(&self, repo_id: &str) -> Result<bool> {
         let repo_path = self.known_path(repo_id)?;
@@ -1072,11 +1139,21 @@ impl Backend {
     /// The status is queried for the real checked-out HEAD (`None` for both
     /// target branch and marker): Vantage shows the working tree, not the
     /// tracked branch Vantage's panes may be pinned to.
+    ///
+    /// This uses the full snapshot rather than [`query_repo_overview`]: the
+    /// row now carries an in-progress merge/rebase/cherry-pick/revert, which
+    /// the operation banner and the commit guard read.
+    ///
+    /// [`query_repo_overview`]: vantage_core::git::status::query_repo_overview
     fn map_entry(&self, entry: &RepoEntry, group: String) -> Result<Repository, String> {
         let path = PathBuf::from(&entry.path);
-        let snapshot = self
-            .runtime
-            .block_on(query_repo_overview(&self.runner, &entry.id, &path));
+        let snapshot = self.runtime.block_on(query_repo_status_snapshot(
+            &self.runner,
+            &entry.id,
+            &path,
+            None,
+            None,
+        ));
         if let Some(error) = snapshot.status.error.as_deref() {
             return Err(format!("{}: {error}", entry.name));
         }
@@ -1775,6 +1852,68 @@ mod tests {
         assert!(
             error.to_string().contains("save the workspace state"),
             "{error:#}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_repository_mid_merge_carries_its_operation() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| !out.status.success())
+            .unwrap_or(true)
+        {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+
+        let dir = temp_state_dir("operation");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Vantage Test"]);
+        git(&["config", "user.email", "vantage@test.local"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("shared.txt"), "feature\n").unwrap();
+        git(&["commit", "-q", "-am", "feature"]);
+        git(&["checkout", "-q", "main"]);
+        std::fs::write(repo.join("shared.txt"), "main\n").unwrap();
+        git(&["commit", "-q", "-am", "main"]);
+
+        // Leave the repository paused on a merge conflict (MERGE_HEAD exists).
+        let merge = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["merge", "feature"])
+            .output()
+            .expect("run git");
+        assert!(!merge.status.success(), "the merge must conflict");
+
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let mapped = backend.add_repo(repo.to_str().unwrap()).unwrap();
+        assert_eq!(
+            mapped.operation,
+            Some(vantage_core::state::OperationKind::Merge),
+            "the row must carry the in-progress merge for the banner"
         );
 
         std::fs::remove_dir_all(&dir).ok();
