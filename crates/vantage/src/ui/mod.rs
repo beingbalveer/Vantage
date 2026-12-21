@@ -27,5 +27,5 @@ pub use status::{status_badges, BadgeDensity};
 pub use tabs::{choice_button, tab};
 pub use text::{field_label, keyboard_hint, Txt};
 pub use toggle::{checkbox, switch};
-pub use tokens::{hit_target, IconSize, HIT_TARGET_MIN, HIT_TARGET_PRIMARY};
+pub use tokens::{hit_target, IconSize, HIT_TARGET_MIN};
 pub use tooltip::{label_tooltip, IdentityTooltip, TextTooltip};
