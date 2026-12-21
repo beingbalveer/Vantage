@@ -13,7 +13,8 @@ use vantage_core::state::{validate_branch_name, Theme as LegacyTheme, WindowBoun
 
 use crate::model::{DiffContext, DiffView, NavSection};
 
-const SETTINGS_VERSION: u32 = 3;
+const SETTINGS_VERSION: u32 = 4;
+const DEFAULT_AUTO_FETCH_MINUTES: u32 = 5;
 const EXTRA_KEY: &str = "vantage";
 const LEGACY_EXTRA_KEY: &str = "branchdeck";
 
@@ -314,8 +315,9 @@ pub struct UiSettings {
     pub sidebar_collapsed: bool,
     /// Sidebar width in points while it is expanded.
     pub sidebar_width: f32,
-    /// Off = 0. Otherwise one of 1, 5, 15, 30 or 60 minutes.
+    /// Off = 0. Otherwise one of 1, 5, 15, 30 or 60 minutes. Defaults to 5.
     pub auto_fetch_minutes: u32,
+    /// Fetch all repositories once after the first scan. On by default.
     pub fetch_on_launch: bool,
     /// Check GitHub Releases for a newer Vantage once after launch.
     pub check_for_updates_on_launch: bool,
@@ -403,8 +405,8 @@ impl Default for UiSettings {
             sort: SortOrder::Recent,
             sidebar_collapsed: false,
             sidebar_width: 256.0,
-            auto_fetch_minutes: 0,
-            fetch_on_launch: false,
+            auto_fetch_minutes: DEFAULT_AUTO_FETCH_MINUTES,
+            fetch_on_launch: true,
             check_for_updates_on_launch: false,
             last_update_check: None,
             background_refresh: true,
@@ -480,6 +482,15 @@ impl UiSettings {
         }
         if !matches!(self.auto_fetch_minutes, 0 | 1 | 5 | 15 | 30 | 60) {
             self.auto_fetch_minutes = 0;
+        }
+        // Version 4 made live refresh the default. Lift older files once:
+        // a zero interval becomes the 5-minute default and launch fetch is
+        // enabled. A file saved as version 4 keeps explicit Off choices.
+        if saved_version < 4 {
+            if self.auto_fetch_minutes == 0 {
+                self.auto_fetch_minutes = DEFAULT_AUTO_FETCH_MINUTES;
+            }
+            self.fetch_on_launch = true;
         }
         self.default_branch = self.default_branch.trim().to_string();
         if validate_branch_name(&self.default_branch).is_err() {
@@ -588,8 +599,8 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::System);
         assert_eq!(settings.default_view, DefaultView::Overview);
         assert_eq!(settings.sort, SortOrder::Recent);
-        assert_eq!(settings.auto_fetch_minutes, 0);
-        assert!(!settings.fetch_on_launch);
+        assert_eq!(settings.auto_fetch_minutes, 5);
+        assert!(settings.fetch_on_launch);
         assert!(!settings.check_for_updates_on_launch);
         assert!(settings.last_update_check.is_none());
         assert!(settings.background_refresh);
@@ -661,7 +672,7 @@ mod tests {
             ..UiSettings::default()
         }
         .sanitized();
-        assert_eq!(settings.version, 3);
+        assert_eq!(settings.version, 4);
         assert_eq!(
             settings.interface_font_size,
             crate::theme::DEFAULT_INTERFACE_TEXT_SIZE
@@ -725,7 +736,41 @@ mod tests {
             .expect("settings round trip");
         let settings = loaded.sanitized();
         assert_eq!(settings.right_panel_fraction, 0.5);
-        assert_eq!(settings.version, 3);
+        assert_eq!(settings.version, 4);
+    }
+
+    #[test]
+    fn version_three_settings_enable_live_fetch_defaults_once() {
+        let migrated = UiSettings {
+            version: 3,
+            auto_fetch_minutes: 0,
+            fetch_on_launch: false,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(migrated.version, 4);
+        assert_eq!(migrated.auto_fetch_minutes, 5);
+        assert!(migrated.fetch_on_launch);
+
+        let kept_interval = UiSettings {
+            version: 3,
+            auto_fetch_minutes: 30,
+            fetch_on_launch: false,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(kept_interval.auto_fetch_minutes, 30);
+        assert!(kept_interval.fetch_on_launch);
+
+        let opted_out = UiSettings {
+            version: 4,
+            auto_fetch_minutes: 0,
+            fetch_on_launch: false,
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(opted_out.auto_fetch_minutes, 0);
+        assert!(!opted_out.fetch_on_launch);
     }
 
     #[test]
@@ -733,7 +778,7 @@ mod tests {
         let state = PersistedState {
             settings: LegacySettings {
                 theme: LegacyTheme::Dark,
-                auto_fetch_minutes: 5,
+                auto_fetch_minutes: 15,
                 ..LegacySettings::default()
             },
             ..PersistedState::default()
@@ -741,9 +786,10 @@ mod tests {
         let settings = UiSettings::from_state(&state);
         assert_eq!(settings.theme, ThemeChoice::Dark);
         assert_eq!(
-            settings.auto_fetch_minutes, 0,
-            "auto-fetch must stay opt-in even if v1 was set to 5"
+            settings.auto_fetch_minutes, 5,
+            "legacy auto-fetch is ignored; new settings use the live default"
         );
+        assert!(settings.fetch_on_launch);
         assert_eq!(settings.default_view, DefaultView::Overview);
     }
 

@@ -9,9 +9,9 @@
 //!   refresh, add repository, settings and account.
 //! - Body: the group filter row (backed by real repository state), a live
 //!   summary with a batch pull action, and the responsive tile grid.
-//! - Tile: identity + branch, a sync strip with real pull/push actions, real
-//!   signal chips (changes, stashes), a detail line and the action
-//!   footer. Clicking a tile opens the full-screen workbench; the footer's
+//! - Tile: identity + branch with the sync pill (status and real pull/push
+//!   actions) in the top-right corner, real signal chips (changes, stashes), a
+//!   detail line and the action footer. Clicking a tile opens the full-screen workbench; the footer's
 //!   panel icon opens the repository drawer, whose shell (scrim + card) is
 //!   painted by this view around `render_repo_drawer`.
 //!
@@ -19,10 +19,12 @@
 //! the mockup are omitted because Vantage has no hosting-provider connection.
 
 use std::cmp::Ordering;
+use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, AnyElement, BoxShadow, ClickEvent, Context, Div, ElementId,
-    FontWeight, IntoElement, MouseButton, Rgba, SharedString, Stateful, Styled, Window,
+    div, ease_out_quint, point, prelude::*, px, Animation, AnimationExt, AnyElement, BoxShadow,
+    ClickEvent, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Rgba, SharedString,
+    Stateful, Styled, Window,
 };
 
 use crate::app::{recent_key, FieldId, RepoOp, SummaryFilter, VantageApp, TEXT_FIELD_KEY_CONTEXT};
@@ -51,11 +53,13 @@ const TILE_PADDING: f32 = 12.0;
 const TILE_BORDER: f32 = 1.0;
 const TILE_HEADER_GAP: f32 = 10.0;
 const TILE_GAP: f32 = 8.0;
-const TILE_STATUS_SIZE: f32 = 18.0;
+const TILE_SYNC_SLOT: f32 = 112.0;
 const TILE_NAME_SIZE: f32 = 15.0;
 const TILE_HEADER_MIN_HEIGHT: f32 = 39.0;
-const SYNC_STRIP_RADIUS: f32 = 10.0;
-const SYNC_STRIP_MIN_HEIGHT: f32 = 40.0;
+const SYNC_STRIP_RADIUS: f32 = 8.0;
+const SYNC_STRIP_HEIGHT: f32 = TILE_HEADER_MIN_HEIGHT;
+const SYNC_ACTION_HEIGHT: f32 = 26.0;
+const TILE_DIVIDER_HEIGHT: f32 = 1.0;
 const SIGNAL_CHIP_HEIGHT: f32 = 24.0;
 const DETAIL_MIN_HEIGHT: f32 = 16.0;
 const FOOTER_PAD_TOP: f32 = 6.0;
@@ -76,19 +80,23 @@ const HEADER_BORDER: f32 = 1.0;
 /// never turn an exactly-fitting grid into a one-pixel scrollbar.
 const FIT_SLACK: f32 = 1.0;
 
-/// The compact tile at its natural height: five stacked sections, four gaps,
-/// vertical padding and the footer's top rule. Rows below this fall back to
-/// natural content height inside the scroll container.
+/// The compact tile at its natural height: header, divider and three more
+/// stacked sections, vertical padding and the footer's top rule. Rows below
+/// this fall back to natural content height inside the scroll container.
 const TILE_COMPACT_MIN_HEIGHT: f32 = 2.0 * TILE_PADDING
     + 4.0 * TILE_GAP
     + TILE_HEADER_MIN_HEIGHT
-    + SYNC_STRIP_MIN_HEIGHT
+    + TILE_DIVIDER_HEIGHT
     + SIGNAL_CHIP_HEIGHT
     + DETAIL_MIN_HEIGHT
     + FOOTER_PAD_TOP
     + TILE_BORDER
     + ACTION_HEIGHT;
 const DRAWER_MAX_WIDTH: f32 = 440.0;
+
+/// Open animation for the repository drawer. Tests use a tiny duration and
+/// force the final frame so geometry assertions see the settled drawer.
+const DRAWER_ANIM_MS: u64 = if cfg!(test) { 1 } else { 220 };
 
 impl VantageApp {
     /// Render the repository overview: header, scrolling body and, when open,
@@ -718,7 +726,7 @@ impl VantageApp {
         let identity_debug = format!("repo-tile-identity-{}", repo.id);
         let header_row = div()
             .flex()
-            .items_start()
+            .items_center()
             .gap(px(TILE_HEADER_GAP))
             .min_w(px(0.0))
             .child(
@@ -754,7 +762,7 @@ impl VantageApp {
                             ),
                     ),
             )
-            .child(self.render_tile_status(theme, repo, op));
+            .child(self.render_sync_strip(theme, repo, op, cx));
 
         let selection_ring = BoxShadow {
             color: g.accent.into(),
@@ -799,57 +807,23 @@ impl VantageApp {
                 }),
             )
             .child(header_row)
-            .child(self.render_sync_strip(theme, repo, op, cx))
+            .child(
+                div()
+                    .debug_selector({
+                        let id = format!("repo-tile-divider-{}", repo.id);
+                        move || id.clone()
+                    })
+                    .w_full()
+                    .h(px(TILE_DIVIDER_HEIGHT))
+                    .bg(g.line),
+            )
             .when_some(signal_row, |tile, row| tile.child(row))
             .child(self.render_detail_row(theme, repo))
             .child(self.render_tile_footer(theme, repo, op, cx))
     }
 
-    /// The 18 px status slot from the mockup's CI icon, filled with a real
-    /// repository state instead of a CI result Vantage does not have.
-    fn render_tile_status(
-        &self,
-        theme: Theme,
-        repo: &Repository,
-        op: Option<RepoOp>,
-    ) -> Stateful<Div> {
-        let g = theme.repoglance;
-        let conflict = repo.sync_state == RepoSyncState::Conflict
-            || repo
-                .uncommitted_files
-                .iter()
-                .any(|file| file.status == FileChangeStatus::Conflicted);
-        let (icon, color, title) = if conflict {
-            ("alert-triangle", g.ci_fail, "Merge conflicts")
-        } else if let Some(op) = op {
-            ("clock", g.ci_run, op.in_progress_label())
-        } else if !repo.uncommitted_files.is_empty() {
-            ("alert-circle", g.ci_run, "Uncommitted changes")
-        } else if repo.behind_count > 0 && repo.ahead_count > 0 {
-            ("cloud-x", g.diverged.fg, "Diverged from remote")
-        } else if repo.behind_count > 0 {
-            ("cloud-down", g.behind.fg, "Behind remote")
-        } else if repo.ahead_count > 0 {
-            ("cloud-up", g.ahead.fg, "Ahead of remote")
-        } else if !repo.has_upstream {
-            ("cloud-x", g.ci_none, "No upstream")
-        } else {
-            ("circle-check", g.ci_pass, "Up to date")
-        };
-
-        div()
-            .id(SharedString::from(format!("repo-tile-status-{}", repo.id)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .w(px(TILE_STATUS_SIZE))
-            .h(px(TILE_STATUS_SIZE))
-            .pt(px(1.0))
-            .tooltip(label_tooltip(theme, title))
-            .child(glyph(icon, TILE_STATUS_SIZE, color))
-    }
-
+    /// The compact top-right sync pill: state word plus the pull/push actions
+    /// that actually apply. It sits in the tile header beside the identity.
     fn render_sync_strip(
         &self,
         theme: Theme,
@@ -877,15 +851,15 @@ impl VantageApp {
                     .id(SharedString::from(pull_id))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .h(px(ACTION_HEIGHT))
-                    .pl(px(9.0))
-                    .pr(px(11.0))
-                    .rounded(px(ACTION_RADIUS))
+                    .gap(px(4.0))
+                    .h(px(SYNC_ACTION_HEIGHT))
+                    .pl(px(6.0))
+                    .pr(px(7.0))
+                    .rounded(px(6.0))
                     .bg(g.behind.fg)
                     .fg(g.on_accent)
                     .font_family(REPOGLANCE_FONT_SANS)
-                    .text_size(px(13.5))
+                    .text_size(px(12.0))
                     .font_weight(W_SEMIBOLD)
                     .cursor_pointer()
                     .tooltip(label_tooltip(theme, "Pull from remote"))
@@ -900,12 +874,12 @@ impl VantageApp {
                         spinner_at(
                             format!("repo-tile-pull-{}", repo.id),
                             "refresh-cw",
-                            15.0,
+                            13.0,
                             g.on_accent,
                         )
                         .into_any_element()
                     } else {
-                        glyph("arrow-down", 15.0, g.on_accent).into_any_element()
+                        glyph("arrow-down", 13.0, g.on_accent).into_any_element()
                     })
                     .child(behind.to_string()),
             );
@@ -916,15 +890,15 @@ impl VantageApp {
                     .id(SharedString::from(push_id))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .h(px(ACTION_HEIGHT))
-                    .pl(px(9.0))
-                    .pr(px(11.0))
-                    .rounded(px(ACTION_RADIUS))
+                    .gap(px(4.0))
+                    .h(px(SYNC_ACTION_HEIGHT))
+                    .pl(px(6.0))
+                    .pr(px(7.0))
+                    .rounded(px(6.0))
                     .bg(g.ahead.fg)
                     .fg(g.on_accent)
                     .font_family(REPOGLANCE_FONT_SANS)
-                    .text_size(px(13.5))
+                    .text_size(px(12.0))
                     .font_weight(W_SEMIBOLD)
                     .cursor_pointer()
                     .tooltip(label_tooltip(theme, "Push to remote"))
@@ -939,26 +913,26 @@ impl VantageApp {
                         spinner_at(
                             format!("repo-tile-push-{}", repo.id),
                             "refresh-cw",
-                            15.0,
+                            13.0,
                             g.on_accent,
                         )
                         .into_any_element()
                     } else {
-                        glyph("arrow-up", 15.0, g.on_accent).into_any_element()
+                        glyph("arrow-up", 13.0, g.on_accent).into_any_element()
                     })
                     .child(ahead.to_string()),
             );
         }
 
+        let has_actions = behind > 0 || ahead > 0;
         div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .min_h(px(SYNC_STRIP_MIN_HEIGHT))
-            .pl(px(12.0))
-            .pr(px(8.0))
-            .py(px(6.0))
+            .gap(px(6.0))
+            .h(px(SYNC_STRIP_HEIGHT))
+            .flex_shrink_0()
+            .pl(px(8.0))
+            .pr(px(if has_actions { 4.0 } else { 8.0 }))
             .rounded(px(SYNC_STRIP_RADIUS))
             .bg(pair.bg)
             .fg(pair.fg)
@@ -966,16 +940,16 @@ impl VantageApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(5.0))
                     .min_w(px(0.0))
-                    .child(glyph(icon, 20.0, pair.fg))
+                    .child(glyph(icon, 16.0, pair.fg))
                     .child(
-                        sans(13.5, W_SEMIBOLD, pair.fg)
+                        sans(12.5, W_SEMIBOLD, pair.fg)
                             .whitespace_nowrap()
                             .child(word),
                     ),
             )
-            .child(actions)
+            .when(has_actions, |pill| pill.child(actions))
     }
 
     fn render_signal_row(
@@ -1237,6 +1211,59 @@ impl VantageApp {
             spread_radius: px(0.0),
         };
 
+        let duration = Duration::from_millis(DRAWER_ANIM_MS);
+
+        let scrim = div()
+            .id("repo-drawer-scrim")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .bg(g.scrim)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| {
+                    this.close_repo_drawer(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .with_animation(
+                "repo-drawer-scrim-anim",
+                Animation::new(duration).with_easing(ease_out_quint()),
+                |scrim, delta| {
+                    let delta = if cfg!(test) { 1.0 } else { delta };
+                    scrim.opacity(delta)
+                },
+            );
+
+        let drawer = div()
+            .id("repo-drawer")
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .bg(g.win)
+            .border_l_1()
+            .border_color(g.line)
+            .rounded_l(px(12.0))
+            .shadow(vec![shadow])
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+            )
+            .child(content)
+            .with_animation(
+                "repo-drawer-anim",
+                Animation::new(duration).with_easing(ease_out_quint()),
+                move |drawer, delta| {
+                    let delta = if cfg!(test) { 1.0 } else { delta };
+                    drawer.right(px(-(1.0 - delta) * width))
+                },
+            );
+
         Some(
             div()
                 .debug_selector(|| "repo-drawer-overlay".to_string())
@@ -1244,44 +1271,8 @@ impl VantageApp {
                 .top(px(0.0))
                 .left(px(0.0))
                 .size_full()
-                .child(
-                    div()
-                        .id("repo-drawer-scrim")
-                        .absolute()
-                        .top(px(0.0))
-                        .left(px(0.0))
-                        .size_full()
-                        .bg(g.scrim)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _e, _w, cx| {
-                                this.close_repo_drawer(cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("repo-drawer")
-                        .absolute()
-                        .top(px(0.0))
-                        .right(px(0.0))
-                        .bottom(px(0.0))
-                        .w(px(width))
-                        .flex()
-                        .flex_col()
-                        .bg(g.win)
-                        .border_l_1()
-                        .border_color(g.line)
-                        .rounded_l(px(12.0))
-                        .shadow(vec![shadow])
-                        .overflow_hidden()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
-                        )
-                        .child(content),
-                )
+                .child(scrim)
+                .child(drawer)
                 .into_any_element(),
         )
     }
@@ -1426,11 +1417,11 @@ fn overview_row_height(window_height: f32, visible_count: usize, cols: u16) -> O
 /// GPUI measures nested truncated text at a width of zero first and caches
 /// that ellipsized layout, shortening the text runs to the ellipsis for good,
 /// so the name is fitted before it reaches the layout, like the old
-/// repository row did. The width is the tile's content box minus the status
-/// slot and the header gap.
+/// repository row did. The width is the tile's content box minus the top-right
+/// sync pill and the header gap.
 fn tile_name(cx: &gpui::App, name: &str, tile_width: f32) -> SharedString {
     let available =
-        (tile_width - 2.0 * TILE_PADDING - 2.0 * TILE_BORDER - TILE_HEADER_GAP - TILE_STATUS_SIZE)
+        (tile_width - 2.0 * TILE_PADDING - 2.0 * TILE_BORDER - TILE_HEADER_GAP - TILE_SYNC_SLOT)
             .max(0.0);
     crate::text::ellipsize(
         cx,

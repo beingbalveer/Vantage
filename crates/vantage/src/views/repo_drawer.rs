@@ -2,9 +2,10 @@
 //!
 //! This is the right-hand panel from the RepoGlance Overview design
 //! (`screens/repoglance-v2/RepoglanceV2.html`): a floating card opened by a
-//! tile click, with the repository header, sync banner, unpushed and recent
-//! commits, local changes and the commit composer, the last commit and a
-//! footer of repository actions.
+//! tile click, with the repository header and a footer of repository actions.
+//! The body puts local changes (file rows and commit composer) first when the
+//! working tree is dirty, then the sync banner, then unpushed commits and
+//! recent commits. Without local changes the sync banner leads.
 //!
 //! The drawer shell (scrim and placement) is drawn by the dashboard; this
 //! only fills it. Every row is real git data: the design's pull request,
@@ -49,33 +50,10 @@ impl VantageApp {
             .gap(px(20.0))
             .px(px(20.0))
             .pt(px(16.0))
-            .pb(px(24.0))
-            .child(self.drawer_sync_banner(&repo, t, cx));
+            .pb(px(24.0));
 
-        // The log splits into commits no remote has yet and everything else.
-        // The per-row check is the source of truth: history can interleave a
-        // pushed commit between two local ones.
-        let (unpushed, pushed): (Vec<&CommitEntry>, Vec<&CommitEntry>) = repo
-            .recent_commits
-            .iter()
-            .partition(|commit| repo.commit_is_local_only(commit));
-
-        if !unpushed.is_empty() {
-            let mut section = drawer_section(t, "NOT YET PUSHED".to_string());
-            for commit in unpushed {
-                section = section.child(drawer_commit_row(t, "arrow-up", t.ahead.fg, commit));
-            }
-            body = body.child(section);
-        }
-
-        if !pushed.is_empty() {
-            let mut section = drawer_section(t, "RECENT COMMITS".to_string());
-            for commit in pushed {
-                section = section.child(drawer_commit_row(t, "git-commit", t.muted, commit));
-            }
-            body = body.child(section);
-        }
-
+        // Local changes lead the drawer when the working tree is dirty, so the
+        // composer stays visible without scrolling past history.
         if !repo.uncommitted_files.is_empty() {
             let count = repo.uncommitted_files.len();
             let mut section = drawer_section(t, format!("LOCAL CHANGES · {count}"));
@@ -86,7 +64,39 @@ impl VantageApp {
             body = body.child(section);
         }
 
-        body = body.child(drawer_last_commit(&repo, t));
+        body = body.child(self.drawer_sync_banner(&repo, t, cx));
+
+        // The log splits into commits no remote has yet and everything else.
+        // The per-row check is the source of truth: history can interleave a
+        // pushed commit between two local ones.
+        let (unpushed, pushed): (Vec<&CommitEntry>, Vec<&CommitEntry>) = repo
+            .recent_commits
+            .iter()
+            .partition(|commit| repo.commit_is_local_only(commit));
+
+        if !unpushed.is_empty() {
+            let section = drawer_section(t, format!("NOT YET PUSHED · {}", unpushed.len())).child(
+                drawer_commit_list(
+                    t,
+                    unpushed
+                        .into_iter()
+                        .map(|commit| drawer_commit_row(t, "arrow-up", t.ahead.fg, commit)),
+                ),
+            );
+            body = body.child(section);
+        }
+
+        if !pushed.is_empty() {
+            let section = drawer_section(t, format!("RECENT COMMITS · {}", pushed.len())).child(
+                drawer_commit_list(
+                    t,
+                    pushed
+                        .into_iter()
+                        .map(|commit| drawer_commit_row(t, "git-commit", t.muted, commit)),
+                ),
+            );
+            body = body.child(section);
+        }
 
         div()
             .debug_selector(|| "repo-drawer".to_string())
@@ -684,45 +694,104 @@ fn drawer_section(t: RepoglanceTokens, title: String) -> Div {
     )
 }
 
+/// Stack commit rows in one bordered card with a thin divider between rows.
+fn drawer_commit_list(t: RepoglanceTokens, rows: impl Iterator<Item = Div>) -> Div {
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(t.line)
+        .bg(t.tile)
+        .overflow_hidden();
+    for (index, row) in rows.enumerate() {
+        if index > 0 {
+            list = list.child(div().h(px(1.0)).flex_shrink_0().bg(t.line));
+        }
+        list = list.child(row);
+    }
+    list
+}
+
 fn drawer_commit_row(
     t: RepoglanceTokens,
     icon_name: &'static str,
     icon_color: Rgba,
     commit: &CommitEntry,
 ) -> Div {
+    let author = commit.author.trim().to_string();
+
     div()
         .flex()
-        .items_center()
+        .items_start()
         .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
         .hover(move |s| s.bg(t.hover))
-        .child(icon(icon_name, 14.0, icon_color))
         .child(
             div()
+                .flex_shrink_0()
+                .mt(px(1.0))
+                .child(icon(icon_name, 14.0, icon_color)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_w(px(0.0))
-                .text_size(px(13.0))
-                .truncate()
-                .child(commit.message.clone()),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .font_family(REPOGLANCE_FONT_MONO)
-                .text_size(px(11.0))
-                .text_color(t.muted)
-                .child(commit.sha.clone()),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(32.0))
-                .text_right()
-                .text_size(px(12.0))
-                .text_color(t.muted)
-                .child(commit.relative_time.clone()),
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(13.0))
+                                .font_weight(W_SEMIBOLD)
+                                .text_color(t.text)
+                                .truncate()
+                                .child(commit.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .text_color(t.muted)
+                                .child(commit.relative_time.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .text_color(t.muted)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(REPOGLANCE_FONT_MONO)
+                                .text_size(px(11.0))
+                                .child(commit.sha.clone()),
+                        )
+                        .when(!author.is_empty(), |line| {
+                            line.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(3.0))
+                                    .h(px(3.0))
+                                    .rounded_full()
+                                    .bg(t.text_muted),
+                            )
+                            .child(div().min_w(px(0.0)).truncate().child(author.clone()))
+                        }),
+                ),
         )
 }
 
@@ -849,48 +918,6 @@ fn drawer_chip(
         .hover(move |s| s.bg(t.hover))
         .child(leading)
         .child(label)
-}
-
-fn drawer_last_commit(repo: &Repository, t: RepoglanceTokens) -> Div {
-    let (text, meta) = match repo.recent_commits.first() {
-        Some(commit) => (commit.message.clone(), commit.relative_time.clone()),
-        None => (repo.last_activity_label.clone(), String::new()),
-    };
-    let text = if text.trim().is_empty() {
-        "No commits yet".to_string()
-    } else {
-        text
-    };
-
-    let row = div()
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
-        .hover(move |s| s.bg(t.hover))
-        .child(icon("git-commit", 14.0, t.muted))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(13.0))
-                .truncate()
-                .child(text),
-        );
-
-    drawer_section(t, "LAST COMMIT".to_string()).child(if meta.is_empty() {
-        row
-    } else {
-        row.child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(12.0))
-                .text_color(t.muted)
-                .child(meta),
-        )
-    })
 }
 
 #[cfg(test)]
