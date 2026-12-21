@@ -11315,4 +11315,76 @@ mod tests {
             "the commit the tag points at shows a tag chip"
         );
     }
+
+    #[gpui::test]
+    fn tags_header_offers_create_at_head(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Branches;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        let bounds = window
+            .debug_bounds("workbench-tag-new")
+            .expect("the Tags header offers a create action");
+        window.simulate_click(bounds.center(), Modifiers::none());
+        draw(window);
+
+        assert_eq!(
+            window.update(|_window, cx| {
+                app.read(cx)
+                    .tag_prompt
+                    .as_ref()
+                    .map(|prompt| prompt.kind.clone())
+            }),
+            Some(TagPromptKind::Create { target: None }),
+            "the header action tags HEAD"
+        );
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_tag_prompt(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Branches;
+                app.start_tag_prompt("repo-1", TagPromptKind::Create { target: None }, cx);
+            });
+        });
+        draw(window);
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).tag_prompt.is_none()),
+            "Escape in the name field cancels the create prompt"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_tag_prompt(
+                    "repo-1",
+                    TagPromptKind::Delete {
+                        name: "v1.0".to_string(),
+                    },
+                    cx,
+                );
+            });
+        });
+        draw(window);
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).tag_prompt.is_none()),
+            "Escape on the delete card cancels it too"
+        );
+    }
 }
