@@ -252,6 +252,22 @@ impl Repository {
             .count()
     }
 
+    /// Whether the tip commit can be undone safely: HEAD is on a branch, there
+    /// is a parent to reset to, and the commit has not reached a remote.
+    ///
+    /// A repository with no remote has nothing published, so its tip is
+    /// undoable. The engine re-checks the pushed state under the repository
+    /// lock; this is only the menu's gate.
+    pub fn can_undo_tip(&self) -> bool {
+        if self.is_detached || self.recent_commits.len() < 2 {
+            return false;
+        }
+        let Some(tip) = self.recent_commits.first() else {
+            return false;
+        };
+        !self.has_remote || self.commit_is_local_only(tip)
+    }
+
     /// Why `Push`/`Publish` cannot run, beyond the busy and remote checks.
     ///
     /// A detached HEAD has no branch to send, and `git push -u origin HEAD`
@@ -430,6 +446,44 @@ mod tests {
         assert!(!repo.commit_is_local_only(&repo.recent_commits[0]));
         assert!(!repo.commit_is_local_only(&repo.recent_commits[1]));
         assert_eq!(repo.local_only_prefix_len(), 0);
+    }
+
+    fn repo_with_history(has_remote: bool) -> Repository {
+        let mut repo = repo(has_remote, has_remote);
+        repo.recent_commits = vec![
+            commit("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            commit("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ];
+        repo
+    }
+
+    #[test]
+    fn a_repository_without_a_remote_can_undo_its_tip() {
+        assert!(repo_with_history(false).can_undo_tip());
+    }
+
+    #[test]
+    fn an_unpushed_tip_can_be_undone() {
+        let mut repo = repo_with_history(true);
+        repo.local_only_commits
+            .insert(repo.recent_commits[0].full_sha.clone());
+        assert!(repo.can_undo_tip());
+    }
+
+    #[test]
+    fn a_pushed_tip_cannot_be_undone() {
+        assert!(!repo_with_history(true).can_undo_tip());
+    }
+
+    #[test]
+    fn a_detached_head_or_single_commit_cannot_be_undone() {
+        let mut detached = repo_with_history(false);
+        detached.is_detached = true;
+        assert!(!detached.can_undo_tip(), "detached HEAD has no branch tip");
+
+        let mut single = repo_with_history(false);
+        single.recent_commits.truncate(1);
+        assert!(!single.can_undo_tip(), "the root commit has no parent");
     }
 
     #[test]

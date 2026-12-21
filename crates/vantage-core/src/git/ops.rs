@@ -1071,6 +1071,24 @@ pub fn undo_success_message(short: &str, subject: &str) -> String {
     )
 }
 
+/// Check out `sha` directly, leaving HEAD detached at that commit.
+///
+/// A merge/rebase/cherry-pick/revert in progress is refused first: checking
+/// out mid-operation would strand its state. Dirty-tree handling is git's own
+/// (`"leave"`): changes are carried across when git can, and when they would
+/// be overwritten git's message is surfaced as [`AppError::Dirty`] without
+/// discarding anything.
+pub async fn checkout_commit(
+    runner: &GitRunner,
+    repo_path: &Path,
+    sha: &str,
+) -> Result<(), AppError> {
+    ensure_no_operation_in_progress(runner, repo_path).await?;
+    crate::git::refs::checkout_target(runner, repo_path, sha, Some("leave"), None, false)
+        .await
+        .map(|_| ())
+}
+
 /// `reset --soft HEAD~1`: move the branch back one commit while keeping the
 /// undone changes in the index and working tree, so nothing is lost and the
 /// commit can be re-created. A backup ref of the removed commit is saved first.
@@ -1097,6 +1115,19 @@ pub async fn undo_last_commit(
     if !parent_out.success() {
         return Err(AppError::other(
             "Cannot undo the initial commit — there is no earlier commit to reset to.",
+        ));
+    }
+
+    // Undoing a published commit rewrites history every clone already has.
+    // Refuse it here, inside the lock, so no caller can bypass the check.
+    if check_pushed(runner, repo_path, &old_head)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(AppError::new(
+            "Pushed",
+            "This commit is already on the remote. Undoing it would rewrite published \
+             history - revert it instead.",
         ));
     }
 
@@ -4087,6 +4118,231 @@ mod tests {
         let root_err = undo_last_commit(&runner, &repo.path).await;
         assert!(root_err.is_err(), "must refuse to undo the initial commit");
         assert!(root_err.unwrap_err().message.contains("initial commit"));
+    }
+
+    #[tokio::test]
+    async fn test_checkout_commit_detaches_and_returns_to_branch() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "c1"], 10)
+            .await
+            .unwrap();
+        let c1 = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        fs::write(&f, "v2\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "c2"], 10)
+            .await
+            .unwrap();
+        let branch = runner
+            .run_read(&repo.path, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        checkout_commit(&runner, &repo.path, &c1)
+            .await
+            .expect("checking out a historical commit should detach");
+
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(head, c1);
+        assert_eq!(
+            fs::read_to_string(&f).unwrap(),
+            "v1\n",
+            "the old contents are checked out"
+        );
+        let symbolic = runner
+            .run_read(&repo.path, &["symbolic-ref", "-q", "HEAD"])
+            .await
+            .unwrap();
+        assert!(!symbolic.success(), "HEAD must be detached at the commit");
+
+        crate::git::refs::checkout_branch(&runner, &repo.path, &branch)
+            .await
+            .expect("returning to the branch should work");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v2\n");
+    }
+
+    #[tokio::test]
+    async fn test_checkout_commit_refuses_to_overwrite_dirty_files() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "c1"], 10)
+            .await
+            .unwrap();
+        let c1 = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        fs::write(&f, "v2\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "c2"], 10)
+            .await
+            .unwrap();
+        let c2 = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        fs::write(&f, "uncommitted\n").unwrap();
+        let err = checkout_commit(&runner, &repo.path, &c1)
+            .await
+            .expect_err("git refuses a checkout that would overwrite local changes");
+        assert_eq!(err.code, "Dirty");
+
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(head, c2, "a refused checkout leaves HEAD alone");
+        assert_eq!(
+            fs::read_to_string(&f).unwrap(),
+            "uncommitted\n",
+            "the local change is never discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_checkout_commit_refuses_mid_merge() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "c1"], 10)
+            .await
+            .unwrap();
+        let c1 = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        fs::write(git_dir.join("MERGE_HEAD"), "abc\n").unwrap();
+
+        let err = checkout_commit(&runner, &repo.path, &c1)
+            .await
+            .expect_err("checkout must refuse while a merge is in progress");
+        assert_eq!(err.code, "Conflict");
+        assert!(err.message.contains("merge"));
+    }
+
+    #[tokio::test]
+    async fn test_undo_refuses_a_pushed_tip() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "c1"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "v2\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "c2"], 10)
+            .await
+            .unwrap();
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        let bare = std::env::temp_dir().join(format!("vantage_bare_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&bare).unwrap();
+        runner
+            .run_write(&bare, &["init", "--bare"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(
+                &repo.path,
+                &["remote", "add", "origin", &bare.to_string_lossy()],
+                10,
+            )
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["push", "-u", "origin", "HEAD"], 10)
+            .await
+            .unwrap();
+
+        assert!(
+            check_pushed(&runner, &repo.path, &head).await.unwrap(),
+            "the pushed tip is on the remote"
+        );
+
+        let err = undo_last_commit(&runner, &repo.path)
+            .await
+            .expect_err("a published commit must not be undone");
+        assert_eq!(err.code, "Pushed");
+        assert!(err.message.contains("already on the remote"), "{err}");
+
+        let still = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(still, head, "the refused undo leaves HEAD where it was");
+
+        let _ = fs::remove_dir_all(&bare);
     }
 
     #[tokio::test]

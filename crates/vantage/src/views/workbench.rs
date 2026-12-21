@@ -106,6 +106,9 @@ impl VantageApp {
             .overflow_hidden()
             .bg(t.win)
             .child(self.render_workbench_toolbar(&repo, tab, compact, toolbar_left_pad, cx))
+            .when_some(self.render_detached_banner(&repo, cx), |this, banner| {
+                this.child(banner)
+            })
             .child(
                 div()
                     .flex()
@@ -1884,17 +1887,8 @@ impl VantageApp {
         for (index, commit) in commits.iter().enumerate() {
             let short_sha: String = commit.sha.chars().take(7).collect();
             let menu_repo = repo.id.clone();
-            let menu_short = commit.sha.clone();
-            let menu_subject = commit.message.clone();
-            let menu_body = commit.body.clone();
+            let menu_commit = (*commit).clone();
             let is_local = repo.commit_is_local_only(commit);
-            // Amend only ever targets HEAD: the newest commit overall, which
-            // is not necessarily the first row of this group.
-            let is_tip = is_local
-                && repo
-                    .recent_commits
-                    .first()
-                    .is_some_and(|first| first.full_sha == commit.full_sha);
             let avatar = crate::ui::avatar(
                 &theme,
                 &commit.author,
@@ -1922,10 +1916,7 @@ impl VantageApp {
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
                         this.open_commit_menu(
                             &menu_repo,
-                            &menu_short,
-                            &menu_subject,
-                            &menu_body,
-                            is_tip,
+                            &menu_commit,
                             f32::from(event.position.x),
                             f32::from(event.position.y),
                             cx,

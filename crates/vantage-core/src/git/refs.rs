@@ -398,6 +398,27 @@ pub async fn is_commit_on_remote(
     Ok(false)
 }
 
+/// Whether `rev` still resolves to a commit in this repository.
+///
+/// Commit actions capture a SHA when their menu opens; history can be
+/// rewritten before the user confirms, so the SHA is re-checked before it is
+/// used as a start point or checkout target.
+pub async fn commit_exists(
+    runner: &GitRunner,
+    repo_path: &Path,
+    rev: &str,
+) -> Result<bool, AppError> {
+    let rev = rev.trim();
+    if rev.is_empty() {
+        return Ok(false);
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let out = runner
+        .run_read(repo_path, &["rev-parse", "--verify", "--quiet", &spec])
+        .await?;
+    Ok(out.success() && !out.stdout_string().trim().is_empty())
+}
+
 // ---------------- Branch create / rename / delete ----------------
 
 /// Validate a branch name using git's own refname rules
@@ -1158,6 +1179,64 @@ mod tests {
             "git's own error should surface: {}",
             err.message
         );
+    }
+
+    #[tokio::test]
+    async fn commit_exists_resolves_commits_only() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let first = repo.commit(&runner, "a.txt", "one\n", "first").await;
+        let head = repo.commit(&runner, "a.txt", "two\n", "second").await;
+
+        assert!(commit_exists(&runner, &repo.path, &first).await.unwrap());
+        assert!(commit_exists(&runner, &repo.path, "HEAD").await.unwrap());
+        let short: String = head.chars().take(7).collect();
+        assert!(
+            commit_exists(&runner, &repo.path, &short).await.unwrap(),
+            "an abbreviated SHA resolves like git does"
+        );
+        assert!(
+            !commit_exists(
+                &runner,
+                &repo.path,
+                "0123456789abcdef0123456789abcdef01234567"
+            )
+            .await
+            .unwrap(),
+            "a SHA that is not in this repository must not resolve"
+        );
+        assert!(!commit_exists(&runner, &repo.path, "no-such-ref")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn create_branch_checks_out_the_requested_start_point() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let first = repo.commit(&runner, "a.txt", "one\n", "first").await;
+        repo.commit(&runner, "a.txt", "two\n", "second").await;
+
+        create_branch(&runner, &repo.path, "from-first", Some(&first), true)
+            .await
+            .expect("a branch from an older commit is created and checked out");
+
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(head, first);
+        let branch = runner
+            .run_read(&repo.path, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(branch, "from-first");
     }
 
     #[tokio::test]

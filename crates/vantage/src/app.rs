@@ -2,7 +2,7 @@
 //! Tailwind classes: 256px sidebar, 56px top bar, 1440px content cap,
 //! 576px inspector, 448px modal.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use crate::theme::{
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use vantage_core::persist::StateBackup;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InspectorTab {
     Changes,
     Commits,
@@ -50,6 +50,7 @@ pub enum RepoOp {
     Stash,
     Revert,
     Merge,
+    Checkout,
 }
 
 impl RepoOp {
@@ -68,6 +69,7 @@ impl RepoOp {
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
             Self::Undo => "Undoing…",
+            Self::Checkout => "Checking out…",
         }
     }
 }
@@ -1020,6 +1022,10 @@ pub struct VantageApp {
     /// Repositories with a fetch/pull/push still running, and which one. Rows
     /// and the detail pane turn the running action into a spinner from this.
     pub busy_repos: std::collections::HashMap<String, RepoOp>,
+    /// Repository id → branch to return to after a detached checkout. Session
+    /// only: a restart keeps the detached HEAD but forgets the branch it came
+    /// from, and the banner then offers the branch list instead.
+    pub detached_from: HashMap<String, String>,
     /// Right-click menu, at the pointer.
     pub context_menu: Option<ContextMenu>,
     commit_body_focus: FocusHandle,
@@ -1249,6 +1255,7 @@ impl VantageApp {
             assignments,
             is_scanning: false,
             busy_repos: std::collections::HashMap::new(),
+            detached_from: HashMap::new(),
             last_commit: None,
             context_menu: None,
             commit_body_focus: cx.focus_handle(),
@@ -3012,13 +3019,19 @@ impl VantageApp {
         let branch = branch_name.to_string();
         let checkout_branch = branch.clone();
         cx.spawn(async move |this, cx| {
+            let task_id = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.checkout(&id, &checkout_branch) })
+                .spawn(async move { backend.checkout(&task_id, &checkout_branch) })
                 .await;
             this.update(cx, |app, cx| {
                 match result {
-                    Ok(()) => app.show_toast(format!("Checked out {branch}"), cx),
+                    Ok(()) => {
+                        // The branch that detach started from is no longer the
+                        // way back once the user checked something else out.
+                        app.detached_from.remove(&id);
+                        app.show_toast(format!("Checked out {branch}"), cx)
+                    }
                     Err(error) => {
                         app.show_error_toast(format!("Checkout failed for {name}: {error}"), cx)
                     }
@@ -3280,24 +3293,33 @@ impl VantageApp {
     }
 
     /// Open the context menu for a commit at the pointer.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// The amend and undo gates are computed from the live repository row, so
+    /// the menu can never offer an action the model knows is unsafe.
     pub fn open_commit_menu(
         &mut self,
         repo_id: &str,
-        short: &str,
-        subject: &str,
-        body: &str,
-        is_tip: bool,
+        commit: &crate::model::CommitEntry,
         x: f32,
         y: f32,
         cx: &mut Context<Self>,
     ) {
+        let repo = self.repos.iter().find(|repo| repo.id == repo_id);
+        let is_tip = repo
+            .and_then(|repo| repo.recent_commits.first())
+            .is_some_and(|first| first.full_sha == commit.full_sha);
+        // Amend rewrites HEAD, so it is offered only for the tip and only when
+        // that tip has not reached a remote.
+        let can_amend = is_tip && repo.is_some_and(|repo| repo.commit_is_local_only(commit));
+        let can_undo = is_tip && repo.is_some_and(Repository::can_undo_tip);
         self.context_menu = Some(ContextMenu::Commit {
             repo_id: repo_id.to_string(),
-            short: short.to_string(),
-            subject: subject.to_string(),
-            body: body.to_string(),
-            is_tip,
+            sha: commit.full_sha.clone(),
+            short: commit.sha.clone(),
+            subject: commit.message.clone(),
+            body: commit.body.clone(),
+            can_amend,
+            can_undo,
             x,
             y,
         });
@@ -3399,6 +3421,23 @@ impl VantageApp {
                 } else {
                     self.close_file_menu(cx);
                 }
+            }
+            ContextAction::CheckoutCommit { repo_id, sha } => {
+                self.ask_checkout_commit(repo_id, sha, cx);
+            }
+            ContextAction::CreateBranchFromCommit { repo_id, sha } => {
+                let short: String = sha.chars().take(7).collect();
+                self.start_branch_prompt(
+                    repo_id,
+                    BranchPromptKind::CreateFromCommit {
+                        sha: sha.clone(),
+                        short,
+                    },
+                    cx,
+                );
+            }
+            ContextAction::UndoCommit { repo_id } => {
+                self.ask_undo_commit(repo_id, cx);
             }
             ContextAction::RevertCommit { repo_id, sha } => {
                 self.revert_commit(repo_id, sha, cx);
@@ -3693,6 +3732,64 @@ impl VantageApp {
                     move |backend, id| backend.reset_to(id, &sha),
                 );
             }
+            ConfirmAction::CheckoutCommit { repo_id, sha } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let short: String = sha.chars().take(7).collect();
+                // Remember where to return, unless HEAD is already detached:
+                // then the existing target (if any) is still the useful one.
+                let return_to = (!repo.is_detached).then(|| repo.current_branch.clone());
+                let id = repo_id.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Checkout,
+                    RepoOpReport::new(
+                        format!("Checked out {short}"),
+                        format!("Could not check out {short}"),
+                    )
+                    .on_success(move |app, ()| {
+                        if let Some(branch) = return_to {
+                            app.detached_from.insert(id, branch);
+                        }
+                    }),
+                    move |backend, id| backend.checkout_commit(id, &sha),
+                );
+            }
+            ConfirmAction::UndoCommit { repo_id, sha } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                // The row was captured when the menu opened; refuse if HEAD has
+                // moved since, instead of undoing a different commit.
+                let tip = repo
+                    .recent_commits
+                    .first()
+                    .map(|commit| commit.full_sha.clone());
+                if tip.as_deref() != Some(sha.as_str()) {
+                    self.show_toast(
+                        "The branch tip moved since this menu opened. Nothing was undone.",
+                        cx,
+                    );
+                    return;
+                }
+                let short: String = sha.chars().take(7).collect();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Undo,
+                    RepoOpReport::new(
+                        format!("Undid {short} — its changes are back in Changes"),
+                        "Could not undo the commit".to_string(),
+                    )
+                    .on_success(|app, ()| {
+                        app.last_commit = None;
+                        app.inspector_tab = InspectorTab::Changes;
+                    }),
+                    move |backend, id| backend.undo_commit(id),
+                );
+            }
             ConfirmAction::ForgetRepository { repo_id } => {
                 let Some(backend) = self.backend.clone() else {
                     return;
@@ -3912,6 +4009,153 @@ impl VantageApp {
             },
         });
         cx.notify();
+    }
+
+    /// Ask before detaching HEAD at a historical commit.
+    pub fn ask_checkout_commit(&mut self, repo_id: &str, sha: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if !self.repos.iter().any(|repo| repo.id == repo_id) {
+            return;
+        }
+        let short: String = sha.chars().take(7).collect();
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Check out {short}?"),
+            body: "HEAD detaches at this commit: you leave the branch, and new commits would \
+                   not belong to one. Uncommitted changes are carried along when git can; if \
+                   they would be overwritten, git refuses and nothing is discarded. A banner \
+                   returns you to your branch."
+                .to_string(),
+            label: "Check out",
+            action: ConfirmAction::CheckoutCommit {
+                repo_id: repo_id.to_string(),
+                sha: sha.to_string(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Ask before soft-resetting the tip commit away.
+    pub fn ask_undo_commit(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let Some(tip) = repo.recent_commits.first().cloned() else {
+            return;
+        };
+        if !repo.can_undo_tip() {
+            self.show_toast(
+                "This commit cannot be undone: it is already pushed, HEAD is detached, or it has no parent.",
+                cx,
+            );
+            return;
+        }
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Undo commit {}?", tip.sha),
+            body: "The tip commit is removed and its changes return to the working tree, staged \
+                   and ready to re-commit. A backup ref keeps it recoverable. Only commits that \
+                   were never pushed can be undone."
+                .to_string(),
+            label: "Undo",
+            action: ConfirmAction::UndoCommit {
+                repo_id: repo_id.to_string(),
+                sha: tip.full_sha.clone(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Banner above the commit list while HEAD is detached: the commit it sits
+    /// on, and the way back to the branch the checkout started from. Without a
+    /// remembered branch (a detach from a previous session, say) it offers the
+    /// branch list instead.
+    pub fn render_detached_banner(
+        &self,
+        repo: &Repository,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !repo.is_detached {
+            return None;
+        }
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let short: String = repo
+            .head_sha
+            .as_deref()
+            .unwrap_or("HEAD")
+            .chars()
+            .take(7)
+            .collect();
+        let busy = self.repo_op(&repo.id).is_some();
+        let return_to = self.detached_from.get(&repo.id).cloned();
+
+        let action: gpui::AnyElement = if busy {
+            crate::ui::secondary_button(
+                &theme,
+                return_to
+                    .as_ref()
+                    .map(|branch| format!("Return to {branch}"))
+                    .unwrap_or_else(|| "Switch branch…".to_string()),
+                None,
+            )
+            .opacity(0.5)
+            .into_any_element()
+        } else if let Some(branch) = return_to {
+            let repo_id = repo.id.clone();
+            let label = format!("Return to {branch}");
+            crate::ui::secondary_button(&theme, label, None)
+                .id("detached-return")
+                .debug_selector(|| "detached-return".to_string())
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.switch_branch(&repo_id, &branch, cx);
+                }))
+                .into_any_element()
+        } else {
+            crate::ui::secondary_button(&theme, "Switch branch…", None)
+                .id("detached-switch")
+                .debug_selector(|| "detached-switch".to_string())
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.inspector_tab = InspectorTab::Branches;
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
+        Some(
+            div()
+                .debug_selector(|| "detached-banner".to_string())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .bg(t.ahead.bg)
+                .border_b_1()
+                .border_color(alpha(t.ahead.fg, 0.35))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w(px(0.0))
+                        .child(crate::ui::icon(
+                            "alert-triangle",
+                            crate::ui::IconSize::Xs,
+                            t.ahead.fg,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(W_MEDIUM)
+                                .text_color(t.ahead.fg)
+                                .truncate()
+                                .child(format!("Detached HEAD at {short}")),
+                        ),
+                )
+                .child(action),
+        )
     }
 
     /// Open the diff between the current branch and another one.
@@ -4422,6 +4666,7 @@ impl VantageApp {
         self.context_menu = None;
         match &kind {
             BranchPromptKind::Create { .. }
+            | BranchPromptKind::CreateFromCommit { .. }
             | BranchPromptKind::Delete { .. }
             | BranchPromptKind::ForceDelete { .. } => self.branch_field.clear(),
             BranchPromptKind::Rename { from } => self.branch_field.set(from.clone()),
@@ -4473,6 +4718,44 @@ impl VantageApp {
             return;
         }
 
+        // A branch from a commit: the SHA may have vanished while the prompt
+        // was open, so it is re-checked before the write.
+        if let BranchPromptKind::CreateFromCommit { sha, short } = &prompt.kind {
+            if typed.is_empty() {
+                self.show_toast("Type a branch name first", cx);
+                return;
+            }
+            let sha = sha.clone();
+            let short = short.clone();
+            let repo_id = prompt.repo_id.clone();
+            self.branch_prompt = None;
+            self.branch_field.clear();
+            self.restore_focus = true;
+            self.run_repo_op(
+                &repo,
+                cx,
+                RepoOp::Branch,
+                RepoOpReport::new(
+                    format!("Created {typed} at {short}"),
+                    format!("Could not create {typed}"),
+                )
+                // create_branch checks the new branch out, so the detached
+                // return target no longer applies.
+                .on_success(move |app, ()| {
+                    app.detached_from.remove(&repo_id);
+                }),
+                move |backend, id| {
+                    if !backend.commit_exists(id, &sha)? {
+                        return Err(anyhow::anyhow!(
+                            "Commit {short} no longer exists, so nothing was created."
+                        ));
+                    }
+                    backend.create_branch(id, &typed, &sha)
+                },
+            );
+            return;
+        }
+
         let (ok, fail, op): (String, String, BranchAction) = match &prompt.kind {
             BranchPromptKind::Create { base } => {
                 if typed.is_empty() {
@@ -4508,7 +4791,9 @@ impl VantageApp {
                     }),
                 )
             }
-            BranchPromptKind::Delete { .. } | BranchPromptKind::ForceDelete { .. } => return,
+            BranchPromptKind::Delete { .. }
+            | BranchPromptKind::ForceDelete { .. }
+            | BranchPromptKind::CreateFromCommit { .. } => return,
         };
 
         self.branch_prompt = None;
@@ -5062,7 +5347,11 @@ impl VantageApp {
         if !self.modal_focus.contains_focused(window, cx) {
             if matches!(
                 self.branch_prompt.as_ref().map(|prompt| &prompt.kind),
-                Some(BranchPromptKind::Create { .. } | BranchPromptKind::Rename { .. })
+                Some(
+                    BranchPromptKind::Create { .. }
+                        | BranchPromptKind::CreateFromCommit { .. }
+                        | BranchPromptKind::Rename { .. }
+                )
             ) {
                 window.focus(&self.branch_focus);
             } else {
@@ -5073,6 +5362,9 @@ impl VantageApp {
         let (title, action_label, destructive) = match &prompt.kind {
             BranchPromptKind::Create { base } => {
                 (format!("New branch from {base}"), "Create branch", false)
+            }
+            BranchPromptKind::CreateFromCommit { short, .. } => {
+                (format!("New branch from {short}"), "Create branch", false)
             }
             BranchPromptKind::Rename { from } => (format!("Rename {from}"), "Rename", false),
             BranchPromptKind::Delete { name } => (format!("Delete {name}?"), "Delete", true),
@@ -5306,6 +5598,7 @@ impl VantageApp {
                             op_kind,
                             RepoOp::Amend
                                 | RepoOp::Branch
+                                | RepoOp::Checkout
                                 | RepoOp::Commit
                                 | RepoOp::Merge
                                 | RepoOp::Pull
@@ -6165,7 +6458,11 @@ impl VantageApp {
                 FieldId::CommitMessage | FieldId::CommitBody => self.commit_bar_visible(),
                 FieldId::BranchName => matches!(
                     self.branch_prompt.as_ref().map(|prompt| &prompt.kind),
-                    Some(BranchPromptKind::Create { .. } | BranchPromptKind::Rename { .. })
+                    Some(
+                        BranchPromptKind::Create { .. }
+                            | BranchPromptKind::CreateFromCommit { .. }
+                            | BranchPromptKind::Rename { .. }
+                    )
                 ),
                 FieldId::CloneUrl | FieldId::CloneParent => self.is_clone_modal_open,
                 FieldId::NewRepoName | FieldId::NewRepoParent => self.is_new_repo_modal_open,
@@ -6899,6 +7196,8 @@ pub enum ConfirmAction {
     MergeBranch { repo_id: String, target: String },
     UpdateFromDefault { repo_id: String },
     ResetToCommit { repo_id: String, sha: String },
+    CheckoutCommit { repo_id: String, sha: String },
+    UndoCommit { repo_id: String, sha: String },
 }
 
 /// A commit opened in the detail view: its files, and which one is on screen.
@@ -7005,6 +7304,9 @@ pub struct BranchPrompt {
 pub enum BranchPromptKind {
     /// Create a branch from an existing one.
     Create { base: String },
+    /// Create a branch at a commit captured from the history list. The commit
+    /// is re-checked on submit because history can be rewritten meanwhile.
+    CreateFromCommit { sha: String, short: String },
     /// Rename the current branch.
     Rename { from: String },
     /// Delete a branch after a confirm.
@@ -7034,6 +7336,7 @@ fn validate_branch_prompt(
                 ))
             }
         }
+        BranchPromptKind::CreateFromCommit { .. } => Ok(()),
         BranchPromptKind::Rename { from } => match branches.iter().find(|b| b.name == *from) {
             None => Err(format!(
                 "Branch '{from}' no longer exists, so nothing was renamed."
@@ -7093,12 +7396,16 @@ pub enum ContextMenu {
     /// Actions for one commit.
     Commit {
         repo_id: String,
+        /// Full SHA the actions target; the row only displays `short`.
+        sha: String,
         short: String,
         subject: String,
         /// The original description, carried so amend does not delete it.
         body: String,
         /// The tip commit is the only one that can be amended.
-        is_tip: bool,
+        can_amend: bool,
+        /// The tip can be undone only while it has not been pushed.
+        can_undo: bool,
         x: f32,
         y: f32,
     },
@@ -7226,31 +7533,45 @@ impl ContextMenu {
             }
             Self::Commit {
                 repo_id,
-                short,
+                sha,
                 subject,
                 body,
-                is_tip,
+                can_amend,
+                can_undo,
                 ..
             } => {
-                // Only the tip commit can be rewritten, and only while it is
-                // still local.
-                let mut actions = vec![
-                    ContextAction::RevertCommit {
+                // Safest first: undo and amend only ever touch the tip, and
+                // only while it is still local; checkout and branch-from work
+                // on any commit; the history-rewriting rows come last.
+                let mut actions = Vec::new();
+                if *can_undo {
+                    actions.push(ContextAction::UndoCommit {
                         repo_id: repo_id.clone(),
-                        sha: short.clone(),
-                    },
-                    ContextAction::ResetBranchHere {
-                        repo_id: repo_id.clone(),
-                        sha: short.clone(),
-                    },
-                ];
-                if *is_tip {
+                    });
+                }
+                if *can_amend {
                     actions.push(ContextAction::AmendCommit {
                         repo_id: repo_id.clone(),
                         subject: subject.clone(),
                         body: body.clone(),
                     });
                 }
+                actions.push(ContextAction::CheckoutCommit {
+                    repo_id: repo_id.clone(),
+                    sha: sha.clone(),
+                });
+                actions.push(ContextAction::CreateBranchFromCommit {
+                    repo_id: repo_id.clone(),
+                    sha: sha.clone(),
+                });
+                actions.push(ContextAction::RevertCommit {
+                    repo_id: repo_id.clone(),
+                    sha: sha.clone(),
+                });
+                actions.push(ContextAction::ResetBranchHere {
+                    repo_id: repo_id.clone(),
+                    sha: sha.clone(),
+                });
                 actions
             }
         };
@@ -7342,6 +7663,17 @@ pub enum ContextAction {
         subject: String,
         body: String,
     },
+    CheckoutCommit {
+        repo_id: String,
+        sha: String,
+    },
+    CreateBranchFromCommit {
+        repo_id: String,
+        sha: String,
+    },
+    UndoCommit {
+        repo_id: String,
+    },
     RevertCommit {
         repo_id: String,
         sha: String,
@@ -7376,6 +7708,9 @@ impl ContextAction {
             Self::RenameCurrentBranch { .. } => "Rename current branch",
             Self::DeleteBranch { .. } => "Delete branch",
             Self::AmendCommit { .. } => "Amend commit",
+            Self::CheckoutCommit { .. } => "Checkout commit",
+            Self::CreateBranchFromCommit { .. } => "Create branch from commit",
+            Self::UndoCommit { .. } => "Undo last commit",
             Self::RevertCommit { .. } => "Revert commit",
             Self::ResetBranchHere { .. } => "Reset branch here",
         }
@@ -7415,6 +7750,9 @@ impl ContextAction {
             | Self::RenameCurrentBranch { repo_id, .. }
             | Self::DeleteBranch { repo_id, .. }
             | Self::AmendCommit { repo_id, .. }
+            | Self::CheckoutCommit { repo_id, .. }
+            | Self::CreateBranchFromCommit { repo_id, .. }
+            | Self::UndoCommit { repo_id }
             | Self::RevertCommit { repo_id, .. }
             | Self::ResetBranchHere { repo_id, .. } => repo_id,
         }
@@ -7638,6 +7976,11 @@ fn reset_refusal(repo: &Repository) -> Option<String> {
 /// by one rescan: right after committing, the row still shows the commit we
 /// replaced, so without it the strip would appear a beat late.
 fn undo_offer(record: Option<&LastCommit>, repo: &Repository) -> Option<UndoOffer> {
+    // Undo soft-resets the tip onto its parent: a detached HEAD has no branch
+    // tip to move and the root commit has no parent.
+    if repo.is_detached || repo.recent_commits.len() < 2 {
+        return None;
+    }
     let tip = repo.recent_commits.first()?;
 
     if let Some(record) = record {
@@ -8003,15 +8346,35 @@ mod tests {
 
     #[test]
     fn undo_is_not_offered_when_every_commit_is_pushed() {
-        let mut repo = repo_with_commits(&["abc1234"]);
+        let mut repo = repo_with_commits(&["abc1234", "older99"]);
         repo.ahead_count = 0;
         assert_eq!(undo_offer(None, &repo), None);
     }
 
     #[test]
+    fn undo_is_not_offered_on_a_detached_head_or_root_commit() {
+        let mut detached = repo_with_commits(&["abc1234", "older99"]);
+        detached.ahead_count = 2;
+        detached.is_detached = true;
+        assert_eq!(
+            undo_offer(None, &detached),
+            None,
+            "a detached HEAD has no branch tip to reset"
+        );
+
+        let mut root = repo_with_commits(&["abc1234"]);
+        root.ahead_count = 1;
+        assert_eq!(
+            undo_offer(None, &root),
+            None,
+            "the initial commit has no parent to reset to"
+        );
+    }
+
+    #[test]
     fn undo_is_offered_immediately_after_committing() {
         // The tip our row still shows; the record's own commit is newer.
-        let mut repo = repo_with_commits(&["older99"]);
+        let mut repo = repo_with_commits(&["older99", "older00"]);
         repo.ahead_count = 0;
         let record = record("abc1234", Some("older99"));
         let offer = undo_offer(Some(&record), &repo).expect("own commit is undoable at once");
@@ -8031,7 +8394,7 @@ mod tests {
 
     #[test]
     fn commits_from_another_repository_do_not_hide_a_local_commit() {
-        let mut repo = repo_with_commits(&["abc1234"]);
+        let mut repo = repo_with_commits(&["abc1234", "older99"]);
         repo.id = "repo-2".to_string();
         repo.ahead_count = 2;
         let record = record("abc1234", None);
@@ -8377,6 +8740,21 @@ mod tests {
     }
 
     #[test]
+    fn create_from_commit_prompt_needs_no_branch_check() {
+        assert_eq!(
+            validate_branch_prompt(
+                &BranchPromptKind::CreateFromCommit {
+                    sha: "abc1234def5678".to_string(),
+                    short: "abc1234".to_string(),
+                },
+                &[],
+            ),
+            Ok(()),
+            "the commit is re-checked on submit; there is no base branch to lose"
+        );
+    }
+
+    #[test]
     fn rename_prompt_refuses_a_branch_that_is_no_longer_current() {
         let error = validate_branch_prompt(
             &BranchPromptKind::Rename {
@@ -8483,6 +8861,232 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    fn commit_menu_actions_carry_their_repository_into_the_next_dialog(cx: &mut TestAppContext) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut first = repo_with_commits(&["tip1234", "older99"]);
+                first.local_only_commits.insert("tip1234".to_string());
+                app.repos = vec![first, repo_named("repo-2", "beta")];
+                // The user moved the selection after the menu opened.
+                app.selected_repo_id = Some("repo-2".to_string());
+
+                app.run_context_action(
+                    &ContextAction::CheckoutCommit {
+                        repo_id: "repo-1".to_string(),
+                        sha: "tip1234".to_string(),
+                    },
+                    cx,
+                );
+                match &app.confirm {
+                    Some(ConfirmPrompt {
+                        action: ConfirmAction::CheckoutCommit { repo_id, sha },
+                        ..
+                    }) => {
+                        assert_eq!(repo_id, "repo-1", "the menu's repository wins");
+                        assert_eq!(sha, "tip1234");
+                    }
+                    other => panic!("expected a checkout confirmation, got {other:?}"),
+                }
+                app.cancel_confirm(cx);
+                assert!(app.confirm.is_none(), "cancel clears the confirmation");
+
+                app.run_context_action(
+                    &ContextAction::UndoCommit {
+                        repo_id: "repo-1".to_string(),
+                    },
+                    cx,
+                );
+                match &app.confirm {
+                    Some(ConfirmPrompt {
+                        action: ConfirmAction::UndoCommit { repo_id, sha },
+                        ..
+                    }) => {
+                        assert_eq!(repo_id, "repo-1");
+                        assert_eq!(sha, "tip1234", "the tip SHA is captured for the confirm");
+                    }
+                    other => panic!("expected an undo confirmation, got {other:?}"),
+                }
+                app.cancel_confirm(cx);
+
+                app.run_context_action(
+                    &ContextAction::CreateBranchFromCommit {
+                        repo_id: "repo-1".to_string(),
+                        sha: "tip1234".to_string(),
+                    },
+                    cx,
+                );
+                let prompt = app.branch_prompt.as_ref().expect("the branch prompt opens");
+                assert_eq!(prompt.repo_id, "repo-1", "the menu's repository is kept");
+                assert_eq!(
+                    prompt.kind,
+                    BranchPromptKind::CreateFromCommit {
+                        sha: "tip1234".to_string(),
+                        short: "tip1234".to_string(),
+                    }
+                );
+                app.cancel_branch_prompt(cx);
+                assert!(app.branch_prompt.is_none(), "cancel clears the prompt");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn undo_confirmation_refuses_a_tip_that_moved(cx: &mut TestAppContext) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut repo = repo_with_commits(&["newtip", "older99"]);
+                repo.local_only_commits.insert("newtip".to_string());
+                app.repos = vec![repo];
+                app.confirm = Some(ConfirmPrompt {
+                    title: "Undo commit newtip?".to_string(),
+                    body: String::new(),
+                    label: "Undo",
+                    action: ConfirmAction::UndoCommit {
+                        repo_id: "repo-1".to_string(),
+                        sha: "staletip".to_string(),
+                    },
+                });
+
+                app.submit_confirm(cx);
+
+                assert!(app.confirm.is_none(), "the confirmation closes");
+                assert!(
+                    app.busy_repos.is_empty(),
+                    "a moved tip must not start a git operation"
+                );
+                let toast = app
+                    .toast
+                    .as_ref()
+                    .map(|toast| toast.message.clone())
+                    .unwrap_or_default();
+                assert!(
+                    toast.contains("tip moved"),
+                    "expected a refusal, got {toast:?}"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn open_commit_menu_gates_rows_from_the_repository_model(cx: &mut TestAppContext) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut repo = repo_with_commits(&["tip1234", "older99"]);
+                repo.local_only_commits.insert("tip1234".to_string());
+                app.repos = vec![repo];
+                let tip = app.repos[0].recent_commits[0].clone();
+                let older = app.repos[0].recent_commits[1].clone();
+
+                let flags = |app: &VantageApp| match &app.context_menu {
+                    Some(ContextMenu::Commit {
+                        sha,
+                        can_amend,
+                        can_undo,
+                        ..
+                    }) => (sha.clone(), *can_amend, *can_undo),
+                    other => panic!("expected a commit menu, got {other:?}"),
+                };
+
+                app.open_commit_menu("repo-1", &tip, 10.0, 20.0, cx);
+                assert_eq!(flags(app), ("tip1234".to_string(), true, true));
+
+                app.open_commit_menu("repo-1", &older, 10.0, 20.0, cx);
+                assert_eq!(
+                    flags(app),
+                    ("older99".to_string(), false, false),
+                    "only the tip is amendable or undoable"
+                );
+
+                // The tip is pushed: neither tip-only row is offered.
+                app.repos[0].local_only_commits.clear();
+                app.open_commit_menu("repo-1", &tip, 10.0, 20.0, cx);
+                assert_eq!(flags(app), ("tip1234".to_string(), false, false));
+
+                // A detached HEAD has no branch tip to undo.
+                app.repos[0].is_detached = true;
+                app.repos[0]
+                    .local_only_commits
+                    .insert("tip1234".to_string());
+                app.open_commit_menu("repo-1", &tip, 10.0, 20.0, cx);
+                let (_, _, can_undo) = flags(app);
+                assert!(!can_undo, "a detached HEAD cannot undo");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn detached_banner_offers_the_branch_to_return_to(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos[0].is_detached = true;
+                app.repos[0].head_sha = Some("abc1234def5678".to_string());
+                app.detached_from
+                    .insert("repo-1".to_string(), "main".to_string());
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Commits;
+                app.settings.right_panel_open = false;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        assert!(
+            window.debug_bounds("detached-banner").is_some(),
+            "a detached HEAD shows the banner"
+        );
+        assert!(
+            window.debug_bounds("detached-return").is_some(),
+            "the branch the checkout came from is offered"
+        );
+        assert!(
+            window.debug_bounds("detached-switch").is_none(),
+            "a known return target replaces the branch-list button"
+        );
+    }
+
+    #[gpui::test]
+    fn detached_banner_without_a_known_branch_switches_to_branches(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos[0].is_detached = true;
+                app.repos[0].head_sha = Some("abc1234def5678".to_string());
+                app.detached_from.clear();
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Commits;
+                app.settings.right_panel_open = false;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        assert!(window.debug_bounds("detached-return").is_none());
+        let switch = window
+            .debug_bounds("detached-switch")
+            .expect("the branch-list button is drawn");
+        window.simulate_click(switch.center(), Modifiers::none());
+        draw(window);
+
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).inspector_tab),
+            InspectorTab::Branches,
+            "without a known return target the banner opens the branch list"
+        );
     }
 
     #[test]
@@ -9601,13 +10205,15 @@ mod tests {
         }
     }
 
-    fn commit_menu(is_tip: bool) -> ContextMenu {
+    fn commit_menu(can_amend: bool, can_undo: bool) -> ContextMenu {
         ContextMenu::Commit {
             repo_id: "repo-1".to_string(),
+            sha: "abc1234def5678".to_string(),
             short: "abc1234".to_string(),
             subject: "Tighten the menu".to_string(),
             body: "The original description.".to_string(),
-            is_tip,
+            can_amend,
+            can_undo,
             x: 20.0,
             y: 40.0,
         }
@@ -9640,8 +10246,10 @@ mod tests {
             branch_menu(false, false),
             branch_menu(true, false),
             branch_menu(false, true),
-            commit_menu(true),
-            commit_menu(false),
+            commit_menu(true, true),
+            commit_menu(true, false),
+            commit_menu(false, true),
+            commit_menu(false, false),
         ];
 
         for menu in &menus {
@@ -9852,48 +10460,72 @@ mod tests {
     }
 
     #[test]
-    fn commit_menu_appends_amend_for_the_tip() {
-        let tip = commit_menu(true);
+    fn commit_menu_orders_history_actions_by_safety() {
+        let tip = commit_menu(true, true);
         assert_eq!(
             styled_labels(&tip),
             vec![
+                ("Undo last commit", false),
+                ("Amend commit", false),
+                ("Checkout commit", false),
+                ("Create branch from commit", false),
                 ("Revert commit", false),
                 ("Reset branch here", true),
-                ("Amend commit", false),
             ]
         );
         assert_eq!(
             action_rows(&tip),
             vec![
-                ContextAction::RevertCommit {
+                ContextAction::UndoCommit {
                     repo_id: "repo-1".to_string(),
-                    sha: "abc1234".to_string(),
-                },
-                ContextAction::ResetBranchHere {
-                    repo_id: "repo-1".to_string(),
-                    sha: "abc1234".to_string(),
                 },
                 ContextAction::AmendCommit {
                     repo_id: "repo-1".to_string(),
                     subject: "Tighten the menu".to_string(),
                     body: "The original description.".to_string(),
                 },
-            ]
-        );
-
-        let older = commit_menu(false);
-        assert_eq!(
-            action_rows(&older),
-            vec![
+                ContextAction::CheckoutCommit {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234def5678".to_string(),
+                },
+                ContextAction::CreateBranchFromCommit {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234def5678".to_string(),
+                },
                 ContextAction::RevertCommit {
                     repo_id: "repo-1".to_string(),
-                    sha: "abc1234".to_string(),
+                    sha: "abc1234def5678".to_string(),
                 },
                 ContextAction::ResetBranchHere {
                     repo_id: "repo-1".to_string(),
-                    sha: "abc1234".to_string(),
+                    sha: "abc1234def5678".to_string(),
                 },
             ]
+        );
+
+        // A pushed tip, an older commit and a detached HEAD all lose the two
+        // tip-only rows; checkout and branch-from stay available everywhere.
+        let pushed_tip = commit_menu(false, false);
+        assert_eq!(
+            styled_labels(&pushed_tip),
+            vec![
+                ("Checkout commit", false),
+                ("Create branch from commit", false),
+                ("Revert commit", false),
+                ("Reset branch here", true),
+            ]
+        );
+        assert!(
+            styled_labels(&commit_menu(true, false))
+                .iter()
+                .any(|(label, _)| *label == "Amend commit"),
+            "a local tip still offers amend when undo is unavailable"
+        );
+        assert!(
+            styled_labels(&commit_menu(false, true))
+                .iter()
+                .any(|(label, _)| *label == "Undo last commit"),
+            "a local tip still offers undo when amend is unavailable"
         );
     }
 
