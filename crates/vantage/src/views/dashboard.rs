@@ -7,8 +7,8 @@
 //! - Header: the inventory search (same
 //!   `repo_search` state and ⌘K focus target as before), a live indicator,
 //!   refresh, add repository, settings and account.
-//! - Body: the design's pill filter row (backed by real repository state),
-//!   a live summary with a batch pull action, and the responsive tile grid.
+//! - Body: the group filter row (backed by real repository state), a live
+//!   summary with a batch pull action, and the responsive tile grid.
 //! - Tile: identity + branch, a sync strip with real pull/push actions, real
 //!   signal chips (changes, clean, stashes), a detail line and the action
 //!   footer. Clicking a tile opens the full-screen workbench; the footer's
@@ -448,103 +448,7 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let g = theme.repoglance;
-        let chips = [
-            FilterChipSpec {
-                filter: SummaryFilter::All,
-                debug: "tile-filter-all",
-                icon: "app-grid",
-                label: Some("All"),
-                tooltip: None,
-                count: counts.all,
-            },
-            FilterChipSpec {
-                filter: SummaryFilter::NeedsAction,
-                debug: "tile-filter-attention",
-                icon: "zap",
-                label: Some("Needs action"),
-                tooltip: None,
-                count: counts.attention,
-            },
-            FilterChipSpec {
-                filter: SummaryFilter::Behind,
-                debug: "tile-filter-behind",
-                icon: "arrow-down",
-                label: None,
-                tooltip: Some("Behind remote: to pull"),
-                count: counts.behind,
-            },
-            FilterChipSpec {
-                filter: SummaryFilter::Ahead,
-                debug: "tile-filter-ahead",
-                icon: "arrow-up",
-                label: None,
-                tooltip: Some("Ahead of remote: to push"),
-                count: counts.ahead,
-            },
-            FilterChipSpec {
-                filter: SummaryFilter::Uncommitted,
-                debug: "tile-filter-changes",
-                icon: "file-text",
-                label: None,
-                tooltip: Some("Uncommitted local changes"),
-                count: counts.dirty,
-            },
-        ];
-
         let mut nav = div().flex().flex_wrap().items_center().gap(px(8.0));
-        for chip in chips {
-            let filter = chip.filter;
-            let active = filter_is_active(self.summary_filter, filter);
-            let mut element = div()
-                .debug_selector(move || chip.debug.to_string())
-                .id(SharedString::from(format!("overview-chip-{}", chip.debug)))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(32.0))
-                .px(px(12.0))
-                .rounded(px(999.0))
-                .font_family(REPOGLANCE_FONT_SANS)
-                .text_size(px(13.0))
-                .font_weight(W_MEDIUM)
-                .cursor_pointer()
-                .bg(if active { g.text } else { g.tile })
-                .fg(if active { g.tile } else { g.text2 })
-                .border_1()
-                .border_color(if active { g.text } else { g.line })
-                .hover(move |style| {
-                    if active {
-                        style.bg(g.text)
-                    } else {
-                        style.bg(g.hover)
-                    }
-                })
-                .on_click(cx.listener(move |this, _e, _w, cx| {
-                    this.summary_filter = if filter == SummaryFilter::All {
-                        None
-                    } else {
-                        Some(filter)
-                    };
-                    cx.notify();
-                }))
-                .child(glyph(
-                    chip.icon,
-                    14.0,
-                    if active { g.tile } else { g.text2 },
-                ));
-            if let Some(label) = chip.label {
-                element = element.child(div().child(label));
-            }
-            element = element.child(
-                div()
-                    .child(chip.count.to_string())
-                    .when(chip.label.is_some(), |count| count.opacity(0.75)),
-            );
-            if let Some(tooltip) = chip.tooltip {
-                element = element.tooltip(label_tooltip(theme, tooltip));
-            }
-            nav = nav.child(element);
-        }
 
         let groups = filter_groups(&self.groups, &self.repos);
         if !groups.is_empty() {
@@ -558,10 +462,6 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .ml(px(2.0))
-                    .pl(px(10.0))
-                    .border_l_1()
-                    .border_color(g.line)
                     .child(sans(12.0, W_MEDIUM, g.muted).child("Groups")),
             );
             nav = nav.child(self.render_overview_group_chip(
@@ -653,7 +553,7 @@ impl VantageApp {
     }
 
     /// One group filter pill in the overview filter row. Groups intersect with
-    /// the status chips and the inventory search rather than replacing them.
+    /// the status filter and the inventory search rather than replacing them.
     #[allow(clippy::too_many_arguments)]
     fn render_overview_group_chip(
         &self,
@@ -1557,23 +1457,6 @@ fn search_caret_index(state: &FieldState) -> usize {
     }
 }
 
-fn filter_is_active(active: Option<SummaryFilter>, filter: SummaryFilter) -> bool {
-    match active {
-        Some(current) => current == filter,
-        None => filter == SummaryFilter::All,
-    }
-}
-
-/// One pill in the overview filter row.
-struct FilterChipSpec {
-    filter: SummaryFilter,
-    debug: &'static str,
-    icon: &'static str,
-    label: Option<&'static str>,
-    tooltip: Option<&'static str>,
-    count: usize,
-}
-
 fn needs_sync(repo: &Repository) -> bool {
     repo.ahead_count > 0
         || repo.behind_count > 0
@@ -1604,9 +1487,6 @@ fn needs_action(repo: &Repository) -> bool {
 struct OverviewCounts {
     all: usize,
     attention: usize,
-    behind: usize,
-    ahead: usize,
-    dirty: usize,
 }
 
 fn overview_counts(repos: &[Repository]) -> OverviewCounts {
@@ -1619,15 +1499,6 @@ fn overview_counts_for<'a>(repos: impl IntoIterator<Item = &'a Repository>) -> O
         counts.all += 1;
         if needs_action(repo) {
             counts.attention += 1;
-        }
-        if repo.behind_count > 0 {
-            counts.behind += 1;
-        }
-        if repo.ahead_count > 0 {
-            counts.ahead += 1;
-        }
-        if !repo.uncommitted_files.is_empty() {
-            counts.dirty += 1;
         }
     }
     counts
@@ -1665,7 +1536,7 @@ fn repo_in_group(repo: &Repository, active_group: &str) -> bool {
 }
 
 /// Repositories the overview grid shows: the active group, search query and
-/// status chip all narrow the same list, then tiles are sorted for display.
+/// status filter all narrow the same list, then tiles are sorted for display.
 fn visible_repos<'a>(
     repos: &'a [Repository],
     query: &str,
@@ -1681,7 +1552,7 @@ fn visible_repos<'a>(
 }
 
 /// Local tile filter: the search query narrows by name, path, branch,
-/// workspace and HEAD, then the chip narrows by repository state.
+/// workspace and HEAD, then the status filter narrows by repository state.
 fn tile_matches(repo: &Repository, query: &str, filter: Option<SummaryFilter>) -> bool {
     if !query.is_empty() {
         let matches = repo.name.to_lowercase().contains(query)
@@ -2114,21 +1985,9 @@ mod tests {
             OverviewCounts {
                 all: 10,
                 attention: 6,
-                behind: 3,
-                ahead: 3,
-                dirty: 3,
             }
         );
-        assert_eq!(
-            overview_counts(&[]),
-            OverviewCounts {
-                all: 0,
-                attention: 0,
-                behind: 0,
-                ahead: 0,
-                dirty: 0,
-            }
-        );
+        assert_eq!(overview_counts(&[]), OverviewCounts::default());
     }
 
     #[test]
@@ -2205,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn every_overview_chip_narrows_the_same_list() {
+    fn summary_filters_from_the_menu_still_narrow_the_tile_list() {
         let repos = design_fixture();
         let ids = |filter: Option<SummaryFilter>| {
             repos
@@ -2227,14 +2086,13 @@ mod tests {
                 "ml-experiments",
             ]
         );
-        assert_eq!(ids(Some(SummaryFilter::Behind)).len(), 3);
-        assert_eq!(ids(Some(SummaryFilter::Ahead)).len(), 3);
         assert_eq!(ids(Some(SummaryFilter::Uncommitted)).len(), 3);
-        assert!(ids(Some(SummaryFilter::Behind)).contains(&"api-gateway".to_string()));
+        assert_eq!(ids(Some(SummaryFilter::Unpushed)).len(), 5);
+        assert_eq!(ids(Some(SummaryFilter::Clean)).len(), 4);
     }
 
     #[test]
-    fn groups_filter_repositories_and_intersect_with_status_filters() {
+    fn groups_filter_repositories_and_intersect_with_search_and_status_filters() {
         let mut repos = design_fixture();
         for (index, repo) in repos.iter_mut().enumerate() {
             repo.workspace = if index < 3 { "Platform" } else { "Personal" }.to_string();
@@ -2253,15 +2111,30 @@ mod tests {
                 .collect();
         assert_eq!(platform_dirty, vec!["auth-service", "website"]);
 
+        let names = |query: &str, group: &str| {
+            visible_repos(&repos, query, None, group)
+                .into_iter()
+                .map(|repo| repo.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("site", "All"), vec!["website", "docs-site"]);
+        assert_eq!(
+            names("site", "Platform"),
+            vec!["website"],
+            "the group keeps only its own search hits"
+        );
+        assert_eq!(
+            names("site", "Personal"),
+            vec!["docs-site"],
+            "a search hit outside the group stays hidden"
+        );
+
         let counts = overview_counts_in_group(&repos, "Platform");
         assert_eq!(
             counts,
             OverviewCounts {
                 all: 3,
                 attention: 3,
-                behind: 3,
-                ahead: 1,
-                dirty: 2,
             }
         );
         assert_eq!(
@@ -2333,6 +2206,30 @@ mod tests {
             "the selected group's tile is visible"
         );
 
+        // The inventory search narrows the same list as the group chips: a
+        // query that only the other group's repository matches leaves the
+        // active group with nothing to show.
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repo_search.set("personal");
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("repo-tiles-no-matches").is_some(),
+            "the group still excludes repositories the search alone would match"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repo_search.clear();
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(window.debug_bounds("repo-tile-work-repo").is_some());
+
         let all_groups = window
             .debug_bounds("tile-filter-all-groups")
             .expect("the All groups chip is drawn");
@@ -2375,20 +2272,6 @@ mod tests {
             names[6], "design-tokens",
             "clean repositories last, by name"
         );
-    }
-
-    #[test]
-    fn the_all_chip_is_selected_when_no_filter_is_stored() {
-        assert!(filter_is_active(None, SummaryFilter::All));
-        assert!(!filter_is_active(None, SummaryFilter::Behind));
-        assert!(filter_is_active(
-            Some(SummaryFilter::NeedsAction),
-            SummaryFilter::NeedsAction
-        ));
-        assert!(!filter_is_active(
-            Some(SummaryFilter::NeedsAction),
-            SummaryFilter::All
-        ));
     }
 
     #[test]
