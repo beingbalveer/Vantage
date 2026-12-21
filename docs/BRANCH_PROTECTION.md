@@ -61,8 +61,17 @@ Both rulesets grant `always` bypass to:
 
 | Actor | ID | Type | Rationale |
 | --- | --- | --- | --- |
-| Repository admin role | `5` | `RepositoryRole` | Emergency direct pushes / lockout recovery. |
-| GitHub Actions | `15368` | `Integration` | `release.yml` pushes its release cask commit directly to `main` using `GITHUB_TOKEN`. |
+| Repository admin role | `5` | `RepositoryRole` | Emergency direct pushes / lockout recovery, and the `RELEASE_PLEASE_TOKEN` PAT used by `release.yml` for the cask commit. |
+
+GitHub rejects the built-in GitHub Actions integration (`15368`) as a ruleset
+bypass actor on user-owned repositories (`Actor GitHub Actions integration must
+be part of the ruleset source or owner organization`). The `release.yml` cask
+sync therefore uses `RELEASE_PLEASE_TOKEN` when configured; its push is
+attributed to the admin-owned PAT and bypasses the ruleset through the admin
+role. Without the PAT, the workflow falls back to `GITHUB_TOKEN`, which cannot
+bypass protected `main`; the cask step is `continue-on-error` and logs a
+warning so the release still publishes and the cask can be updated in a
+follow-up PR.
 
 Bypass actors bypass all rules in the ruleset, including the PR requirement.
 Normal release-please PRs still merge through auto-merge without bypassing.
@@ -74,8 +83,8 @@ can always be created and pushed; the rules only restrict updates to `main` and
 
 Created or updated with `gh label create --force`:
 
-`feat`, `fix`, `docs`, `chore`, `ci`, `release`, `dependencies`,
-`autorelease: pending`, `autorelease: tagged`.
+`feat`, `fix`, `docs`, `chore`, `ci`, `release`, `app`, `engine`,
+`dependencies`, `autorelease: pending`, `autorelease: tagged`.
 
 The `autorelease:*` labels are managed by release-please.
 
@@ -142,11 +151,13 @@ The same change must be made to `protect-staging`.
 ## Release token note (`RELEASE_PLEASE_TOKEN`)
 
 release-please should run with a repository secret named
-`RELEASE_PLEASE_TOKEN` (a fine-grained PAT with `contents: write`,
-`pull_requests: write`, and `issues: write`, or a GitHub App token). PRs and
-tags created with the default `GITHUB_TOKEN` do not trigger other workflows
-(required checks, release workflow on tag push). Auto-merge must be enabled on
-the repo (the script does this) for release PRs to merge automatically.
+`RELEASE_PLEASE_TOKEN` (a fine-grained PAT owned by a repository admin with
+`contents: write`, `pull_requests: write`, and `issues: write`, or a GitHub App
+token). PRs and tags created with the default `GITHUB_TOKEN` do not trigger
+other workflows (required checks, release workflow on tag push), and the cask
+sync push to protected `main` needs the PAT so it authenticates as the admin
+bypass role. Auto-merge must be enabled on the repo (the script does this) for
+release PRs to merge automatically.
 
 ## Merge methods
 

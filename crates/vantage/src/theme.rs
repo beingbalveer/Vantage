@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub const FONT_SANS: &str = "Public Sans";
 /// The design uses Geist for sans, display, headline, title, body and label;
 /// that maps onto the bundled Public Sans family.
+#[allow(dead_code)]
 pub const FONT_DISPLAY: &str = "Public Sans";
 pub const FONT_MONO: &str = "JetBrains Mono";
 
@@ -33,6 +34,7 @@ pub const DESIGN_PRIMARY_HOVER: u32 = 0x0a0a0d;
 pub const DESIGN_ON_PRIMARY: u32 = 0xffffff;
 pub const DESIGN_SECONDARY: u32 = 0x00668a;
 /// Hover step for the secondary fill (the design only names one step).
+#[allow(dead_code)]
 pub const DESIGN_SECONDARY_HOVER: u32 = 0x00536f;
 #[allow(dead_code)]
 pub const DESIGN_NEUTRAL: u32 = 0xfbf8ff;
@@ -48,6 +50,7 @@ pub const DESIGN_BORDER: u32 = 0xe2e8f0;
 pub const DESIGN_BORDER_SUBTLE: u32 = 0xf1f5f9;
 pub const DESIGN_TEXT_MUTED: u32 = 0x94a3b8;
 pub const DESIGN_ERROR: u32 = 0xef4444;
+#[allow(dead_code)]
 pub const DESIGN_SUCCESS: u32 = 0x10b981;
 
 /// Text-safe steps for the status hues: the design's `#ef4444` and `#10b981`
@@ -158,6 +161,7 @@ pub fn alpha(color: Rgba, a: f32) -> Rgba {
 // title-lg 20, headline-sm 24, headline-md 28, headline-lg 32, display-lg 48.
 pub const TEXT_XS: f32 = 12.0; // label-sm
 pub const TEXT_SM: f32 = 14.0; // body-sm
+#[allow(dead_code)]
 pub const TEXT_BASE: f32 = 16.0; // body-md
 pub const TEXT_LG: f32 = 20.0; // title-lg
 #[allow(dead_code)]
@@ -285,6 +289,7 @@ pub fn scaled_px(base: f32, area: TextArea) -> Pixels {
 /// together.
 pub const HEADER_HEIGHT: Pixels = px(40.0);
 /// Design target for the header (h-12) and the tiles' corner radius (rounded-xl).
+#[allow(dead_code)]
 pub const DESIGN_HEADER_HEIGHT: Pixels = px(48.0);
 
 #[allow(dead_code)]
@@ -297,6 +302,7 @@ pub const W_BOLD: FontWeight = FontWeight(700.0);
 /// Content colour that sits on a saturated fill (accent, checkbox, knob,
 /// avatar palette): white in light mode, near-black primary in dark mode so
 /// the dark theme's lighter pastel fills keep their glyph readable.
+#[allow(dead_code)]
 pub fn on_color(theme: &Theme) -> Rgba {
     if theme.is_dark {
         rgb(DESIGN_PRIMARY)
@@ -310,6 +316,7 @@ pub fn on_color(theme: &Theme) -> Rgba {
 /// the blue/emerald/amber status pairings it uses. Dark mode keeps the same
 /// roles on the app's inverse surface ladder.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub struct TilesTokens {
     pub bg: Rgba,
     pub border: Rgba,
@@ -599,6 +606,7 @@ impl RepoglanceTokens {
 /// Semantic colour roles resolved per appearance. Each one is the light-mode
 /// class from the React source paired with its `dark:` counterpart.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub struct Theme {
     pub is_dark: bool,
 

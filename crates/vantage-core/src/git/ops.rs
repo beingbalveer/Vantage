@@ -2457,12 +2457,15 @@ mod tests {
 
         // A disposable signing program keeps the test independent of the
         // machine's GPG installation while still exercising `commit.gpgsign`.
+        // Use `printf '%s\n'` (not `printf --`) so it behaves the same under
+        // bash and dash on every Linux runner.
         let fake_gpg = repo.path.join("fake-gpg");
         fs::write(
             &fake_gpg,
             "#!/bin/sh\n\
-             printf '[GNUPG:] SIG_CREATED D 1 10 00 0 FAKEKEY\\n' >&2\n\
-             printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
+             printf '%s\\n' '[GNUPG:] SIG_CREATED D 1 10 00 0 FAKEKEY' >&2\n\
+             printf '%s\\n' '-----BEGIN PGP SIGNATURE-----' '' 'ZmFrZQ==' '-----END PGP SIGNATURE-----'\n\
+             exit 0\n",
         )
         .unwrap();
         let mut perms = fs::metadata(&fake_gpg).unwrap().permissions();
