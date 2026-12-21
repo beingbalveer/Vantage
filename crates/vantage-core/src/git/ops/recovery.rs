@@ -12,6 +12,62 @@ use crate::state::{BackupInfo, TrashEntry};
 
 const TRASH_DIRS: [&str; 2] = ["vantage-trash", "relay-trash"];
 const BACKUP_DIRS: [&str; 2] = ["vantage-backups", "relay-backups"];
+const BACKUP_REF_PREFIXES: [&str; 2] = ["refs/vantage/backup/", "refs/relay/backup/"];
+
+fn valid_backup_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains(['/', '\\', '\0'])
+        && id != "."
+        && id != ".."
+        && Path::new(id).components().count() == 1
+}
+
+fn backup_id_from_ref(backup_ref: &str) -> Option<&str> {
+    BACKUP_REF_PREFIXES
+        .iter()
+        .find_map(|prefix| backup_ref.strip_prefix(prefix))
+        .filter(|id| valid_backup_id(id))
+}
+
+fn validate_backup_ref(backup_ref: &str) -> Result<(), AppError> {
+    if backup_id_from_ref(backup_ref).is_none() {
+        return Err(AppError::other("Invalid backup reference"));
+    }
+    Ok(())
+}
+
+/// Resolve `relative` under `root`, rejecting absolute paths, parent traversal,
+/// and any existing symlink or non-folder ancestor inside the root. The final
+/// component itself may be a symlink: callers remove or move that link rather
+/// than following it.
+fn safe_path_under(root: &Path, relative: &str) -> Result<PathBuf, AppError> {
+    validate_relative_path(relative)?;
+    let rel = Path::new(relative);
+    let mut current = root.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for component in parent.components() {
+            let std::path::Component::Normal(part) = component else {
+                continue;
+            };
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(AppError::other(format!(
+                        "Cannot restore '{relative}': a parent folder is a symbolic link."
+                    )));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(AppError::other(format!(
+                        "Cannot restore '{relative}': a parent path is not a folder."
+                    )));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(root.join(rel))
+}
 
 pub async fn list_backups(
     runner: &GitRunner,
@@ -109,7 +165,10 @@ pub async fn list_backups(
 fn trash_dir_for(git_dir: &Path, id: &str) -> Option<PathBuf> {
     for dir_name in TRASH_DIRS {
         let dir = git_dir.join(dir_name).join(id);
-        if dir.is_dir() {
+        if fs::symlink_metadata(&dir)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
             return Some(dir);
         }
     }
@@ -117,11 +176,7 @@ fn trash_dir_for(git_dir: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn valid_trash_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.contains(['/', '\\'])
-        && id != "."
-        && id != ".."
-        && Path::new(id).components().count() == 1
+    valid_backup_id(id)
 }
 
 fn read_manifest(trash_dir: &Path) -> Vec<String> {
@@ -158,10 +213,12 @@ async fn cleanup_untracked_only_record(runner: &GitRunner, repo_path: &Path, tra
     if record.untracked_dir.as_deref() != Some(trash_id) || record.stash_sha.is_some() {
         return;
     }
-    let backup_ref = format!("refs/vantage/backup/{}", record.id);
-    let _ = runner
-        .run_write(repo_path, &["update-ref", "-d", &backup_ref], 10)
-        .await;
+    for prefix in BACKUP_REF_PREFIXES {
+        let backup_ref = format!("{prefix}{}", record.id);
+        let _ = runner
+            .run_write(repo_path, &["update-ref", "-d", &backup_ref], 10)
+            .await;
+    }
     if let Ok(git_dir) = get_real_git_dir(runner, repo_path).await {
         for dir in BACKUP_DIRS {
             let _ = fs::remove_file(git_dir.join(dir).join(format!("{}.json", record.id)));
@@ -170,10 +227,12 @@ async fn cleanup_untracked_only_record(runner: &GitRunner, repo_path: &Path, tra
 }
 
 fn remove_trash_entry_file(trash_dir: &Path, path: &str) -> Result<(), AppError> {
-    let src = trash_dir.join("files").join(path);
-    if fs::symlink_metadata(&src).is_err() {
+    let src = safe_path_under(&trash_dir.join("files"), path)?;
+    let meta = fs::symlink_metadata(&src)
+        .map_err(|_| AppError::other(format!("'{path}' is no longer in the trash folder.")))?;
+    if meta.is_dir() {
         return Err(AppError::other(format!(
-            "'{path}' is no longer in the trash folder."
+            "Cannot delete '{path}': it is not a file."
         )));
     }
     fs::remove_file(&src).map_err(AppError::io)?;
@@ -240,7 +299,9 @@ pub async fn list_trash(runner: &GitRunner, repo_path: &Path) -> Result<Vec<Tras
                 if validate_relative_path(&path).is_err() {
                     continue;
                 }
-                let src = trash_dir.join("files").join(&path);
+                let Ok(src) = safe_path_under(&trash_dir.join("files"), &path) else {
+                    continue;
+                };
                 let Ok(meta) = fs::symlink_metadata(&src) else {
                     continue;
                 };
@@ -284,13 +345,18 @@ pub async fn restore_trash(
     let git_dir = get_real_git_dir(runner, repo_path).await?;
     let trash_dir = trash_dir_for(&git_dir, trash_id)
         .ok_or_else(|| AppError::other("That trash entry no longer exists."))?;
-    let src = trash_dir.join("files").join(original_path);
-    if fs::symlink_metadata(&src).is_err() {
-        return Err(AppError::other(format!(
+    let src = safe_path_under(&trash_dir.join("files"), original_path)?;
+    let meta = fs::symlink_metadata(&src).map_err(|_| {
+        AppError::other(format!(
             "'{original_path}' is no longer in the trash folder."
+        ))
+    })?;
+    if meta.is_dir() {
+        return Err(AppError::other(format!(
+            "Cannot restore '{original_path}': it is not a file."
         )));
     }
-    let dest = repo_path.join(original_path);
+    let dest = safe_path_under(repo_path, original_path)?;
     if let Ok(meta) = fs::symlink_metadata(&dest) {
         if !overwrite {
             return Err(AppError::other(format!(
@@ -356,6 +422,7 @@ pub async fn delete_backup(
     repo_path: &Path,
     backup_ref: &str,
 ) -> Result<(), AppError> {
+    validate_backup_ref(backup_ref)?;
     let repo_lock = runner.get_repo_lock(repo_path).await;
     let _repo_guard = repo_lock.lock().await;
 
@@ -369,9 +436,12 @@ async fn remove_backup_files(
     backup_ref: &str,
     record: Option<&BackupRecord>,
 ) -> Result<(), AppError> {
-    let _ = runner
+    let deleted = runner
         .run_write(repo_path, &["update-ref", "-d", backup_ref], 10)
-        .await;
+        .await?;
+    if !deleted.success() {
+        return Err(AppError::other(deleted.stderr));
+    }
     let dirty_ref = format!("{backup_ref}-dirty");
     let _ = runner
         .run_write(repo_path, &["update-ref", "-d", &dirty_ref], 10)
@@ -448,6 +518,7 @@ pub async fn restore_backup(
     repo_path: &Path,
     backup_ref: &str,
 ) -> Result<(), AppError> {
+    validate_backup_ref(backup_ref)?;
     let repo_lock = runner.get_repo_lock(repo_path).await;
     let _repo_guard = repo_lock.lock().await;
 
@@ -550,17 +621,20 @@ pub async fn restore_backup(
                         {
                             let trash_files_dir = trash_dir.join("files");
                             for u in untracked_paths {
-                                validate_relative_path(&u)?;
-                                let src = trash_files_dir.join(&u);
-                                let dest = repo_path.join(&u);
-                                if src.exists() {
-                                    if let Some(parent) = dest.parent() {
-                                        let _ = fs::create_dir_all(parent);
-                                    }
-                                    let _ = fs::rename(&src, &dest).or_else(|_| {
-                                        fs::copy(&src, &dest).and_then(|_| fs::remove_file(&src))
-                                    });
+                                let src = safe_path_under(&trash_files_dir, &u)?;
+                                let dest = safe_path_under(repo_path, &u)?;
+                                let Ok(meta) = fs::symlink_metadata(&src) else {
+                                    continue;
+                                };
+                                if meta.is_dir() {
+                                    continue;
                                 }
+                                if let Some(parent) = dest.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                let _ = fs::rename(&src, &dest).or_else(|_| {
+                                    fs::copy(&src, &dest).and_then(|_| fs::remove_file(&src))
+                                });
                             }
                         }
                     }
@@ -614,6 +688,8 @@ fn backup_ref_timestamp(r_ref: &str) -> Option<i64> {
 }
 
 pub async fn prune_old_backups(runner: &GitRunner, repo_path: &Path) -> usize {
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
     let thirty_days_ago = Utc::now().timestamp() - (30 * 24 * 3600);
     let Ok(backups) = list_backups(runner, repo_path).await else {
         return 0;

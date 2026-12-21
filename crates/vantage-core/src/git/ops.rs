@@ -70,6 +70,14 @@ async fn load_backup_record(
         .strip_prefix("refs/vantage/backup/")
         .or_else(|| id_or_ref.strip_prefix("refs/relay/backup/"))
         .unwrap_or(id_or_ref);
+    if id.is_empty()
+        || id.contains(['/', '\\', '\0'])
+        || id == "."
+        || id == ".."
+        || Path::new(id).components().count() != 1
+    {
+        return None;
+    }
     let file = git_dir.join("vantage-backups").join(format!("{}.json", id));
     if file.exists() {
         if let Ok(content) = fs::read_to_string(&file) {
@@ -5028,5 +5036,98 @@ mod tests {
             !git_dir.join("vantage-trash").join(&id).exists(),
             "prune removes trash owned by the old backup"
         );
+    }
+
+    #[tokio::test]
+    async fn test_backup_actions_refuse_non_backup_refs() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let err = delete_backup(&runner, &repo.path, "refs/heads/main")
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid backup"), "{}", err.message);
+        let heads = runner
+            .run_read(&repo.path, &["rev-parse", "--verify", "refs/heads/main"])
+            .await
+            .unwrap();
+        assert!(
+            heads.success(),
+            "a branch ref must survive a rejected delete"
+        );
+
+        for bad in [
+            "../escape",
+            "refs/vantage/backup/../escape",
+            "refs/vantage/backup/a/b",
+            "refs/tags/v1",
+        ] {
+            assert!(delete_backup(&runner, &repo.path, bad).await.is_err());
+            assert!(restore_backup(&runner, &repo.path, bad).await.is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_trash_restore_rejects_traversal_and_symlinked_parents() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let base = repo.path.join("base.txt");
+        fs::write(&base, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "base.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let outside =
+            std::env::temp_dir().join(format!("vantage_outside_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(repo.path.join("linked")).unwrap();
+        let f = repo.path.join("linked").join("escape.txt");
+        fs::write(&f, "secret\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["linked/escape.txt".to_string()])
+            .await
+            .unwrap();
+        let id = backup.r#ref.rsplit('/').next().unwrap().to_string();
+        fs::remove_dir(repo.path.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.path.join("linked")).unwrap();
+
+        let err = restore_trash(&runner, &repo.path, &id, "linked/escape.txt", false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("symbolic link"),
+            "message: {}",
+            err.message
+        );
+        assert!(
+            !outside.join("escape.txt").exists(),
+            "restore must not write through a symlinked parent"
+        );
+
+        let err = restore_trash(&runner, &repo.path, &id, "../escape.txt", true)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid file path"), "{}", err.message);
+
+        let err = restore_trash(&runner, &repo.path, "../outside", "escape.txt", false)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid trash"), "{}", err.message);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
