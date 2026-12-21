@@ -6235,7 +6235,7 @@ dependencies = [
 
 [[package]]
 name = "vantage"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6253,7 +6253,7 @@ dependencies = [
 
 [[package]]
 name = "vantage-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
