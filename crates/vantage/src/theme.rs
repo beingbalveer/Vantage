@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub const FONT_SANS: &str = "Public Sans";
 /// The design uses Geist for sans, display, headline, title, body and label;
 /// that maps onto the bundled Public Sans family.
+#[allow(dead_code)]
 pub const FONT_DISPLAY: &str = "Public Sans";
 pub const FONT_MONO: &str = "JetBrains Mono";
 
@@ -33,6 +34,7 @@ pub const DESIGN_PRIMARY_HOVER: u32 = 0x0a0a0d;
 pub const DESIGN_ON_PRIMARY: u32 = 0xffffff;
 pub const DESIGN_SECONDARY: u32 = 0x00668a;
 /// Hover step for the secondary fill (the design only names one step).
+#[allow(dead_code)]
 pub const DESIGN_SECONDARY_HOVER: u32 = 0x00536f;
 #[allow(dead_code)]
 pub const DESIGN_NEUTRAL: u32 = 0xfbf8ff;
@@ -48,6 +50,7 @@ pub const DESIGN_BORDER: u32 = 0xe2e8f0;
 pub const DESIGN_BORDER_SUBTLE: u32 = 0xf1f5f9;
 pub const DESIGN_TEXT_MUTED: u32 = 0x94a3b8;
 pub const DESIGN_ERROR: u32 = 0xef4444;
+#[allow(dead_code)]
 pub const DESIGN_SUCCESS: u32 = 0x10b981;
 
 /// Text-safe steps for the status hues: the design's `#ef4444` and `#10b981`
@@ -158,6 +161,7 @@ pub fn alpha(color: Rgba, a: f32) -> Rgba {
 // title-lg 20, headline-sm 24, headline-md 28, headline-lg 32, display-lg 48.
 pub const TEXT_XS: f32 = 12.0; // label-sm
 pub const TEXT_SM: f32 = 14.0; // body-sm
+#[allow(dead_code)]
 pub const TEXT_BASE: f32 = 16.0; // body-md
 pub const TEXT_LG: f32 = 20.0; // title-lg
 #[allow(dead_code)]
@@ -285,6 +289,7 @@ pub fn scaled_px(base: f32, area: TextArea) -> Pixels {
 /// together.
 pub const HEADER_HEIGHT: Pixels = px(40.0);
 /// Design target for the header (h-12) and the tiles' corner radius (rounded-xl).
+#[allow(dead_code)]
 pub const DESIGN_HEADER_HEIGHT: Pixels = px(48.0);
 
 #[allow(dead_code)]
@@ -297,6 +302,7 @@ pub const W_BOLD: FontWeight = FontWeight(700.0);
 /// Content colour that sits on a saturated fill (accent, checkbox, knob,
 /// avatar palette): white in light mode, near-black primary in dark mode so
 /// the dark theme's lighter pastel fills keep their glyph readable.
+#[allow(dead_code)]
 pub fn on_color(theme: &Theme) -> Rgba {
     if theme.is_dark {
         rgb(DESIGN_PRIMARY)
@@ -310,6 +316,7 @@ pub fn on_color(theme: &Theme) -> Rgba {
 /// the blue/emerald/amber status pairings it uses. Dark mode keeps the same
 /// roles on the app's inverse surface ladder.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub struct TilesTokens {
     pub bg: Rgba,
     pub border: Rgba,
@@ -603,6 +610,7 @@ pub struct Theme {
     pub is_dark: bool,
 
     /// Repository tiles dashboard palette.
+    #[allow(dead_code)]
     pub tiles: TilesTokens,
 
     /// RepoGlance Overview v2 foundation tokens.
@@ -618,14 +626,16 @@ pub struct Theme {
     pub border_strong: Rgba, // border-slate-300       / dark:border-slate-700
 
     // Sidebar navigation
-    pub nav_active_bg: Rgba,   // bg-slate-100        / dark:bg-slate-800
+    pub nav_active_bg: Rgba, // bg-slate-100        / dark:bg-slate-800
+    #[allow(dead_code)]
     pub nav_active_text: Rgba, // text-slate-900      / dark:text-slate-100
-    pub nav_idle_text: Rgba,   // text-slate-550      / dark:text-slate-400
-    pub nav_hover_bg: Rgba,    // hover:bg-slate-50   / dark:hover:bg-slate-800/50
-    pub nav_hover_text: Rgba,  // hover:text-slate-900 / dark:hover:text-slate-100
-    pub icon_idle: Rgba,       // text-slate-400      / dark:text-slate-500
-    pub label_muted: Rgba,     // text-slate-550      / dark:text-slate-300
-    pub subtle_bg: Rgba,       // bg-slate-50         / dark:bg-slate-800/70
+    pub nav_idle_text: Rgba, // text-slate-550      / dark:text-slate-400
+    pub nav_hover_bg: Rgba,  // hover:bg-slate-50   / dark:hover:bg-slate-800/50
+    #[allow(dead_code)]
+    pub nav_hover_text: Rgba, // hover:text-slate-900 / dark:hover:text-slate-100
+    pub icon_idle: Rgba,     // text-slate-400      / dark:text-slate-500
+    pub label_muted: Rgba,   // text-slate-550      / dark:text-slate-300
+    pub subtle_bg: Rgba,     // bg-slate-50         / dark:bg-slate-800/70
 
     // Accent
     pub accent: Rgba,      // text-blue-600 / blue-400
@@ -633,17 +643,21 @@ pub struct Theme {
     pub accent_soft: Rgba, // bg-blue-50/60 / bg-blue-950/30
 
     // Buttons
-    pub primary_bg: Rgba,         // bg-slate-900   / dark:bg-blue-600
-    pub primary_bg_hover: Rgba,   // bg-slate-800   / dark:bg-blue-500
-    pub primary_text: Rgba,       // text-white
-    pub secondary_bg: Rgba,       // bg-white       / dark:bg-slate-800
+    pub primary_bg: Rgba,       // bg-slate-900   / dark:bg-blue-600
+    pub primary_bg_hover: Rgba, // bg-slate-800   / dark:bg-blue-500
+    pub primary_text: Rgba,     // text-white
+    #[allow(dead_code)]
+    pub secondary_bg: Rgba, // bg-white       / dark:bg-slate-800
+    #[allow(dead_code)]
     pub secondary_bg_hover: Rgba, // bg-slate-50    / dark:bg-slate-700
-    pub secondary_border: Rgba,   // border-slate-200 / dark:border-slate-700
-    pub secondary_text: Rgba,     // text-slate-700 / dark:text-slate-200
+    #[allow(dead_code)]
+    pub secondary_border: Rgba, // border-slate-200 / dark:border-slate-700
+    pub secondary_text: Rgba,   // text-slate-700 / dark:text-slate-200
     /// Face and label of a button that cannot run. Disabled controls are exempt
     /// from WCAG 1.4.3, but a disabled button still shows its word, so the pair
     /// is measured: it clears AA in both appearances and reads as unavailable
     /// rather than merely faded.
+    #[allow(dead_code)]
     pub disabled_bg: Rgba,
     pub disabled_text: Rgba,
 
@@ -672,10 +686,14 @@ pub struct Theme {
     pub del_text: Rgba,     // text-red-700     / dark:text-red-400
 
     // Form fields
-    pub field_bg: Rgba,     // bg-slate-50    / dark:bg-slate-950
+    #[allow(dead_code)]
+    pub field_bg: Rgba, // bg-slate-50    / dark:bg-slate-950
+    #[allow(dead_code)]
     pub field_border: Rgba, // border-slate-200 / dark:border-slate-700
-    pub field_text: Rgba,   // text-slate-900 / dark:text-slate-100
-    pub placeholder: Rgba,  // placeholder:text-slate-400
+    #[allow(dead_code)]
+    pub field_text: Rgba, // text-slate-900 / dark:text-slate-100
+    #[allow(dead_code)]
+    pub placeholder: Rgba, // placeholder:text-slate-400
 
     // Diff block: background, gutter, and the three line kinds.
     pub diff_bg: Rgba,
@@ -685,10 +703,12 @@ pub struct Theme {
     pub diff_hunk: Rgba,
 
     // Overlays
-    pub overlay: Rgba,      // bg-slate-950/35 … /40
+    #[allow(dead_code)]
+    pub overlay: Rgba, // bg-slate-950/35 … /40
     pub error_bg: Rgba,     // bg-red-50 / dark:bg-red-950/40
     pub error_border: Rgba, // border-red-200 / dark:border-red-900
     pub error_text: Rgba,   // text-red-700 / dark:text-red-400
+    #[allow(dead_code)]
     pub selection_handle: Rgba,
     /// Visible keyboard-focus ring. Non-text UI needs 3:1; this pair is well
     /// above that in both appearances.
