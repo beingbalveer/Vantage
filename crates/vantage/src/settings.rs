@@ -202,6 +202,9 @@ pub struct UiSettings {
     /// Command used by Open in Editor. Empty means automatic detection from
     /// `VISUAL`, `EDITOR`, or a common editor on `PATH`.
     pub editor_command: String,
+    /// Optional second editor offered as "Open in alternate editor" on files.
+    /// Empty hides that action.
+    pub alternate_editor_command: String,
     pub remember_window: bool,
     pub window_bounds: Option<WindowBounds>,
     /// Repository detail pane visibility and width as a fraction of the
@@ -230,6 +233,7 @@ impl Default for UiSettings {
             pull_strategy: PullStrategy::FastForward,
             default_branch: "main".to_string(),
             editor_command: String::new(),
+            alternate_editor_command: String::new(),
             remember_window: true,
             window_bounds: None,
             right_panel_open: false,
@@ -285,6 +289,7 @@ impl UiSettings {
             self.default_branch = "main".to_string();
         }
         self.editor_command = self.editor_command.trim().to_string();
+        self.alternate_editor_command = self.alternate_editor_command.trim().to_string();
         if let Some(ref bounds) = self.window_bounds {
             let sane = bounds.width >= 1040
                 && bounds.height >= 640
@@ -485,6 +490,7 @@ mod tests {
             fetch_on_launch: true,
             default_branch: "trunk".to_string(),
             editor_command: "code --wait".to_string(),
+            alternate_editor_command: "zed".to_string(),
             remember_window: false,
             pull_strategy: PullStrategy::Rebase,
             interface_font_size: 16.0,
@@ -514,6 +520,7 @@ mod tests {
         assert!(loaded.fetch_on_launch);
         assert_eq!(loaded.default_branch, "trunk");
         assert_eq!(loaded.editor_command, "code --wait");
+        assert_eq!(loaded.alternate_editor_command, "zed");
         assert!(!loaded.remember_window);
         assert_eq!(loaded.pull_strategy, PullStrategy::Rebase);
         assert_eq!(loaded.interface_font_size, 16.0);
@@ -544,17 +551,21 @@ mod tests {
     fn editor_command_is_trimmed_and_optional() {
         let settings = UiSettings {
             editor_command: "  code --wait  ".to_string(),
+            alternate_editor_command: "  zed  ".to_string(),
             ..UiSettings::default()
         }
         .sanitized();
         assert_eq!(settings.editor_command, "code --wait");
+        assert_eq!(settings.alternate_editor_command, "zed");
 
         let settings = UiSettings {
             editor_command: "   ".to_string(),
+            alternate_editor_command: "   ".to_string(),
             ..UiSettings::default()
         }
         .sanitized();
         assert!(settings.editor_command.is_empty());
+        assert!(settings.alternate_editor_command.is_empty());
     }
 
     #[test]

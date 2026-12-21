@@ -25,9 +25,10 @@ use gpui::{
     FontWeight, IntoElement, MouseButton, Rgba, SharedString, Stateful, Styled, Window,
 };
 
-use crate::app::{FieldId, RepoOp, SummaryFilter, VantageApp, TEXT_FIELD_KEY_CONTEXT};
+use crate::app::{recent_key, FieldId, RepoOp, SummaryFilter, VantageApp, TEXT_FIELD_KEY_CONTEXT};
 use crate::icons::icon as glyph;
 use crate::model::{FileChangeStatus, RepoSyncState, Repository};
+use crate::settings::SortOrder;
 use crate::theme::{
     alpha, RepoglanceTokens, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM,
     W_REGULAR, W_SEMIBOLD,
@@ -395,7 +396,7 @@ impl VantageApp {
             .iter()
             .filter(|repo| tile_matches(repo, &query, self.summary_filter))
             .collect();
-        visible.sort_by(|a, b| compare_tiles(a, b));
+        sort_tiles(&mut visible, self.settings.sort);
 
         let filter_row = self.render_overview_filters(theme, counts, cx);
         let content: Div = if self.repos.is_empty() {
@@ -1399,7 +1400,7 @@ fn overview_row_height(window_height: f32, visible_count: usize, cols: u16) -> O
         return None;
     }
     let cols = usize::from(cols);
-    let rows = (visible_count + cols - 1) / cols;
+    let rows = visible_count.div_ceil(cols);
     let row_height = (window_height
         - HEADER_MIN_HEIGHT
         - HEADER_BORDER
@@ -1563,6 +1564,35 @@ fn compare_tiles(a: &Repository, b: &Repository) -> Ordering {
     tile_rank(a)
         .cmp(&tile_rank(b))
         .then_with(|| a.name.cmp(&b.name))
+}
+
+/// The number of changed files and their churn, used by "Most changes".
+fn change_weight(repo: &Repository) -> (usize, u32) {
+    let churn = repo
+        .uncommitted_files
+        .iter()
+        .map(|file| file.additions.saturating_add(file.deletions))
+        .sum();
+    (repo.uncommitted_files.len(), churn)
+}
+
+/// Order visible tiles by the persisted repository sort, so the Settings
+/// choice also drives the overview instead of only the legacy list.
+fn sort_tiles(list: &mut [&Repository], sort: SortOrder) {
+    match sort {
+        SortOrder::Recent => list.sort_by(|a, b| {
+            recent_key(a)
+                .cmp(&recent_key(b))
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+        SortOrder::Name => list.sort_by(|a, b| a.name.cmp(&b.name)),
+        SortOrder::Changes => list.sort_by(|a, b| {
+            change_weight(b)
+                .cmp(&change_weight(a))
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+        SortOrder::Attention => list.sort_by(|a, b| compare_tiles(a, b)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1756,6 +1786,7 @@ mod tests {
         Repository {
             id: name.to_string(),
             name: name.to_string(),
+            alias: None,
             workspace: "Ungrouped".to_string(),
             local_path: path.to_string(),
             head_sha: Some("a4f9c12deadbeef".to_string()),
@@ -1770,6 +1801,7 @@ mod tests {
             is_detached: false,
             last_activity_label: "2m ago".to_string(),
             last_activity_minutes: 2,
+            last_opened_minutes: None,
             uncommitted_files: Vec::new(),
             branches: Vec::new(),
             recent_commits: Vec::new(),
@@ -2092,6 +2124,41 @@ mod tests {
             names[6], "design-tokens",
             "clean repositories last, by name"
         );
+    }
+
+    #[test]
+    fn tiles_follow_the_persisted_sort_choice() {
+        let mut opened_recently = repo("zulu", "/work/zulu");
+        opened_recently.last_opened_minutes = Some(1);
+        let mut opened_long_ago = repo("alpha", "/work/alpha");
+        opened_long_ago.last_opened_minutes = Some(500);
+        let mut never_opened = repo("mike", "/work/mike");
+        never_opened.last_activity_minutes = 3;
+
+        let mut repos = [opened_long_ago, never_opened, opened_recently];
+        {
+            let mut visible: Vec<&Repository> = repos.iter().collect();
+            sort_tiles(&mut visible, SortOrder::Recent);
+            let names: Vec<&str> = visible.iter().map(|repo| repo.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["zulu", "mike", "alpha"],
+                "opened repositories lead by open time, then commit activity"
+            );
+
+            sort_tiles(&mut visible, SortOrder::Name);
+            let names: Vec<&str> = visible.iter().map(|repo| repo.name.as_str()).collect();
+            assert_eq!(names, ["alpha", "mike", "zulu"]);
+        }
+
+        repos[0].uncommitted_files = vec![
+            file("a.rs", FileChangeStatus::Modified),
+            file("b.rs", FileChangeStatus::Modified),
+        ];
+        let mut visible: Vec<&Repository> = repos.iter().collect();
+        sort_tiles(&mut visible, SortOrder::Changes);
+        let names: Vec<&str> = visible.iter().map(|repo| repo.name.as_str()).collect();
+        assert_eq!(names[0], "alpha", "most changed files first");
     }
 
     #[test]

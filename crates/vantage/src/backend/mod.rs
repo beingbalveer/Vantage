@@ -253,6 +253,37 @@ impl Backend {
         repos::scan_new_repositories(folder, &self.state())
     }
 
+    /// Id of the workspace entry for `path`, matched on the canonical path so
+    /// a symlink or a subdirectory resolves to the repository it belongs to.
+    pub fn known_repo_id(&self, path: &Path) -> Option<String> {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.state()
+            .repos
+            .iter()
+            .find(|repo| {
+                let stored = Path::new(&repo.path);
+                std::fs::canonicalize(stored).unwrap_or_else(|_| stored.to_path_buf()) == canon
+            })
+            .map(|repo| repo.id.clone())
+    }
+
+    /// Set or clear a repository's display alias. The folder on disk is never
+    /// renamed.
+    pub fn set_repo_alias(&self, repo_id: &str, alias: Option<String>) -> Result<()> {
+        let repo_id = repo_id.to_string();
+        self.update_now(move |state| repos::set_alias(state, &repo_id, alias.as_deref()))
+    }
+
+    /// Record that `repo_id` was opened, feeding the Recent sort. Debounced:
+    /// opening a repository is a frequent, low-priority preference change.
+    pub fn touch_repo_opened(&self, repo_id: &str) -> Result<()> {
+        let repo_id = repo_id.to_string();
+        self.update_debounced(move |state| {
+            repos::touch_opened(state, &repo_id);
+            Ok(())
+        })
+    }
+
     /// `git fetch --prune` for one repo. The caller re-scans the workspace once
     /// this returns.
     pub fn fetch(&self, repo_id: &str) -> Result<()> {
@@ -330,7 +361,7 @@ impl Backend {
     /// every event. Call [`Backend::flush_state`] before quitting.
     pub fn set_ui_settings(&self, settings: &UiSettings) -> Result<()> {
         let settings = settings.clone();
-        repos::update_state_debounced(move |state| {
+        self.update_debounced(move |state| {
             sets_ui_settings_in(state, &settings)
                 .map_err(|error| vantage_core::AppError::other(error.to_string()))
         })
@@ -339,7 +370,10 @@ impl Backend {
 
     /// Wait for queued preference writes to reach disk.
     pub fn flush_state(&self) -> Result<()> {
-        repos::flush_state().context("flush the workspace state")
+        match &self.persistence {
+            Some(persistence) => persistence.flush().context("flush the workspace state"),
+            None => repos::flush_state().context("flush the workspace state"),
+        }
     }
 
     /// The oldest asynchronous persistence problem, if any. The UI polls this
@@ -936,6 +970,20 @@ impl Backend {
         }
     }
 
+    /// Apply a low-priority mutation through the same persistence handle as
+    /// [`Backend::update_now`], coalesced with nearby writes.
+    fn update_debounced<F>(&self, update: F) -> Result<()>
+    where
+        F: FnOnce(&mut PersistedState) -> Result<(), vantage_core::AppError> + Send + 'static,
+    {
+        match &self.persistence {
+            Some(persistence) => persistence
+                .update_debounced(update)
+                .context("save the workspace state"),
+            None => repos::update_state_debounced(update).context("save the workspace state"),
+        }
+    }
+
     /// Move grouping settings written under the pre-rename key to
     /// [`EXTRA_KEY`], once, at startup.
     ///
@@ -974,7 +1022,7 @@ impl Backend {
             .runtime
             .block_on(query_repo_overview(&self.runner, &entry.id, &path));
         if let Some(error) = snapshot.status.error.as_deref() {
-            return Err(format!("{}: {error}", entry.name));
+            return Err(format!("{}: {error}", entry.display_name()));
         }
         Ok(repo_map::map_repo(
             &self.runtime,

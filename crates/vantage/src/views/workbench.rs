@@ -957,6 +957,8 @@ impl VantageApp {
 
         let repo_id = repo.id.clone();
         let file_path = file.path.clone();
+        let open_repo_id = repo.id.clone();
+        let open_path = file.path.clone();
         let preview_repo = repo.id.clone();
         let preview_file = file.clone();
         let select_path = file.path.clone();
@@ -988,7 +990,13 @@ impl VantageApp {
                 cx.new(|_| crate::ui::TextTooltip::new(theme, tooltip_path.clone()))
                     .into()
             })
-            .on_click(cx.listener(move |this, _e, _w, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                // Double-click is the shortcut for "edit this file"; the first
+                // click already selected it, so keep single clicks as preview.
+                if event.click_count() == 2 {
+                    this.open_repo_file_in_editor(&open_repo_id, &open_path, false, cx);
+                    return;
+                }
                 if this.expanded_file.as_deref() != Some(select_path.as_str()) {
                     this.expanded_file = Some(select_path.clone());
                     this.request_file_preview(preview_repo.clone(), &preview_file, cx);

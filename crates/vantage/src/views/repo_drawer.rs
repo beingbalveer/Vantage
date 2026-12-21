@@ -865,6 +865,7 @@ mod tests {
         Repository {
             id: "repo-1".to_string(),
             name: "vantage".to_string(),
+            alias: None,
             workspace: "Projects".to_string(),
             local_path: "/tmp/vantage".to_string(),
             head_sha: None,
@@ -879,6 +880,7 @@ mod tests {
             is_detached: false,
             last_activity_label: "2m ago".to_string(),
             last_activity_minutes: 2,
+            last_opened_minutes: None,
             uncommitted_files: Vec::new(),
             branches: Vec::new(),
             recent_commits: Vec::new(),

@@ -883,9 +883,13 @@ pub enum FieldId {
     ModalCustomGroup,
     SettingsBranch,
     SettingsEditor,
+    /// Second, one-off editor offered on files.
+    SettingsAlternateEditor,
     CommitMessage,
     CommitBody,
     BranchName,
+    /// Display alias of the repository the rename dialog is for.
+    RepoAlias,
     CloneUrl,
     CloneParent,
     NewRepoName,
@@ -903,7 +907,9 @@ impl FieldId {
             Self::ModalPath
                 | Self::ModalCustomGroup
                 | Self::SettingsBranch
+                | Self::SettingsAlternateEditor
                 | Self::BranchName
+                | Self::RepoAlias
                 | Self::CloneUrl
                 | Self::CloneParent
                 | Self::NewRepoName
@@ -1013,6 +1019,8 @@ pub struct VantageApp {
     settings_branch_focus: FocusHandle,
     pub settings_editor_field: FieldState,
     settings_editor_focus: FocusHandle,
+    pub settings_alternate_editor_field: FieldState,
+    settings_alternate_editor_focus: FocusHandle,
 
     pub backend: Option<std::sync::Arc<Backend>>,
     pub assignments: std::collections::BTreeMap<String, String>,
@@ -1025,6 +1033,10 @@ pub struct VantageApp {
     commit_body_focus: FocusHandle,
     /// A branch action waiting for its name or confirmation.
     pub branch_prompt: Option<BranchPrompt>,
+    /// Repository whose display alias is being edited, if any.
+    pub alias_prompt: Option<AliasPrompt>,
+    alias_field: FieldState,
+    alias_focus: FocusHandle,
     /// A destructive action waiting for its confirm.
     pub confirm: Option<ConfirmPrompt>,
     /// Stash list dialog: repository and its entries.
@@ -1244,6 +1256,8 @@ impl VantageApp {
             settings_branch_focus: cx.focus_handle(),
             settings_editor_field: FieldState::new(),
             settings_editor_focus: cx.focus_handle(),
+            settings_alternate_editor_field: FieldState::new(),
+            settings_alternate_editor_focus: cx.focus_handle(),
 
             backend,
             assignments,
@@ -1253,6 +1267,9 @@ impl VantageApp {
             context_menu: None,
             commit_body_focus: cx.focus_handle(),
             branch_prompt: None,
+            alias_prompt: None,
+            alias_field: FieldState::new(),
+            alias_focus: cx.focus_handle(),
             confirm: None,
             stash_modal: None,
             is_clone_modal_open: false,
@@ -1715,7 +1732,13 @@ impl VantageApp {
         }
 
         match self.settings.sort {
-            SortOrder::Recent => list.sort_by_key(|repo| repo.last_activity_minutes),
+            // Most recently opened first; repositories never opened fall back
+            // to their newest commit activity.
+            SortOrder::Recent => list.sort_by(|a, b| {
+                recent_key(a)
+                    .cmp(&recent_key(b))
+                    .then_with(|| a.name.cmp(&b.name))
+            }),
             SortOrder::Name => list.sort_by(|a, b| a.name.cmp(&b.name)),
             SortOrder::Attention => list.sort_by(|a, b| {
                 attention_rank(a)
@@ -2130,13 +2153,28 @@ impl VantageApp {
         // The workbench already shows the working tree, so opening a
         // workspace must not also force the details panel over the canvas.
         let panel_was_open = self.settings.right_panel_open;
+        let opened = id.clone();
         self.select_repo(id, cx);
         if !panel_was_open {
             self.settings.right_panel_open = false;
             self.save_settings(cx);
         }
         self.active_section = NavSection::Changes;
+        self.mark_repo_opened(opened);
         cx.notify();
+    }
+
+    /// Record an open for the Recent sort: the row moves to the front now and
+    /// the timestamp is persisted in the background.
+    fn mark_repo_opened(&mut self, repo_id: String) {
+        if let Some(repo) = self.repos.iter_mut().find(|repo| repo.id == repo_id) {
+            repo.last_opened_minutes = Some(0);
+        }
+        if let Some(backend) = &self.backend {
+            if let Err(error) = backend.touch_repo_opened(&repo_id) {
+                eprintln!("failed to record the last-opened time: {error:#}");
+            }
+        }
     }
 
     /// Paths a commit from this pane would include, in list order.
@@ -2367,6 +2405,8 @@ impl VantageApp {
             .set(self.settings.default_branch.clone());
         self.settings_editor_field
             .set(self.settings.editor_command.clone());
+        self.settings_alternate_editor_field
+            .set(self.settings.alternate_editor_command.clone());
         self.diagnostics = Some(Diagnostics::collect(&self.state_path()));
         self.refresh_state_backups();
         cx.notify();
@@ -2521,6 +2561,21 @@ impl VantageApp {
         self.show_toast("Editor saved", cx);
     }
 
+    pub fn commit_settings_alternate_editor(&mut self, cx: &mut Context<Self>) {
+        let command = self
+            .settings_alternate_editor_field
+            .value
+            .trim()
+            .to_string();
+        if let Err(error) = vantage_core::detect::validate_editor_command(&command) {
+            self.show_toast(format!("Could not save the alternate editor: {error}"), cx);
+            return;
+        }
+        self.settings.alternate_editor_command = command;
+        self.save_settings(cx);
+        self.show_toast("Alternate editor saved", cx);
+    }
+
     pub fn reset_settings(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
         self.settings = UiSettings::default();
         self.sidebar_collapsed = false;
@@ -2528,6 +2583,8 @@ impl VantageApp {
             .set(self.settings.default_branch.clone());
         self.settings_editor_field
             .set(self.settings.editor_command.clone());
+        self.settings_alternate_editor_field
+            .set(self.settings.alternate_editor_command.clone());
         self.settings_reset_confirm = false;
         self.apply_theme(appearance);
         self.apply_font_sizes();
@@ -3273,6 +3330,7 @@ impl VantageApp {
         self.context_menu = Some(ContextMenu::File {
             repo_id: repo_id.to_string(),
             path: path.to_string(),
+            has_alternate: !self.settings.alternate_editor_command.trim().is_empty(),
             x,
             y,
         });
@@ -3334,6 +3392,13 @@ impl VantageApp {
             ContextAction::RevealInFinder { repo_id } => self.reveal_repo(repo_id, cx),
             ContextAction::OpenInTerminal { repo_id } => self.open_repo_terminal(repo_id, cx),
             ContextAction::OpenInEditor { repo_id } => self.open_repo_editor(repo_id, cx),
+            ContextAction::RenameRepo { repo_id } => self.start_alias_prompt(repo_id, cx),
+            ContextAction::OpenFileInEditor { repo_id, path } => {
+                self.open_repo_file_in_editor(repo_id, path, false, cx);
+            }
+            ContextAction::OpenFileInAlternateEditor { repo_id, path } => {
+                self.open_repo_file_in_editor(repo_id, path, true, cx);
+            }
             ContextAction::CloseDetailsPanel { .. } => {
                 self.context_menu = None;
                 self.close_right_panel(cx);
@@ -4306,9 +4371,38 @@ impl VantageApp {
 
     /// Open any repository path in the configured editor.
     pub fn open_in_editor(&mut self, path: String, cx: &mut Context<Self>) {
+        self.open_in_editor_with(path, false, cx);
+    }
+
+    /// Open a file from the diff/file list in the editor. `alternate` uses the
+    /// one-off alternate command from Settings.
+    pub fn open_repo_file_in_editor(
+        &mut self,
+        repo_id: &str,
+        file_path: &str,
+        alternate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id) else {
+            return;
+        };
+        let full = expand_home(&repo.local_path).join(file_path);
+        self.open_in_editor_with(full.to_string_lossy().to_string(), alternate, cx);
+    }
+
+    fn open_in_editor_with(&mut self, path: String, alternate: bool, cx: &mut Context<Self>) {
         self.context_menu = None;
         let path = expand_home(&path);
-        let preference = self.settings.editor_command.clone();
+        let preference = if alternate {
+            let command = self.settings.alternate_editor_command.clone();
+            if command.trim().is_empty() {
+                self.show_toast("No alternate editor is configured", cx);
+                return;
+            }
+            command
+        } else {
+            self.settings.editor_command.clone()
+        };
         match spawn_external(vantage_core::detect::open_editor_at(
             &path,
             Some(&preference),
@@ -4515,6 +4609,90 @@ impl VantageApp {
         self.branch_field.clear();
         self.restore_focus = true;
         self.run_repo_op(&repo, cx, RepoOp::Branch, RepoOpReport::new(ok, fail), op);
+    }
+
+    /// Open the display-name dialog for `repo_id`, pre-filled with its alias.
+    ///
+    /// Only the name Vantage shows changes; the folder on disk keeps its name.
+    pub fn start_alias_prompt(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.alias_field.clear();
+        if let Some(alias) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == repo_id)
+            .and_then(|repo| repo.alias.clone())
+        {
+            self.alias_field.set(alias);
+        }
+        self.alias_prompt = Some(AliasPrompt {
+            repo_id: repo_id.to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_alias_prompt(&mut self, cx: &mut Context<Self>) {
+        self.alias_prompt = None;
+        self.alias_field.clear();
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    /// Save the typed alias, or clear it when the field is empty.
+    pub fn submit_alias_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.alias_prompt.clone() else {
+            return;
+        };
+        let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned()
+        else {
+            self.alias_prompt = None;
+            self.alias_field.clear();
+            self.show_toast(
+                "The repository for this rename is no longer in the workspace. Nothing was changed.",
+                cx,
+            );
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            self.show_error_toast("The Git engine is unavailable.", cx);
+            return;
+        };
+
+        let typed = self.alias_field.value.trim().to_string();
+        let alias = if typed.is_empty() {
+            None
+        } else {
+            Some(typed.clone())
+        };
+        if let Err(error) = backend.set_repo_alias(&repo.id, alias.clone()) {
+            self.show_error_toast(format!("Could not rename {}: {error}", repo.name), cx);
+            return;
+        }
+
+        // Clearing falls back to the folder name, which is the last component
+        // of the stored path.
+        let folder = std::path::Path::new(&repo.local_path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| repo.name.clone());
+        let display = alias.clone().unwrap_or(folder);
+        if let Some(row) = self.repos.iter_mut().find(|row| row.id == repo.id) {
+            row.alias = alias.clone();
+            row.name = display.clone();
+        }
+
+        self.alias_prompt = None;
+        self.alias_field.clear();
+        self.restore_focus = true;
+        match alias {
+            Some(_) => self.show_toast(format!("Renamed to {display}"), cx),
+            None => self.show_toast(format!("Using the folder name {display}"), cx),
+        }
     }
 
     /// Delete a branch, trying the normal `-d` first. When git refuses because
@@ -5179,6 +5357,87 @@ impl VantageApp {
             .into_any_element()
     }
 
+    /// Small dialog for renaming a repository in the workspace list. The
+    /// folder on disk is not touched.
+    fn render_alias_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let Some(prompt) = self.alias_prompt.clone() else {
+            return div().into_any_element();
+        };
+        if !self.alias_focus.is_focused(window) && !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.alias_focus);
+        }
+
+        let title = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .map(|repo| format!("Rename {}", repo.name))
+            .unwrap_or_else(|| "Rename repository".to_string());
+
+        let body = overlay_content()
+            .child(crate::ui::field_label(&theme, "Display name"))
+            .child(self.text_field(
+                FieldId::RepoAlias,
+                "Leave empty to use the folder name",
+                crate::ui::FieldVariant::Form,
+                window,
+                cx,
+            ))
+            .child(crate::ui::keyboard_hint(
+                &theme,
+                "Enter saves · Esc cancels · empty clears",
+            ))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(W_MEDIUM)
+                    .text_color(t.muted)
+                    .child("Only the name shown in Vantage changes; the folder stays where it is."),
+            );
+
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.cancel_alias_prompt(cx)),
+            )
+            .child(
+                overlay_card(&theme, 420.0)
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, title))
+                    .child(body)
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("alias-modal-cancel")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.cancel_alias_prompt(cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                crate::ui::primary_button(&theme, "Save", None)
+                                    .id("alias-modal-save")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.submit_alias_prompt(cx)
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Rewrite the tip commit instead of making a new one: both message fields
     /// are pre-filled from the commit so an untouched amend keeps its body.
     pub fn begin_amend(&mut self, subject: &str, body: &str, cx: &mut Context<Self>) {
@@ -5713,6 +5972,157 @@ impl VantageApp {
         cx.notify();
     }
 
+    /// Add every Git repository found under `paths` (folders dropped on the
+    /// window, or paths given on the command line).
+    ///
+    /// Each folder is scanned one level deep, exactly like the folder picker,
+    /// so dropping a workspace folder adds the repositories inside it. Paths
+    /// that are not folders, hold no repository, or are already known are
+    /// reported together with git's own failures instead of sinking the batch.
+    pub fn add_repos_from_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        group: Option<String>,
+        open_first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.show_error_toast("The Git engine is unavailable.", cx);
+            return;
+        };
+        let group = group.map(|name| self.ensure_group(&name));
+
+        cx.spawn(async move |this, cx| {
+            let (outcome, mut skipped) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut candidates: Vec<PathBuf> = Vec::new();
+                    let mut seen = HashSet::new();
+                    let mut skipped: Vec<String> = Vec::new();
+                    for path in &paths {
+                        if !path.is_dir() {
+                            skipped.push(format!("{}: not a folder", path.display()));
+                            continue;
+                        }
+                        let scan = backend.scan_repositories(path);
+                        if scan.scanned == 0 {
+                            skipped.push(format!("{}: no Git repositories", path.display()));
+                            continue;
+                        }
+                        let mut fresh = 0;
+                        for repo in scan.repositories {
+                            if seen.insert(repo.clone()) {
+                                candidates.push(repo);
+                                fresh += 1;
+                            }
+                        }
+                        if fresh == 0 {
+                            skipped.push(format!("{}: already added", path.display()));
+                        }
+                    }
+                    if candidates.is_empty() {
+                        return (None, skipped);
+                    }
+                    let requested: Vec<String> = candidates
+                        .iter()
+                        .map(|path| path.to_string_lossy().to_string())
+                        .collect();
+                    (Some(backend.add_repos(&requested)), skipped)
+                })
+                .await;
+
+            this.update(cx, |app, cx| {
+                let outcome = match outcome {
+                    Some(Ok(outcome)) => outcome,
+                    Some(Err(error)) => {
+                        app.show_error_toast(
+                            format!("Could not add the repositories: {error}"),
+                            cx,
+                        );
+                        return;
+                    }
+                    None => {
+                        app.show_error_toast(
+                            format!("Nothing was added. {}", skipped.join(" · ")),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+
+                let added = outcome.repositories.len();
+                let group = group.unwrap_or_else(|| UNGROUPED_GROUP.to_string());
+                let resolved_group = app.ensure_group(&group);
+                let first = outcome
+                    .repositories
+                    .first()
+                    .map(|repository| repository.id.clone());
+                for mut repository in outcome.repositories.into_iter().rev() {
+                    repository.workspace = resolved_group.clone();
+                    app.repos.retain(|repo| repo.id != repository.id);
+                    app.repos.insert(0, repository);
+                }
+                for (path, message) in outcome.failures {
+                    skipped.push(format!("{path}: {message}"));
+                }
+
+                if added > 0 {
+                    app.persist(cx);
+                    if open_first {
+                        if let Some(id) = first {
+                            app.open_workspace(id, cx);
+                        }
+                    }
+                    let message = if added == 1 {
+                        format!("Added 1 repository to {resolved_group}")
+                    } else {
+                        format!("Added {added} repositories to {resolved_group}")
+                    };
+                    if skipped.is_empty() {
+                        app.show_toast(message, cx);
+                    } else {
+                        app.show_error_toast(
+                            format!(
+                                "{message}. Skipped {}: {}",
+                                skipped.len(),
+                                skipped.join(" · ")
+                            ),
+                            cx,
+                        );
+                    }
+                } else {
+                    app.show_error_toast(format!("Nothing was added. {}", skipped.join(" · ")), cx);
+                }
+                app.start_scan(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Handle paths passed on the command line: open the first repository,
+    /// adding it to the workspace first when it is new.
+    pub fn open_launch_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut paths = paths;
+        if paths.is_empty() {
+            return;
+        }
+        let first = expand_home(&paths[0].to_string_lossy());
+        if let Some(backend) = &self.backend {
+            if let Some(id) = backend.known_repo_id(&first) {
+                paths.remove(0);
+                self.open_workspace(id, cx);
+            }
+        }
+        if !paths.is_empty() {
+            let open_first = self.selected_repo_id.is_none();
+            self.add_repos_from_paths(paths, None, open_first, cx);
+        }
+    }
+
     /// Native folder picker for the repository path (the modal's "Browse" button).
     pub fn browse_for_repo(&mut self, cx: &mut Context<Self>) {
         if self.modal_is_adding {
@@ -6089,6 +6499,7 @@ impl VantageApp {
             || self.stash_modal.is_some()
             || self.confirm.is_some()
             || self.branch_prompt.is_some()
+            || self.alias_prompt.is_some()
     }
 
     /// The repository tiles are on screen and can take list navigation.
@@ -6127,9 +6538,12 @@ impl VantageApp {
             FieldId::ModalPath,
             FieldId::ModalCustomGroup,
             FieldId::SettingsBranch,
+            FieldId::SettingsEditor,
+            FieldId::SettingsAlternateEditor,
             FieldId::CommitMessage,
             FieldId::CommitBody,
             FieldId::BranchName,
+            FieldId::RepoAlias,
             FieldId::CloneUrl,
             FieldId::CloneParent,
             FieldId::NewRepoName,
@@ -6161,12 +6575,15 @@ impl VantageApp {
             FocusTarget::Field(id) => match id {
                 FieldId::NewGroup => self.is_adding_group,
                 FieldId::ModalPath | FieldId::ModalCustomGroup => self.is_add_modal_open,
-                FieldId::SettingsBranch | FieldId::SettingsEditor => self.is_settings_open,
+                FieldId::SettingsBranch
+                | FieldId::SettingsEditor
+                | FieldId::SettingsAlternateEditor => self.is_settings_open,
                 FieldId::CommitMessage | FieldId::CommitBody => self.commit_bar_visible(),
                 FieldId::BranchName => matches!(
                     self.branch_prompt.as_ref().map(|prompt| &prompt.kind),
                     Some(BranchPromptKind::Create { .. } | BranchPromptKind::Rename { .. })
                 ),
+                FieldId::RepoAlias => self.alias_prompt.is_some(),
                 FieldId::CloneUrl | FieldId::CloneParent => self.is_clone_modal_open,
                 FieldId::NewRepoName | FieldId::NewRepoParent => self.is_new_repo_modal_open,
                 FieldId::RepoSearch => self.repo_list_visible(),
@@ -6307,6 +6724,8 @@ impl VantageApp {
             self.close_add_modal(cx);
         } else if self.branch_prompt.is_some() {
             self.cancel_branch_prompt(cx);
+        } else if self.alias_prompt.is_some() {
+            self.cancel_alias_prompt(cx);
         } else if self.confirm.is_some() {
             self.cancel_confirm(cx);
         } else if self.is_clone_modal_open {
@@ -6352,7 +6771,9 @@ impl VantageApp {
             FieldId::CommitMessage => &mut self.composers.active_mut().message,
             FieldId::CommitBody => &mut self.composers.active_mut().body,
             FieldId::SettingsEditor => &mut self.settings_editor_field,
+            FieldId::SettingsAlternateEditor => &mut self.settings_alternate_editor_field,
             FieldId::BranchName => &mut self.branch_field,
+            FieldId::RepoAlias => &mut self.alias_field,
             FieldId::CloneUrl => &mut self.clone_url,
             FieldId::CloneParent => &mut self.clone_parent,
             FieldId::NewRepoName => &mut self.new_repo_name,
@@ -6370,7 +6791,9 @@ impl VantageApp {
             FieldId::CommitMessage => &self.composers.active().message,
             FieldId::CommitBody => &self.composers.active().body,
             FieldId::SettingsEditor => &self.settings_editor_field,
+            FieldId::SettingsAlternateEditor => &self.settings_alternate_editor_field,
             FieldId::BranchName => &self.branch_field,
+            FieldId::RepoAlias => &self.alias_field,
             FieldId::CloneUrl => &self.clone_url,
             FieldId::CloneParent => &self.clone_parent,
             FieldId::NewRepoName => &self.new_repo_name,
@@ -6386,9 +6809,11 @@ impl VantageApp {
             FieldId::ModalCustomGroup => self.modal_custom_group_focus.clone(),
             FieldId::SettingsBranch => self.settings_branch_focus.clone(),
             FieldId::SettingsEditor => self.settings_editor_focus.clone(),
+            FieldId::SettingsAlternateEditor => self.settings_alternate_editor_focus.clone(),
             FieldId::CommitMessage => self.commit_focus.clone(),
             FieldId::CommitBody => self.commit_body_focus.clone(),
             FieldId::BranchName => self.branch_focus.clone(),
+            FieldId::RepoAlias => self.alias_focus.clone(),
             FieldId::CloneUrl => self.clone_url_focus.clone(),
             FieldId::CloneParent => self.clone_parent_focus.clone(),
             FieldId::NewRepoName => self.new_repo_name_focus.clone(),
@@ -6452,6 +6877,10 @@ impl VantageApp {
             cx.notify();
             return;
         }
+        if id == FieldId::RepoAlias {
+            self.cancel_alias_prompt(cx);
+            return;
+        }
         if id == FieldId::CommitMessage && self.composer().amending {
             self.cancel_amend(cx);
             return;
@@ -6490,8 +6919,10 @@ impl VantageApp {
             }
             FieldId::SettingsBranch => self.commit_settings_branch(cx),
             FieldId::SettingsEditor => self.commit_settings_editor(cx),
+            FieldId::SettingsAlternateEditor => self.commit_settings_alternate_editor(cx),
             FieldId::CommitMessage => self.commit_selected(cx),
             FieldId::BranchName => self.submit_branch_prompt(cx),
+            FieldId::RepoAlias => self.submit_alias_prompt(cx),
             FieldId::CommitBody => self.commit_selected(cx),
             FieldId::CloneUrl => self.submit_clone(cx),
             FieldId::CloneParent => self.submit_clone(cx),
@@ -6622,7 +7053,18 @@ impl Render for VantageApp {
                     cx.notify();
                 }),
             )
-            .on_key_down(cx.listener(Self::handle_root_key));
+            .on_key_down(cx.listener(Self::handle_root_key))
+            // Finder drops arrive as ExternalPaths on the window root; every
+            // folder is scanned for repositories and the batch is added at
+            // once. Dropping a single repository folder adds just it.
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, _window, cx| {
+                    // Dropping while a group is being viewed files the new
+                    // repositories there, like the add dialog's group default.
+                    let group = (this.active_group != "All").then(|| this.active_group.clone());
+                    this.add_repos_from_paths(paths.paths().to_vec(), group, false, cx);
+                },
+            ));
 
         // A transparent full-window catcher behind the deferred group menu:
         // any press outside the menu closes it. The menu itself is painted in
@@ -6762,6 +7204,10 @@ impl Render for VantageApp {
         }
         if self.branch_prompt.is_some() {
             let modal = self.render_branch_modal(window, cx);
+            root = root.child(deferred(modal));
+        }
+        if self.alias_prompt.is_some() {
+            let modal = self.render_alias_modal(window, cx);
             root = root.child(deferred(modal));
         }
         if self.is_add_modal_open {
@@ -6990,6 +7436,12 @@ fn apply_commit_result(
     true
 }
 
+/// The repository whose display alias is being edited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AliasPrompt {
+    pub repo_id: String,
+}
+
 /// An in-progress branch action, answered by the inline row in the Branches tab.
 ///
 /// `repo_id` is captured when the prompt opens. Submission always resolves that
@@ -7078,6 +7530,8 @@ pub enum ContextMenu {
     File {
         repo_id: String,
         path: String,
+        /// An alternate editor is configured, so its one-off action applies.
+        has_alternate: bool,
         x: f32,
         y: f32,
     },
@@ -7115,16 +7569,32 @@ impl ContextMenu {
     /// cannot drift from what a click actually does.
     fn rows(&self) -> Vec<ContextMenuRow> {
         let actions: Vec<ContextAction> = match self {
-            Self::File { repo_id, path, .. } => vec![
-                ContextAction::IgnoreFile {
+            Self::File {
+                repo_id,
+                path,
+                has_alternate,
+                ..
+            } => {
+                let mut actions = vec![ContextAction::OpenFileInEditor {
                     repo_id: repo_id.clone(),
                     path: path.clone(),
-                },
-                ContextAction::DiscardFile {
+                }];
+                if *has_alternate {
+                    actions.push(ContextAction::OpenFileInAlternateEditor {
+                        repo_id: repo_id.clone(),
+                        path: path.clone(),
+                    });
+                }
+                actions.push(ContextAction::IgnoreFile {
                     repo_id: repo_id.clone(),
                     path: path.clone(),
-                },
-            ],
+                });
+                actions.push(ContextAction::DiscardFile {
+                    repo_id: repo_id.clone(),
+                    path: path.clone(),
+                });
+                actions
+            }
             Self::Repo {
                 repo_id,
                 uncommitted,
@@ -7177,6 +7647,11 @@ impl ContextMenu {
                         repo_id: repo_id.clone(),
                     });
                 }
+                // Renaming is a workspace action, so it stays available from
+                // the working-tree menu too.
+                actions.push(ContextAction::RenameRepo {
+                    repo_id: repo_id.clone(),
+                });
                 if *from_inspector {
                     actions.push(ContextAction::CloseDetailsPanel {
                         repo_id: repo_id.clone(),
@@ -7272,6 +7747,17 @@ impl ContextMenu {
 /// a label can never silently disable an action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextAction {
+    OpenFileInEditor {
+        repo_id: String,
+        path: String,
+    },
+    OpenFileInAlternateEditor {
+        repo_id: String,
+        path: String,
+    },
+    RenameRepo {
+        repo_id: String,
+    },
     IgnoreFile {
         repo_id: String,
         path: String,
@@ -7356,6 +7842,9 @@ impl ContextAction {
     /// The row text this action shows.
     fn label(&self) -> &'static str {
         match self {
+            Self::OpenFileInEditor { .. } => "Open in editor",
+            Self::OpenFileInAlternateEditor { .. } => "Open in alternate editor",
+            Self::RenameRepo { .. } => "Rename repository…",
             Self::IgnoreFile { .. } => "Add to .gitignore",
             Self::DiscardFile { .. } => "Discard changes",
             Self::StashAll { .. } => "Stash all changes",
@@ -7395,7 +7884,10 @@ impl ContextAction {
     #[cfg(test)]
     fn repo_id(&self) -> &str {
         match self {
-            Self::IgnoreFile { repo_id, .. }
+            Self::OpenFileInEditor { repo_id, .. }
+            | Self::OpenFileInAlternateEditor { repo_id, .. }
+            | Self::RenameRepo { repo_id }
+            | Self::IgnoreFile { repo_id, .. }
             | Self::DiscardFile { repo_id, .. }
             | Self::StashAll { repo_id }
             | Self::RestoreStash { repo_id }
@@ -7559,6 +8051,19 @@ fn attention_rank(repo: &Repository) -> (u8, i64) {
         4
     };
     (rank, repo.last_activity_minutes)
+}
+
+/// Sort key for "Recent": minutes since the repository was last opened, or
+/// its commit activity for one that was never opened. Lower is more recent.
+pub(crate) fn recent_key(repo: &Repository) -> (i64, i64) {
+    // A repository with no commits has no useful activity age; it belongs at
+    // the end instead of pretending to be brand new.
+    let activity = if repo.last_activity_label == "no commits" {
+        i64::MAX
+    } else {
+        repo.last_activity_minutes
+    };
+    (repo.last_opened_minutes.unwrap_or(activity), activity)
 }
 
 /// A repository with nothing to look at: no changes, nothing unpushed, not
@@ -7779,6 +8284,7 @@ mod tests {
         Repository {
             id: "repo-1".to_string(),
             name: "fixture".to_string(),
+            alias: None,
             workspace: "Ungrouped".to_string(),
             local_path: "/tmp/fixture".to_string(),
             head_sha: Some("abc1234".to_string()),
@@ -7793,6 +8299,7 @@ mod tests {
             is_detached: false,
             last_activity_label: "just now".to_string(),
             last_activity_minutes: 0,
+            last_opened_minutes: None,
             uncommitted_files: files,
             branches: Vec::new(),
             recent_commits: Vec::new(),
@@ -8516,6 +9023,75 @@ mod tests {
             });
         });
         (app, window)
+    }
+
+    /// A window whose persistence points at a temporary state file, so a test
+    /// can exercise save paths without touching the real workspace.
+    fn open_window_with_state<'a>(
+        cx: &'a mut TestAppContext,
+        name: &str,
+        repos: Vec<Repository>,
+    ) -> (gpui::Entity<VantageApp>, &'a mut VisualTestContext, PathBuf) {
+        let dir = temp_state_dir(name);
+        let state_path = dir.join("state.json");
+        // Seed the backend with the same rows the window shows, so an action
+        // that persists by repo id (rename) resolves in both places.
+        let mut persisted = vantage_core::persist::PersistedState::default();
+        for (index, repo) in repos.iter().enumerate() {
+            let folder = std::path::Path::new(&repo.local_path)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| repo.name.clone());
+            persisted.repos.push(vantage_core::state::RepoEntry {
+                id: repo.id.clone(),
+                path: expand_home(&repo.local_path).to_string_lossy().to_string(),
+                name: folder,
+                alias: repo.alias.clone(),
+                branch: Some(repo.current_branch.clone()),
+                pinned: false,
+                order: index as u32 + 1,
+                marker: None,
+                notes: Vec::new(),
+                last_opened_at: None,
+            });
+        }
+        std::fs::write(&state_path, serde_json::to_string(&persisted).unwrap()).unwrap();
+        let backend = Backend::with_state_path(state_path.clone()).expect("temp backend");
+        let app = cx.new(|cx| VantageApp::build(cx, Some(std::sync::Arc::new(backend)), None));
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        window.update(|_window, cx| crate::menu::install(cx, app.clone()));
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos = repos;
+                app.selected_repo_id = None;
+                app.settings.right_panel_open = false;
+                cx.notify();
+            });
+        });
+        (app, window, state_path)
+    }
+
+    fn read_state(path: &std::path::Path) -> vantage_core::persist::PersistedState {
+        let json = std::fs::read_to_string(path).expect("state file was written");
+        serde_json::from_str(&json).expect("state file is valid")
+    }
+
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn git_init(dir: &std::path::Path) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["init", "-q"])
+            .output()
+            .expect("run git init");
+        assert!(out.status.success(), "git init failed");
     }
 
     fn draw(window: &mut VisualTestContext) {
@@ -9559,6 +10135,7 @@ mod tests {
         ContextMenu::File {
             repo_id: "repo-1".to_string(),
             path: "src/lib.rs".to_string(),
+            has_alternate: false,
             x: 20.0,
             y: 40.0,
         }
@@ -9656,15 +10233,23 @@ mod tests {
     }
 
     #[test]
-    fn file_menu_offers_ignore_and_discard_in_order() {
+    fn file_menu_offers_open_ignore_and_discard_in_order() {
         let menu = file_menu();
         assert_eq!(
             styled_labels(&menu),
-            vec![("Add to .gitignore", false), ("Discard changes", true)]
+            vec![
+                ("Open in editor", false),
+                ("Add to .gitignore", false),
+                ("Discard changes", true),
+            ]
         );
         assert_eq!(
             action_rows(&menu),
             vec![
+                ContextAction::OpenFileInEditor {
+                    repo_id: "repo-1".to_string(),
+                    path: "src/lib.rs".to_string(),
+                },
                 ContextAction::IgnoreFile {
                     repo_id: "repo-1".to_string(),
                     path: "src/lib.rs".to_string(),
@@ -9678,6 +10263,27 @@ mod tests {
     }
 
     #[test]
+    fn the_alternate_editor_row_only_appears_when_one_is_configured() {
+        let menu = ContextMenu::File {
+            repo_id: "repo-1".to_string(),
+            path: "src/lib.rs".to_string(),
+            has_alternate: true,
+            x: 0.0,
+            y: 0.0,
+        };
+        let labels = styled_labels(&menu);
+        assert_eq!(labels[0].0, "Open in editor");
+        assert_eq!(labels[1].0, "Open in alternate editor");
+        assert_eq!(
+            action_rows(&menu)[1],
+            ContextAction::OpenFileInAlternateEditor {
+                repo_id: "repo-1".to_string(),
+                path: "src/lib.rs".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn changes_header_menu_offers_stash_restore_and_discard() {
         let menu = repo_menu(true, 2, 1);
         assert_eq!(
@@ -9686,6 +10292,7 @@ mod tests {
                 ("Stash all changes", false),
                 ("Restore latest stash", false),
                 ("Discard all changes", true),
+                ("Rename repository…", false),
             ]
         );
         assert_eq!(
@@ -9698,6 +10305,9 @@ mod tests {
                     repo_id: "repo-1".to_string(),
                 },
                 ContextAction::DiscardRepo {
+                    repo_id: "repo-1".to_string(),
+                },
+                ContextAction::RenameRepo {
                     repo_id: "repo-1".to_string(),
                 },
             ]
@@ -9717,6 +10327,7 @@ mod tests {
                 ("Reveal in Finder", false),
                 ("Open in Terminal", false),
                 ("Open in editor", false),
+                ("Rename repository…", false),
             ]
         );
         assert_eq!(
@@ -9741,6 +10352,9 @@ mod tests {
                     repo_id: "repo-1".to_string(),
                 },
                 ContextAction::OpenInEditor {
+                    repo_id: "repo-1".to_string(),
+                },
+                ContextAction::RenameRepo {
                     repo_id: "repo-1".to_string(),
                 },
             ]
@@ -10124,6 +10738,231 @@ mod tests {
                 "clearing the search reveals the attention list again"
             );
             cx.notify();
+        });
+    }
+
+    // ---- repository management UX ---------------------------------------
+
+    #[gpui::test]
+    fn renaming_a_repository_changes_only_its_display_name(cx: &mut TestAppContext) {
+        let mut repo = list_repo("repo-1", "alpha", 0);
+        repo.local_path = "/tmp/alpha".to_string();
+        let (app, window, state_path) = open_window_with_state(cx, "alias", vec![repo]);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.start_alias_prompt("repo-1", cx));
+        });
+        draw(window);
+        let field = window.update(|_window, cx| app.read(cx).field_focus(FieldId::RepoAlias));
+        assert!(focused(window, &field), "the rename field opens focused");
+
+        window.simulate_input("Payments API");
+        window.simulate_keystrokes("enter");
+
+        let (name, prompt) = window.update(|_window, cx| {
+            let app = app.read(cx);
+            (app.repos[0].name.clone(), app.alias_prompt.clone())
+        });
+        assert_eq!(name, "Payments API");
+        assert!(prompt.is_none(), "saving closes the dialog");
+        let persisted = read_state(&state_path);
+        assert_eq!(persisted.repos[0].alias.as_deref(), Some("Payments API"));
+        assert_eq!(
+            persisted.repos[0].path, "/tmp/alpha",
+            "renaming keeps the folder path"
+        );
+
+        // Re-opening prefills the alias; emptying the field clears it and the
+        // folder name comes back.
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.start_alias_prompt("repo-1", cx));
+        });
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).alias_field.value.clone()),
+            "Payments API"
+        );
+        window.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.alias_field.clear());
+        });
+        window.simulate_keystrokes("enter");
+
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).repos[0].name.clone()),
+            "alpha",
+            "clearing restores the folder name"
+        );
+        assert_eq!(read_state(&state_path).repos[0].alias, None);
+    }
+
+    #[gpui::test]
+    fn double_clicking_a_changed_file_opens_the_editor(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                // A command that cannot resolve: opening fails with a toast,
+                // which is observable without launching anything.
+                app.settings.editor_command = "definitely-not-an-editor".to_string();
+                app.open_workspace("repo-1".to_string(), cx);
+            });
+        });
+        draw(window);
+
+        let row = window
+            .debug_bounds("workbench-file-src/lib.rs")
+            .expect("the changed file row is drawn");
+
+        window.simulate_click(row.center(), Modifiers::none());
+        assert!(
+            window.update(|_window, cx| app.read(cx).toast.is_none()),
+            "one click only previews the file"
+        );
+
+        window.simulate_event(gpui::MouseDownEvent {
+            position: row.center(),
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        window.simulate_event(gpui::MouseUpEvent {
+            position: row.center(),
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+        });
+
+        let toast = window
+            .update(|_window, cx| app.read(cx).toast.clone())
+            .expect("double-click tried to open the editor");
+        assert!(
+            toast.message.contains("Could not open the editor"),
+            "unexpected toast: {}",
+            toast.message
+        );
+    }
+
+    #[gpui::test]
+    fn a_batch_add_keeps_valid_repositories_and_reports_skipped_paths(cx: &mut TestAppContext) {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let (app, window, _state_path) = open_window_with_state(cx, "batch", Vec::new());
+        let workspace = temp_state_dir("batch_drop");
+        let one = workspace.join("one");
+        let two = workspace.join("two");
+        let plain = workspace.join("plain");
+        for repo in [&one, &two] {
+            std::fs::create_dir_all(repo).unwrap();
+            git_init(repo);
+        }
+        std::fs::create_dir_all(&plain).unwrap();
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.add_repos_from_paths(
+                    vec![workspace.clone(), plain.clone(), workspace.join("missing")],
+                    None,
+                    false,
+                    cx,
+                );
+            });
+        });
+        window.run_until_parked();
+
+        window.update(|_window, cx| {
+            let app = app.read(cx);
+            assert_eq!(app.repos.len(), 2, "both work trees were added");
+            let toast = app.toast.as_ref().expect("the batch reports its result");
+            assert!(
+                toast.message.contains("Added 2 repositories"),
+                "unexpected toast: {}",
+                toast.message
+            );
+            assert!(
+                toast.message.contains("Skipped 2"),
+                "the non-repo and missing paths are reported: {}",
+                toast.message
+            );
+        });
+
+        std::fs::remove_dir_all(&workspace).ok();
+    }
+
+    #[test]
+    fn recent_key_uses_open_time_then_activity() {
+        let mut repo = repo_with(Vec::new());
+        repo.last_activity_minutes = 30;
+        assert_eq!(recent_key(&repo), (30, 30), "never opened: commit activity");
+
+        repo.last_opened_minutes = Some(2);
+        assert_eq!(recent_key(&repo), (2, 30), "an open is more recent");
+
+        repo.last_activity_label = "no commits".to_string();
+        repo.last_opened_minutes = None;
+        repo.last_activity_minutes = 0;
+        assert_eq!(
+            recent_key(&repo),
+            (i64::MAX, i64::MAX),
+            "an empty repository sorts last instead of pretending to be new"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_a_repository_records_it_for_the_recent_sort(cx: &mut TestAppContext) {
+        let (app, window, state_path) =
+            open_window_with_state(cx, "recent", vec![list_repo("repo-1", "alpha", 40)]);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).repos[0].last_opened_minutes),
+            None
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.mark_repo_opened("repo-1".to_string()));
+        });
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).repos[0].last_opened_minutes),
+            Some(0),
+            "the row moves to the front immediately"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.flush_state());
+        });
+        let persisted = read_state(&state_path);
+        assert!(
+            persisted.repos[0].last_opened_at.is_some(),
+            "the open time is persisted for the next launch"
+        );
+    }
+
+    #[gpui::test]
+    fn a_launch_path_opens_a_repository_already_in_the_workspace(cx: &mut TestAppContext) {
+        let mut repo = list_repo("repo-1", "alpha", 5);
+        repo.local_path = "/tmp/alpha".to_string();
+        let (app, window, _state_path) = open_window_with_state(cx, "launch", vec![repo]);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_launch_paths(vec![PathBuf::from("/tmp/alpha")], cx);
+            });
+        });
+        window.run_until_parked();
+
+        window.update(|_window, cx| {
+            let app = app.read(cx);
+            assert_eq!(app.selected_repo_id.as_deref(), Some("repo-1"));
+            assert_eq!(
+                app.active_section,
+                NavSection::Changes,
+                "the path opens the repository's workbench"
+            );
+            assert_eq!(
+                app.repos[0].last_opened_minutes,
+                Some(0),
+                "opening from the CLI feeds the Recent sort"
+            );
         });
     }
 }

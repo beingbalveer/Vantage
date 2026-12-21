@@ -267,6 +267,18 @@ impl VantageApp {
             ),
             self.field_focus(FieldId::SettingsEditor).is_focused(window),
         );
+        let alternate_editor = style_input(
+            &theme,
+            self.text_field(
+                FieldId::SettingsAlternateEditor,
+                "None",
+                FieldVariant::Form,
+                window,
+                cx,
+            ),
+            self.field_focus(FieldId::SettingsAlternateEditor)
+                .is_focused(window),
+        );
 
         vec![
             setting_row(
@@ -306,6 +318,24 @@ impl VantageApp {
                             .on_click(
                                 cx.listener(|this, _e, _w, cx| this.commit_settings_editor(cx)),
                             ),
+                    ),
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
+                "Alternate editor",
+                "A second editor offered as a one-off action on files. Leave empty to hide it.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(300.0)).child(alternate_editor))
+                    .child(
+                        secondary_button(&theme, "Save", None)
+                            .id("settings-save-alternate-editor")
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.commit_settings_alternate_editor(cx)
+                            })),
                     ),
             )
             .into_any_element(),
