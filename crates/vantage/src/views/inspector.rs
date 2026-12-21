@@ -2253,6 +2253,21 @@ impl VantageApp {
                         })
                         .into_any_element()
                     })
+                    .child(if can_pull {
+                        crate::ui::icon_button(
+                            &theme,
+                            "git-merge",
+                            "pull-rebase-selected",
+                            "Pull with rebase (⌘⌥P)",
+                        )
+                        .debug_selector(|| "pull-rebase-selected".to_string())
+                        .on_click(
+                            cx.listener(|this, _e, _w, cx| this.pull_selected_with_rebase(cx)),
+                        )
+                        .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
                     .child(if running == Some(RepoOp::Push) {
                         secondary_button_with(
                             &theme,

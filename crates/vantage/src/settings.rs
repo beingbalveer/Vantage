@@ -5,7 +5,7 @@
 //! contains terminal, viewer and commit settings that v2 does not expose.
 
 use serde::{Deserialize, Serialize};
-use vantage_core::git::refs::PullStrategy;
+use vantage_core::git::refs::{DirtyAction, PullStrategy};
 use vantage_core::persist::PersistedState;
 use vantage_core::state::{validate_branch_name, Theme as LegacyTheme, WindowBounds};
 
@@ -53,6 +53,42 @@ impl DefaultView {
             Self::Overview => NavSection::Overview,
             Self::Attention => NavSection::Attention,
             Self::Changes => NavSection::Changes,
+        }
+    }
+}
+
+/// What switching branches with uncommitted changes does by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckoutDefault {
+    /// Show the switch prompt so the user chooses each time.
+    #[default]
+    Ask,
+    /// Park the changes on the current branch and switch.
+    Leave,
+    /// Let Git carry non-conflicting changes to the new branch.
+    Bring,
+    /// Stash the changes (including untracked files) and switch.
+    Stash,
+}
+
+impl CheckoutDefault {
+    /// The action to run without prompting, or `None` to ask every time.
+    pub fn action(self) -> Option<DirtyAction> {
+        match self {
+            Self::Ask => None,
+            Self::Leave => Some(DirtyAction::Leave),
+            Self::Bring => Some(DirtyAction::Bring),
+            Self::Stash => Some(DirtyAction::Stash),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask every time",
+            Self::Leave => "Leave on current branch",
+            Self::Bring => "Bring to new branch",
+            Self::Stash => "Stash and switch",
         }
     }
 }
@@ -197,6 +233,8 @@ pub struct UiSettings {
     pub fetch_on_launch: bool,
     /// How `Pull` reconciles a branch that diverged from its upstream.
     pub pull_strategy: PullStrategy,
+    /// What happens when switching branches with uncommitted changes.
+    pub checkout_default: CheckoutDefault,
     /// Display fallback for a repository with no commits and no origin HEAD.
     pub default_branch: String,
     /// Command used by Open in Editor. Empty means automatic detection from
@@ -228,6 +266,7 @@ impl Default for UiSettings {
             auto_fetch_minutes: 0,
             fetch_on_launch: false,
             pull_strategy: PullStrategy::FastForward,
+            checkout_default: CheckoutDefault::Ask,
             default_branch: "main".to_string(),
             editor_command: String::new(),
             remember_window: true,
@@ -374,6 +413,7 @@ mod tests {
         assert_eq!(settings.auto_fetch_minutes, 0);
         assert!(!settings.fetch_on_launch);
         assert_eq!(settings.pull_strategy, PullStrategy::FastForward);
+        assert_eq!(settings.checkout_default, CheckoutDefault::Ask);
         assert!(settings.editor_command.is_empty());
         assert!(settings.remember_window);
         assert!(!settings.right_panel_open);
@@ -487,6 +527,7 @@ mod tests {
             editor_command: "code --wait".to_string(),
             remember_window: false,
             pull_strategy: PullStrategy::Rebase,
+            checkout_default: CheckoutDefault::Stash,
             interface_font_size: 16.0,
             commit_font_size: 13.0,
             code_font_size: 14.0,
@@ -516,6 +557,7 @@ mod tests {
         assert_eq!(loaded.editor_command, "code --wait");
         assert!(!loaded.remember_window);
         assert_eq!(loaded.pull_strategy, PullStrategy::Rebase);
+        assert_eq!(loaded.checkout_default, CheckoutDefault::Stash);
         assert_eq!(loaded.interface_font_size, 16.0);
         assert_eq!(loaded.commit_font_size, 13.0);
         assert_eq!(loaded.code_font_size, 14.0);
@@ -538,6 +580,20 @@ mod tests {
         assert_eq!(settings.auto_fetch_minutes, 0);
         assert_eq!(settings.default_branch, "main");
         assert!(settings.window_bounds.is_none());
+    }
+
+    #[test]
+    fn checkout_default_maps_to_dirty_actions() {
+        assert_eq!(CheckoutDefault::Ask.action(), None);
+        assert_eq!(CheckoutDefault::Leave.action(), Some(DirtyAction::Leave));
+        assert_eq!(CheckoutDefault::Bring.action(), Some(DirtyAction::Bring));
+        assert_eq!(CheckoutDefault::Stash.action(), Some(DirtyAction::Stash));
+        let json = serde_json::to_string(&CheckoutDefault::Bring).unwrap();
+        assert_eq!(json, "\"bring\"");
+        assert_eq!(
+            serde_json::from_str::<CheckoutDefault>("\"stash\"").unwrap(),
+            CheckoutDefault::Stash
+        );
     }
 
     #[test]

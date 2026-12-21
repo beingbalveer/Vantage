@@ -548,7 +548,24 @@ impl VantageApp {
             });
         }
 
-        let seg = div()
+        let pull_rebase = can_pull.then(|| {
+            div()
+                .id("workbench-pull-rebase")
+                .debug_selector(|| "workbench-pull-rebase".to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(SEGMENT_RADIUS))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .tooltip(label_tooltip(theme, "Pull with rebase (⌘⌥P)"))
+                .child(icon("git-merge", IconSize::Xs, t.text_secondary))
+                .on_click(cx.listener(|this, _e, _w, cx| this.pull_selected_with_rebase(cx)))
+        });
+
+        let mut seg = div()
             .flex()
             .items_center()
             .h(px(TOOLBAR_CONTROL_HEIGHT))
@@ -560,9 +577,11 @@ impl VantageApp {
             .bg(t.tile)
             .child(fetch)
             .child(segment_separator(t))
-            .child(pull)
-            .child(segment_separator(t))
-            .child(push);
+            .child(pull);
+        if let Some(pull_rebase) = pull_rebase {
+            seg = seg.child(pull_rebase);
+        }
+        seg = seg.child(segment_separator(t)).child(push);
 
         let terminal_path = repo.local_path.clone();
         let terminal =

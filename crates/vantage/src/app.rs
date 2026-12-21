@@ -18,13 +18,15 @@ use crate::model::{
     ChangedFile, FileChangeStatus, NavSection, PreviewLine, RepoSyncState, Repository,
 };
 use crate::settings::{
-    DefaultView, Diagnostics, SettingsSection, SortOrder, ThemeChoice, UiSettings,
+    CheckoutDefault, DefaultView, Diagnostics, SettingsSection, SortOrder, ThemeChoice, UiSettings,
 };
 use crate::theme::{
     alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
+use vantage_core::git::refs::{DirtyAction, PullStrategy};
 use vantage_core::persist::StateBackup;
+use vantage_core::state::CheckoutResult;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -1025,6 +1027,9 @@ pub struct VantageApp {
     commit_body_focus: FocusHandle,
     /// A branch action waiting for its name or confirmation.
     pub branch_prompt: Option<BranchPrompt>,
+    /// A branch switch or creation waiting for the user to choose what happens
+    /// to uncommitted changes.
+    pub checkout_prompt: Option<CheckoutPrompt>,
     /// A destructive action waiting for its confirm.
     pub confirm: Option<ConfirmPrompt>,
     /// Stash list dialog: repository and its entries.
@@ -1253,6 +1258,7 @@ impl VantageApp {
             context_menu: None,
             commit_body_focus: cx.focus_handle(),
             branch_prompt: None,
+            checkout_prompt: None,
             confirm: None,
             stash_modal: None,
             is_clone_modal_open: false,
@@ -2489,6 +2495,12 @@ impl VantageApp {
         cx.notify();
     }
 
+    pub fn set_checkout_default(&mut self, choice: CheckoutDefault, cx: &mut Context<Self>) {
+        self.settings.checkout_default = choice;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
     pub fn set_remember_window(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.remember_window = enabled;
         if !enabled {
@@ -2815,6 +2827,15 @@ impl VantageApp {
         }
     }
 
+    /// Pull the selected repository with an explicit rebase, regardless of the
+    /// default pull strategy in Settings.
+    pub fn pull_selected_with_rebase(&mut self, cx: &mut Context<Self>) {
+        match self.selected_repo().cloned() {
+            Some(repo) => self.pull_repo_with_strategy(&repo, PullStrategy::Rebase, cx),
+            None => self.show_toast("Select a repository first", cx),
+        }
+    }
+
     /// Push the repository currently open in the inspector.
     pub fn push_selected(&mut self, cx: &mut Context<Self>) {
         match self.selected_repo().cloned() {
@@ -2992,35 +3013,203 @@ impl VantageApp {
     }
 
     pub fn switch_branch(&mut self, repo_id: &str, branch_name: &str, cx: &mut Context<Self>) {
+        self.request_checkout(
+            repo_id,
+            CheckoutKind::Checkout {
+                branch: branch_name.to_string(),
+            },
+            cx,
+        );
+    }
+
+    /// Begin checking out a branch or creating one from a ref, asking about
+    /// uncommitted changes according to the saved default.
+    fn request_checkout(&mut self, repo_id: &str, kind: CheckoutKind, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            self.show_toast(
+                "The repository for this switch is no longer in the workspace. Nothing was changed.",
+                cx,
+            );
+            return;
+        };
+        match plan_checkout(&repo, self.settings.checkout_default) {
+            CheckoutDecision::Direct {
+                action,
+                include_untracked,
+            } => self.run_checkout(&repo, kind, action, include_untracked, cx),
+            CheckoutDecision::Ask => {
+                let choice = self
+                    .settings
+                    .checkout_default
+                    .action()
+                    .unwrap_or(DirtyAction::Leave);
+                self.open_checkout_prompt(&repo, kind, None, choice, cx);
+            }
+        }
+    }
+
+    fn open_checkout_prompt(
+        &mut self,
+        repo: &Repository,
+        kind: CheckoutKind,
+        error: Option<String>,
+        choice: DirtyAction,
+        cx: &mut Context<Self>,
+    ) {
+        let source_branch = if repo.is_detached {
+            "detached HEAD".to_string()
+        } else {
+            repo.current_branch.clone()
+        };
+        self.checkout_prompt = Some(CheckoutPrompt {
+            repo_id: repo.id.clone(),
+            source_branch,
+            kind,
+            choice,
+            include_untracked: repo_has_untracked(repo),
+            error,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_checkout_prompt(&mut self, cx: &mut Context<Self>) {
+        self.checkout_prompt = None;
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    pub fn select_checkout_choice(&mut self, choice: DirtyAction, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.checkout_prompt.as_mut() {
+            prompt.choice = choice;
+            prompt.error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_checkout_include_untracked(&mut self, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.checkout_prompt.as_mut() {
+            prompt.include_untracked = !prompt.include_untracked;
+        }
+        cx.notify();
+    }
+
+    pub fn submit_checkout_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.checkout_prompt.take() else {
+            return;
+        };
+        let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned()
+        else {
+            self.show_toast(
+                "The repository for this switch is no longer in the workspace. Nothing was changed.",
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        self.run_checkout(
+            &repo,
+            prompt.kind,
+            prompt.choice,
+            prompt.include_untracked,
+            cx,
+        );
+    }
+
+    fn run_checkout(
+        &mut self,
+        repo: &Repository,
+        kind: CheckoutKind,
+        action: DirtyAction,
+        include_untracked: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let name = self
-            .repos
-            .iter()
-            .find(|repo| repo.id == repo_id)
-            .map(|repo| repo.name.clone())
-            .unwrap_or_else(|| repo_id.to_string());
+        if self.busy_repos.contains_key(&repo.id) {
+            return;
+        }
+        self.busy_repos.insert(repo.id.clone(), RepoOp::Branch);
+        self.checkout_prompt = None;
+        cx.notify();
 
-        let root = self
-            .repos
-            .iter()
-            .find(|repo| repo.id == repo_id)
-            .map(|repo| expand_home(&repo.local_path));
-
-        let id = repo_id.to_string();
-        let branch = branch_name.to_string();
-        let checkout_branch = branch.clone();
+        let id = repo.id.clone();
+        let repo_name = repo.name.clone();
+        let source = if repo.is_detached {
+            "detached HEAD".to_string()
+        } else {
+            repo.current_branch.clone()
+        };
+        let root = Some(expand_home(&repo.local_path));
+        let kind_for_task = kind.clone();
+        let kind_for_update = kind.clone();
         cx.spawn(async move |this, cx| {
+            let task_id = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.checkout(&id, &checkout_branch) })
+                .spawn(async move {
+                    match kind_for_task {
+                        CheckoutKind::Checkout { branch } => {
+                            backend.checkout_with(&task_id, &branch, action, include_untracked)
+                        }
+                        CheckoutKind::CreateBranch {
+                            name,
+                            base,
+                            base_is_commit,
+                        } => {
+                            if !base_is_commit {
+                                let check = BranchPromptKind::Create { base: base.clone() };
+                                validate_branch_prompt(&check, &backend.local_branches(&task_id)?)
+                                    .map_err(anyhow::Error::msg)?;
+                            }
+                            backend.create_branch_with(
+                                &task_id,
+                                &name,
+                                &base,
+                                action,
+                                include_untracked,
+                            )
+                        }
+                    }
+                })
                 .await;
             this.update(cx, |app, cx| {
+                app.busy_repos.remove(&id);
                 match result {
-                    Ok(()) => app.show_toast(format!("Checked out {branch}"), cx),
+                    Ok(outcome) => {
+                        app.invalidate_details(&id);
+                        let message =
+                            checkout_success_message(&kind_for_update, action, &source, &outcome);
+                        app.show_toast(message, cx);
+                    }
                     Err(error) => {
-                        app.show_error_toast(format!("Checkout failed for {name}: {error}"), cx)
+                        if action == DirtyAction::Bring && is_dirty_checkout_error(&error) {
+                            if let Some(repo_now) =
+                                app.repos.iter().find(|repo| repo.id == id).cloned()
+                            {
+                                app.open_checkout_prompt(
+                                    &repo_now,
+                                    kind_for_update.clone(),
+                                    Some(error.to_string()),
+                                    DirtyAction::Stash,
+                                    cx,
+                                );
+                            } else {
+                                app.show_error_toast(
+                                    format!("Could not switch {repo_name}: {error}"),
+                                    cx,
+                                );
+                            }
+                        } else {
+                            app.show_error_toast(
+                                format!("Could not switch {repo_name}: {error}"),
+                                cx,
+                            );
+                        }
                     }
                 }
                 match root {
@@ -3052,16 +3241,34 @@ impl VantageApp {
     /// `git pull` the branch this repository has checked out, reconciled with
     /// the strategy chosen in Settings → Git.
     pub fn pull_repo(&mut self, repo: &Repository, cx: &mut Context<Self>) {
-        let name = repo.name.clone();
         let strategy = self.settings.pull_strategy;
+        self.pull_repo_with_strategy(repo, strategy, cx);
+    }
+
+    /// `git pull` with an explicit strategy. Used by Pull and the Pull with
+    /// rebase convenience action.
+    pub fn pull_repo_with_strategy(
+        &mut self,
+        repo: &Repository,
+        strategy: PullStrategy,
+        cx: &mut Context<Self>,
+    ) {
+        let name = repo.name.clone();
+        let (ok_message, fail_message) = match strategy {
+            PullStrategy::Rebase => (
+                format!("Pulled {} into {name} with rebase", repo.current_branch),
+                format!("Pull with rebase failed for {name}"),
+            ),
+            PullStrategy::FastForward | PullStrategy::Merge => (
+                format!("Pulled {} into {name}", repo.current_branch),
+                format!("Pull failed for {name}"),
+            ),
+        };
         self.run_repo_op(
             repo,
             cx,
             RepoOp::Pull,
-            RepoOpReport::new(
-                format!("Pulled {} into {name}", repo.current_branch),
-                format!("Pull failed for {name}"),
-            ),
+            RepoOpReport::new(ok_message, fail_message),
             move |backend, repo_id| backend.pull(repo_id, strategy),
         );
     }
@@ -3359,6 +3566,17 @@ impl VantageApp {
                     self.start_branch_prompt(
                         repo_id,
                         BranchPromptKind::Create { base: base.clone() },
+                        cx,
+                    );
+                } else {
+                    self.close_file_menu(cx);
+                }
+            }
+            ContextAction::NewBranchFromCommit { repo_id, sha } => {
+                if self.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
+                    self.start_branch_prompt(
+                        repo_id,
+                        BranchPromptKind::CreateFromCommit { sha: sha.clone() },
                         cx,
                     );
                 } else {
@@ -4422,6 +4640,7 @@ impl VantageApp {
         self.context_menu = None;
         match &kind {
             BranchPromptKind::Create { .. }
+            | BranchPromptKind::CreateFromCommit { .. }
             | BranchPromptKind::Delete { .. }
             | BranchPromptKind::ForceDelete { .. } => self.branch_field.clear(),
             BranchPromptKind::Rename { from } => self.branch_field.set(from.clone()),
@@ -4473,24 +4692,44 @@ impl VantageApp {
             return;
         }
 
-        let (ok, fail, op): (String, String, BranchAction) = match &prompt.kind {
-            BranchPromptKind::Create { base } => {
-                if typed.is_empty() {
-                    self.show_toast("Type a branch name first", cx);
-                    return;
-                }
-                let base = base.clone();
-                let check = prompt.kind.clone();
-                (
-                    format!("Created {typed} from {base}"),
-                    format!("Could not create {typed}"),
-                    Box::new(move |backend, id| {
-                        validate_branch_prompt(&check, &backend.local_branches(id)?)
-                            .map_err(anyhow::Error::msg)?;
-                        backend.create_branch(id, &typed, &base)
-                    }),
-                )
+        let create = match &prompt.kind {
+            BranchPromptKind::Create { base } => Some((base.clone(), false)),
+            BranchPromptKind::CreateFromCommit { sha } => Some((sha.clone(), true)),
+            BranchPromptKind::Rename { .. }
+            | BranchPromptKind::Delete { .. }
+            | BranchPromptKind::ForceDelete { .. } => None,
+        };
+        if let Some((base, base_is_commit)) = create {
+            if typed.is_empty() {
+                self.show_toast("Type a branch name first", cx);
+                return;
             }
+            let kind = CheckoutKind::CreateBranch {
+                name: typed,
+                base,
+                base_is_commit,
+            };
+            self.branch_prompt = None;
+            self.branch_field.clear();
+            self.restore_focus = true;
+            match plan_checkout(&repo, self.settings.checkout_default) {
+                CheckoutDecision::Direct {
+                    action,
+                    include_untracked,
+                } => self.run_checkout(&repo, kind, action, include_untracked, cx),
+                CheckoutDecision::Ask => {
+                    let choice = self
+                        .settings
+                        .checkout_default
+                        .action()
+                        .unwrap_or(DirtyAction::Leave);
+                    self.open_checkout_prompt(&repo, kind, None, choice, cx);
+                }
+            }
+            return;
+        }
+
+        let (ok, fail, op): (String, String, BranchAction) = match &prompt.kind {
             BranchPromptKind::Rename { from } => {
                 if typed.is_empty() {
                     self.show_toast("Type a branch name first", cx);
@@ -4508,7 +4747,10 @@ impl VantageApp {
                     }),
                 )
             }
-            BranchPromptKind::Delete { .. } | BranchPromptKind::ForceDelete { .. } => return,
+            BranchPromptKind::Create { .. }
+            | BranchPromptKind::CreateFromCommit { .. }
+            | BranchPromptKind::Delete { .. }
+            | BranchPromptKind::ForceDelete { .. } => return,
         };
 
         self.branch_prompt = None;
@@ -5062,7 +5304,11 @@ impl VantageApp {
         if !self.modal_focus.contains_focused(window, cx) {
             if matches!(
                 self.branch_prompt.as_ref().map(|prompt| &prompt.kind),
-                Some(BranchPromptKind::Create { .. } | BranchPromptKind::Rename { .. })
+                Some(
+                    BranchPromptKind::Create { .. }
+                        | BranchPromptKind::CreateFromCommit { .. }
+                        | BranchPromptKind::Rename { .. }
+                )
             ) {
                 window.focus(&self.branch_focus);
             } else {
@@ -5074,6 +5320,11 @@ impl VantageApp {
             BranchPromptKind::Create { base } => {
                 (format!("New branch from {base}"), "Create branch", false)
             }
+            BranchPromptKind::CreateFromCommit { sha } => (
+                format!("New branch from commit {sha}"),
+                "Create branch",
+                false,
+            ),
             BranchPromptKind::Rename { from } => (format!("Rename {from}"), "Rename", false),
             BranchPromptKind::Delete { name } => (format!("Delete {name}?"), "Delete", true),
             BranchPromptKind::ForceDelete { name } => {
@@ -5171,6 +5422,213 @@ impl VantageApp {
                                     .id("branch-modal-cancel")
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.cancel_branch_prompt(cx)
+                                    })),
+                            )
+                            .child(confirm),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Choose what happens to uncommitted changes before switching or creating
+    /// a branch. Shown when the saved default is "Ask every time", and reopened
+    /// with Git's error when a Bring switch collides with the target.
+    fn render_checkout_modal(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let Some(prompt) = self.checkout_prompt.clone() else {
+            return div().into_any_element();
+        };
+        if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.modal_focus);
+        }
+
+        let repo = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned();
+        let repo_label = repo
+            .as_ref()
+            .map(|repo| repo.name.clone())
+            .unwrap_or_else(|| prompt.repo_id.clone());
+        let changes = repo
+            .as_ref()
+            .map(|repo| repo.uncommitted_files.len())
+            .unwrap_or(0);
+        let untracked = repo.as_ref().is_some_and(repo_has_untracked);
+        let target = prompt.kind.target_name().to_string();
+        let source = prompt.source_branch.clone();
+        let title = match &prompt.kind {
+            CheckoutKind::Checkout { .. } => format!("Switch to {target}?"),
+            CheckoutKind::CreateBranch { .. } => format!("Create {target}?"),
+        };
+
+        let mut body = overlay_content();
+        body = body.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(W_MEDIUM)
+                .text_color(t.muted)
+                .child(format!("Repository: {repo_label}")),
+        );
+        let change_summary = if changes == 1 {
+            format!("1 uncommitted change on {source}")
+        } else if changes > 0 {
+            format!("{changes} uncommitted changes on {source}")
+        } else {
+            format!("uncommitted changes on {source}")
+        };
+        body = body.child(overlay_body(
+            &theme,
+            format!(
+                "There are {change_summary}. Choose what Git should do with them before \
+                 switching to {target}."
+            ),
+        ));
+        if let Some(error) = &prompt.error {
+            body = body.child(
+                overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg).child(
+                    format!("{error} Nothing was switched. Pick another option or cancel."),
+                ),
+            );
+        }
+
+        for action in [DirtyAction::Leave, DirtyAction::Bring, DirtyAction::Stash] {
+            let selected = prompt.choice == action;
+            let (id, selector, option_title, description) = match action {
+                DirtyAction::Leave => (
+                    "checkout-choice-leave",
+                    "checkout-choice-leave",
+                    format!("Leave changes on {source}"),
+                    format!(
+                        "Stash the changes, including untracked files, with a note naming \
+                         {source}; switch, and restore them later from Manage stashes."
+                    ),
+                ),
+                DirtyAction::Bring => (
+                    "checkout-choice-bring",
+                    "checkout-choice-bring",
+                    format!("Bring changes to {target}"),
+                    format!(
+                        "Git switches and carries non-conflicting changes to {target}. If \
+                         {target} has conflicting files, the switch stops and nothing changes."
+                    ),
+                ),
+                DirtyAction::Stash => (
+                    "checkout-choice-stash",
+                    "checkout-choice-stash",
+                    "Stash changes and switch".to_string(),
+                    "Stash the changes, switch, and restore them later from Manage stashes."
+                        .to_string(),
+                ),
+            };
+            body =
+                body.child(
+                    div()
+                        .id(id)
+                        .debug_selector(move || selector.to_string())
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(if selected { t.accent } else { t.line })
+                        .bg(if selected { t.tile } else { t.win })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.hover))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.select_checkout_choice(action, cx)
+                        }))
+                        .child(crate::ui::checkbox(&theme, selected))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(W_SEMIBOLD)
+                                        .text_color(t.text)
+                                        .child(option_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(17.0))
+                                        .text_color(t.muted)
+                                        .child(description),
+                                ),
+                        ),
+                );
+        }
+
+        if untracked && prompt.choice == DirtyAction::Stash {
+            body = body.child(
+                div()
+                    .id("checkout-include-untracked")
+                    .debug_selector(|| "checkout-include-untracked".to_string())
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .pt(px(2.0))
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(|this, _e, _w, cx| this.toggle_checkout_include_untracked(cx)),
+                    )
+                    .child(crate::ui::checkbox(&theme, prompt.include_untracked))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t.text2)
+                            .child("Include untracked files in the stash"),
+                    ),
+            );
+        }
+
+        let action_label = match &prompt.kind {
+            CheckoutKind::Checkout { .. } => "Switch branch",
+            CheckoutKind::CreateBranch { .. } => "Create branch",
+        };
+        let confirm = crate::ui::primary_button(&theme, action_label, None)
+            .debug_selector(|| "checkout-confirm".to_string())
+            .id("checkout-confirm")
+            .on_click(cx.listener(|this, _e, _w, cx| this.submit_checkout_prompt(cx)));
+
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.cancel_checkout_prompt(cx)),
+            )
+            .child(
+                overlay_card(&theme, 520.0)
+                    .debug_selector(|| "checkout-card".to_string())
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, title))
+                    .child(body)
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .debug_selector(|| "checkout-cancel".to_string())
+                                    .id("checkout-cancel")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.cancel_checkout_prompt(cx)
                                     })),
                             )
                             .child(confirm),
@@ -6089,6 +6547,7 @@ impl VantageApp {
             || self.stash_modal.is_some()
             || self.confirm.is_some()
             || self.branch_prompt.is_some()
+            || self.checkout_prompt.is_some()
     }
 
     /// The repository tiles are on screen and can take list navigation.
@@ -6165,7 +6624,11 @@ impl VantageApp {
                 FieldId::CommitMessage | FieldId::CommitBody => self.commit_bar_visible(),
                 FieldId::BranchName => matches!(
                     self.branch_prompt.as_ref().map(|prompt| &prompt.kind),
-                    Some(BranchPromptKind::Create { .. } | BranchPromptKind::Rename { .. })
+                    Some(
+                        BranchPromptKind::Create { .. }
+                            | BranchPromptKind::CreateFromCommit { .. }
+                            | BranchPromptKind::Rename { .. }
+                    )
                 ),
                 FieldId::CloneUrl | FieldId::CloneParent => self.is_clone_modal_open,
                 FieldId::NewRepoName | FieldId::NewRepoParent => self.is_new_repo_modal_open,
@@ -6307,6 +6770,8 @@ impl VantageApp {
             self.close_add_modal(cx);
         } else if self.branch_prompt.is_some() {
             self.cancel_branch_prompt(cx);
+        } else if self.checkout_prompt.is_some() {
+            self.cancel_checkout_prompt(cx);
         } else if self.confirm.is_some() {
             self.cancel_confirm(cx);
         } else if self.is_clone_modal_open {
@@ -6764,6 +7229,10 @@ impl Render for VantageApp {
             let modal = self.render_branch_modal(window, cx);
             root = root.child(deferred(modal));
         }
+        if self.checkout_prompt.is_some() {
+            let modal = self.render_checkout_modal(window, cx);
+            root = root.child(deferred(modal));
+        }
         if self.is_add_modal_open {
             root = root.child(self.render_add_repo_modal(window, cx));
         }
@@ -7005,6 +7474,8 @@ pub struct BranchPrompt {
 pub enum BranchPromptKind {
     /// Create a branch from an existing one.
     Create { base: String },
+    /// Create a branch at a specific commit SHA.
+    CreateFromCommit { sha: String },
     /// Rename the current branch.
     Rename { from: String },
     /// Delete a branch after a confirm.
@@ -7012,6 +7483,127 @@ pub enum BranchPromptKind {
     /// Retry the delete with `-D` after git refused `-d` because the branch
     /// has unmerged commits. Only reached through the second confirmation.
     ForceDelete { name: String },
+}
+
+/// The branch operation waiting on a dirty-tree decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckoutKind {
+    /// Switch to an existing branch.
+    Checkout { branch: String },
+    /// Create a new branch at `base` (a branch name or commit SHA) and switch.
+    CreateBranch {
+        name: String,
+        base: String,
+        base_is_commit: bool,
+    },
+}
+
+impl CheckoutKind {
+    fn target_name(&self) -> &str {
+        match self {
+            Self::Checkout { branch } => branch,
+            Self::CreateBranch { name, .. } => name,
+        }
+    }
+}
+
+/// Uncommitted changes are blocking a switch; the user picks what happens to
+/// them. `repo_id` and the target are captured when the prompt opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckoutPrompt {
+    pub repo_id: String,
+    pub source_branch: String,
+    pub kind: CheckoutKind,
+    pub choice: DirtyAction,
+    pub include_untracked: bool,
+    /// Git's refusal when a Bring switch collided with the target, shown in
+    /// place so the stash option is clearly the next step.
+    pub error: Option<String>,
+}
+
+/// What a switch request resolves to before any git call runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckoutDecision {
+    Direct {
+        action: DirtyAction,
+        include_untracked: bool,
+    },
+    Ask,
+}
+
+fn repo_has_untracked(repo: &Repository) -> bool {
+    repo.uncommitted_files
+        .iter()
+        .any(|file| file.status == FileChangeStatus::Untracked)
+}
+
+/// Decide whether a switch needs the chooser or can use the saved default.
+fn plan_checkout(repo: &Repository, default: CheckoutDefault) -> CheckoutDecision {
+    if repo.uncommitted_files.is_empty() {
+        return CheckoutDecision::Direct {
+            action: DirtyAction::Bring,
+            include_untracked: false,
+        };
+    }
+    match default.action() {
+        Some(action) => CheckoutDecision::Direct {
+            action,
+            include_untracked: repo_has_untracked(repo),
+        },
+        None => CheckoutDecision::Ask,
+    }
+}
+
+/// Whether a failed checkout was Git refusing to overwrite local changes.
+fn is_dirty_checkout_error(error: &anyhow::Error) -> bool {
+    if let Some(app_error) = error.downcast_ref::<vantage_core::AppError>() {
+        if app_error.code == "Dirty" {
+            return true;
+        }
+    }
+    let message = error.to_string();
+    message.contains("local changes") || message.contains("would be overwritten")
+}
+
+/// Human summary of a completed switch/create, including where a stash went.
+fn checkout_success_message(
+    kind: &CheckoutKind,
+    action: DirtyAction,
+    source: &str,
+    outcome: &CheckoutResult,
+) -> String {
+    let target = kind.target_name();
+    if let Some(stash) = &outcome.stash {
+        let verb = match action {
+            DirtyAction::Leave => format!("Left changes on {source}"),
+            DirtyAction::Stash => format!("Stashed changes from {source}"),
+            DirtyAction::Bring => format!("Stashed changes from {source}"),
+        };
+        let switch = match kind {
+            CheckoutKind::Checkout { .. } => format!("checked out {target}"),
+            CheckoutKind::CreateBranch { .. } => format!("created and checked out {target}"),
+        };
+        return format!(
+            "{verb} as stash@{{{}}}, then {switch}. Restore them later from Manage stashes.",
+            stash.index
+        );
+    }
+    match kind {
+        CheckoutKind::CreateBranch { base, .. } => {
+            if outcome.carried_changes {
+                format!("Created and checked out {target} from {base} with uncommitted changes")
+            } else {
+                format!("Created {target} from {base}")
+            }
+        }
+        CheckoutKind::Checkout { .. } => {
+            if outcome.carried_changes {
+                format!("Checked out {target} with uncommitted changes")
+            } else {
+                format!("Checked out {target}")
+            }
+        }
+    }
 }
 
 /// Refuse a prompt whose branch has changed state since the menu opened.
@@ -7034,6 +7626,7 @@ fn validate_branch_prompt(
                 ))
             }
         }
+        BranchPromptKind::CreateFromCommit { .. } => Ok(()),
         BranchPromptKind::Rename { from } => match branches.iter().find(|b| b.name == *from) {
             None => Err(format!(
                 "Branch '{from}' no longer exists, so nothing was renamed."
@@ -7243,6 +7836,10 @@ impl ContextMenu {
                         repo_id: repo_id.clone(),
                         sha: short.clone(),
                     },
+                    ContextAction::NewBranchFromCommit {
+                        repo_id: repo_id.clone(),
+                        sha: short.clone(),
+                    },
                 ];
                 if *is_tip {
                     actions.push(ContextAction::AmendCommit {
@@ -7329,6 +7926,10 @@ pub enum ContextAction {
         repo_id: String,
         base: String,
     },
+    NewBranchFromCommit {
+        repo_id: String,
+        sha: String,
+    },
     RenameCurrentBranch {
         repo_id: String,
         from: String,
@@ -7373,6 +7974,7 @@ impl ContextAction {
             Self::MergeBranch { .. } => "Merge into current branch",
             Self::CompareWithCurrent { .. } => "Compare with current",
             Self::NewBranchFrom { .. } => "New branch from this branch",
+            Self::NewBranchFromCommit { .. } => "New branch from commit",
             Self::RenameCurrentBranch { .. } => "Rename current branch",
             Self::DeleteBranch { .. } => "Delete branch",
             Self::AmendCommit { .. } => "Amend commit",
@@ -7412,6 +8014,7 @@ impl ContextAction {
             | Self::MergeBranch { repo_id, .. }
             | Self::CompareWithCurrent { repo_id, .. }
             | Self::NewBranchFrom { repo_id, .. }
+            | Self::NewBranchFromCommit { repo_id, .. }
             | Self::RenameCurrentBranch { repo_id, .. }
             | Self::DeleteBranch { repo_id, .. }
             | Self::AmendCommit { repo_id, .. }
@@ -8362,6 +8965,282 @@ mod tests {
             is_head,
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn checkout_plan_uses_the_saved_default_or_asks() {
+        let clean = repo_with(Vec::new());
+        assert_eq!(
+            plan_checkout(&clean, CheckoutDefault::Ask),
+            CheckoutDecision::Direct {
+                action: DirtyAction::Bring,
+                include_untracked: false,
+            },
+            "a clean tree switches without prompting"
+        );
+
+        let dirty = repo_with(vec![file("src/lib.rs", false)]);
+        assert_eq!(
+            plan_checkout(&dirty, CheckoutDefault::Ask),
+            CheckoutDecision::Ask
+        );
+        for (default, action) in [
+            (CheckoutDefault::Leave, DirtyAction::Leave),
+            (CheckoutDefault::Bring, DirtyAction::Bring),
+            (CheckoutDefault::Stash, DirtyAction::Stash),
+        ] {
+            assert_eq!(
+                plan_checkout(&dirty, default),
+                CheckoutDecision::Direct {
+                    action,
+                    include_untracked: false,
+                }
+            );
+        }
+
+        let mut untracked = dirty.clone();
+        untracked.uncommitted_files.push(ChangedFile {
+            path: "notes.md".to_string(),
+            status: FileChangeStatus::Untracked,
+            additions: 1,
+            deletions: 0,
+            staged: false,
+            orig_path: None,
+            diff_preview: Vec::new(),
+            preview_truncated: false,
+        });
+        assert_eq!(
+            plan_checkout(&untracked, CheckoutDefault::Stash),
+            CheckoutDecision::Direct {
+                action: DirtyAction::Stash,
+                include_untracked: true,
+            },
+            "default stash includes untracked files when present"
+        );
+        assert_eq!(
+            plan_checkout(&untracked, CheckoutDefault::Ask),
+            CheckoutDecision::Ask
+        );
+    }
+
+    #[test]
+    fn checkout_success_messages_name_the_stash_and_target() {
+        let stash_entry = vantage_core::state::StashEntry {
+            index: 0,
+            sha: "abc123".to_string(),
+            subject: "On main: Left changes on main".to_string(),
+            date: "2026-01-01T00:00:00+00:00".to_string(),
+        };
+        let checkout = CheckoutKind::Checkout {
+            branch: "feature".to_string(),
+        };
+        let leave = CheckoutResult {
+            stash: Some(stash_entry.clone()),
+            carried_changes: false,
+        };
+        let message = checkout_success_message(&checkout, DirtyAction::Leave, "main", &leave);
+        assert!(message.contains("Left changes on main"), "{message}");
+        assert!(message.contains("stash@{0}"), "{message}");
+        assert!(message.contains("Manage stashes"), "{message}");
+        assert!(message.contains("checked out feature"), "{message}");
+
+        let stashed = checkout_success_message(&checkout, DirtyAction::Stash, "main", &leave);
+        assert!(stashed.contains("Stashed changes from main"), "{stashed}");
+
+        let carried = CheckoutResult {
+            stash: None,
+            carried_changes: true,
+        };
+        assert_eq!(
+            checkout_success_message(&checkout, DirtyAction::Bring, "main", &carried),
+            "Checked out feature with uncommitted changes"
+        );
+
+        let create = CheckoutKind::CreateBranch {
+            name: "topic".to_string(),
+            base: "main".to_string(),
+            base_is_commit: false,
+        };
+        let clean = CheckoutResult {
+            stash: None,
+            carried_changes: false,
+        };
+        assert_eq!(
+            checkout_success_message(&create, DirtyAction::Bring, "main", &clean),
+            "Created topic from main"
+        );
+        assert_eq!(
+            checkout_success_message(&create, DirtyAction::Bring, "main", &carried),
+            "Created and checked out topic from main with uncommitted changes"
+        );
+    }
+
+    #[gpui::test]
+    fn switching_with_uncommitted_changes_asks_how_to_handle_them(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![repo_with(vec![file("src/lib.rs", false)])]);
+        draw(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.switch_branch("repo-1", "feature", cx));
+        });
+        draw(window);
+
+        assert!(
+            window.debug_bounds("checkout-card").is_some(),
+            "the dirty-tree chooser is drawn"
+        );
+        assert!(
+            window.update(|_window, cx| app.read(cx).repo_op("repo-1").is_none()),
+            "nothing runs until the user confirms a choice"
+        );
+        assert_eq!(
+            window.update(|_window, cx| app
+                .read(cx)
+                .checkout_prompt
+                .as_ref()
+                .map(|prompt| prompt.choice)),
+            Some(DirtyAction::Leave),
+            "Ask defaults the chooser to Leave"
+        );
+
+        let stash = window
+            .debug_bounds("checkout-choice-stash")
+            .expect("the stash choice is drawn");
+        window.simulate_click(stash.center(), Modifiers::none());
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app
+                .read(cx)
+                .checkout_prompt
+                .as_ref()
+                .map(|prompt| prompt.choice)),
+            Some(DirtyAction::Stash)
+        );
+
+        let cancel = window
+            .debug_bounds("checkout-cancel")
+            .expect("Cancel is drawn");
+        window.simulate_click(cancel.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).checkout_prompt.is_none()),
+            "Cancel closes the chooser without switching"
+        );
+    }
+
+    #[gpui::test]
+    fn untracked_changes_offer_the_include_toggle_and_escape_cancels(cx: &mut TestAppContext) {
+        let mut repo = repo_with(vec![file("src/lib.rs", false)]);
+        repo.uncommitted_files.push(ChangedFile {
+            path: "notes.md".to_string(),
+            status: FileChangeStatus::Untracked,
+            additions: 1,
+            deletions: 0,
+            staged: false,
+            orig_path: None,
+            diff_preview: Vec::new(),
+            preview_truncated: false,
+        });
+        let (app, window) = open_test_window(cx, vec![repo]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.switch_branch("repo-1", "feature", cx));
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("checkout-include-untracked").is_none(),
+            "Leave always includes untracked files, so it has no toggle"
+        );
+
+        let stash = window
+            .debug_bounds("checkout-choice-stash")
+            .expect("the stash choice is drawn");
+        window.simulate_click(stash.center(), Modifiers::none());
+        draw(window);
+        let toggle = window
+            .debug_bounds("checkout-include-untracked")
+            .expect("Stash shows the include-untracked toggle");
+        assert!(
+            window.update(|_window, cx| app
+                .read(cx)
+                .checkout_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.include_untracked)),
+            "including untracked files starts enabled"
+        );
+        window.simulate_click(toggle.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app
+                .read(cx)
+                .checkout_prompt
+                .as_ref()
+                .is_some_and(|prompt| !prompt.include_untracked)),
+            "clicking the toggle excludes untracked files"
+        );
+
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).checkout_prompt.is_none()),
+            "Escape cancels the chooser"
+        );
+    }
+
+    #[gpui::test]
+    fn creating_a_branch_with_changes_opens_the_same_chooser(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![repo_with(vec![file("src/lib.rs", false)])]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_branch_prompt(
+                    "repo-1",
+                    BranchPromptKind::Create {
+                        base: "main".to_string(),
+                    },
+                    cx,
+                );
+                app.branch_field.set("feature");
+                app.submit_branch_prompt(cx);
+
+                assert!(app.branch_prompt.is_none());
+                assert_eq!(
+                    app.checkout_prompt.as_ref().map(|prompt| &prompt.kind),
+                    Some(&CheckoutKind::CreateBranch {
+                        name: "feature".to_string(),
+                        base: "main".to_string(),
+                        base_is_commit: false,
+                    })
+                );
+                assert!(
+                    app.repo_op("repo-1").is_none(),
+                    "the branch is not created before the user picks a strategy"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn saved_checkout_default_runs_without_the_chooser(cx: &mut TestAppContext) {
+        let (app, _window) = open_test_window(cx, vec![repo_with(vec![file("src/lib.rs", false)])]);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.settings.checkout_default = CheckoutDefault::Bring;
+                app.switch_branch("repo-1", "feature", cx);
+                assert!(app.checkout_prompt.is_none());
+                assert_eq!(app.repo_op("repo-1"), Some(RepoOp::Branch));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pull_with_rebase_action_runs_a_pull_for_the_selected_repo(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![repo_with(Vec::new())]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.pull_selected_with_rebase(cx);
+                assert_eq!(app.repo_op("repo-1"), Some(RepoOp::Pull));
+            });
+        });
     }
 
     #[test]
@@ -9859,6 +10738,7 @@ mod tests {
             vec![
                 ("Revert commit", false),
                 ("Reset branch here", true),
+                ("New branch from commit", false),
                 ("Amend commit", false),
             ]
         );
@@ -9870,6 +10750,10 @@ mod tests {
                     sha: "abc1234".to_string(),
                 },
                 ContextAction::ResetBranchHere {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234".to_string(),
+                },
+                ContextAction::NewBranchFromCommit {
                     repo_id: "repo-1".to_string(),
                     sha: "abc1234".to_string(),
                 },
@@ -9890,6 +10774,10 @@ mod tests {
                     sha: "abc1234".to_string(),
                 },
                 ContextAction::ResetBranchHere {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234".to_string(),
+                },
+                ContextAction::NewBranchFromCommit {
                     repo_id: "repo-1".to_string(),
                     sha: "abc1234".to_string(),
                 },

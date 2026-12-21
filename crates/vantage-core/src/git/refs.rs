@@ -80,72 +80,137 @@ pub async fn checkout_branch(
     repo_path: &Path,
     branch: &str,
 ) -> Result<(), AppError> {
-    checkout_target(runner, repo_path, branch, None, None, false)
+    checkout_target(runner, repo_path, branch, DirtyAction::Bring, None, false)
         .await
         .map(|_| ())
 }
 
+/// What to do with uncommitted changes when switching refs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirtyAction {
+    /// Park the changes in a stash entry labelled with the current branch,
+    /// then switch. Restore them later from the stash list.
+    #[default]
+    Leave,
+    /// Run `git checkout` directly. Git carries non-conflicting changes across
+    /// natively, and refuses (leaving everything on the current branch) when
+    /// the target has conflicting files.
+    Bring,
+    /// Stash the changes (honouring `include_untracked`) and then switch.
+    Stash,
+}
+
+impl DirtyAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Leave => "leave",
+            Self::Bring => "bring",
+            Self::Stash => "stash",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "bring" => Self::Bring,
+            "stash" => Self::Stash,
+            _ => Self::Leave,
+        }
+    }
+
+    /// Whether the action parks changes in a stash before checking out.
+    pub fn stashes(self) -> bool {
+        !matches!(self, Self::Bring)
+    }
+}
+
 /// Check out `target` (branch/tag/commit), optionally dealing with a dirty tree.
 ///
-/// `dirty_action`:
-/// - `"leave"` (default): plain checkout; git carries the changes across when it can
-///   and we surface its real error when it would overwrite them.
-/// - `"bring"`: stash first, check out, then re-apply the stash on the new branch.
-/// - `"stash"`: park the changes (honouring `include_untracked`) and check out.
+/// - [`DirtyAction::Bring`]: plain `git checkout`; Git carries non-conflicting
+///   changes across and we surface its real error when it would overwrite them.
+/// - [`DirtyAction::Leave`]: stash with a note naming the current branch, then
+///   check out and leave the stash behind for later.
+/// - [`DirtyAction::Stash`]: stash (honouring `include_untracked`), then check out.
 ///
-/// Every branch of this function either completes the checkout or returns git's own
-/// error text, so the caller never dead-ends.
+/// A failed checkout restores the parked stash before returning Git's own error,
+/// so the working tree is never stranded without the branch move.
 pub async fn checkout_target(
     runner: &GitRunner,
     repo_path: &Path,
     target: &str,
-    dirty_action: Option<&str>,
+    dirty_action: DirtyAction,
     stash_message: Option<&str>,
     include_untracked: bool,
 ) -> Result<CheckoutResult, AppError> {
     let repo_lock = runner.get_repo_lock(repo_path).await;
     let _repo_guard = repo_lock.lock().await;
 
-    match dirty_action.unwrap_or("leave") {
-        "stash" => {
-            let push =
-                stash_push_locked(runner, repo_path, stash_message, include_untracked).await?;
-            match checkout_locked(runner, repo_path, target).await {
-                Ok(()) => Ok(CheckoutResult { stash: push.entry }),
-                Err(err) => {
-                    // Never strand the parked work: restore it on the current branch.
-                    if push.stashed {
-                        let _ = stash_pop_locked(runner, repo_path, 0).await;
-                    }
-                    Err(err)
-                }
+    let dirty = working_tree_dirty(runner, repo_path).await?;
+    if !dirty {
+        checkout_locked(runner, repo_path, target).await?;
+        return Ok(CheckoutResult {
+            stash: None,
+            carried_changes: false,
+        });
+    }
+
+    if dirty_action == DirtyAction::Bring {
+        checkout_locked(runner, repo_path, target).await?;
+        return Ok(CheckoutResult {
+            stash: None,
+            carried_changes: true,
+        });
+    }
+
+    let push = stash_for_switch(
+        runner,
+        repo_path,
+        dirty_action,
+        stash_message,
+        include_untracked,
+    )
+    .await?;
+    match checkout_locked(runner, repo_path, target).await {
+        Ok(()) => Ok(CheckoutResult {
+            stash: push.entry,
+            carried_changes: false,
+        }),
+        Err(err) => {
+            // Never strand the parked work: restore it on the current branch.
+            if push.stashed {
+                let _ = stash_pop_locked(runner, repo_path, 0).await;
             }
-        }
-        "bring" => {
-            let push =
-                stash_push_locked(runner, repo_path, stash_message, include_untracked).await?;
-            if !push.stashed {
-                // Nothing to carry; a plain checkout is all that is needed.
-                checkout_locked(runner, repo_path, target).await?;
-                return Ok(CheckoutResult { stash: None });
-            }
-            match checkout_locked(runner, repo_path, target).await {
-                Ok(()) => {
-                    // Re-apply on the new branch; git's error is surfaced if it conflicts.
-                    stash_pop_locked(runner, repo_path, 0).await?;
-                    Ok(CheckoutResult { stash: None })
-                }
-                Err(err) => {
-                    let _ = stash_pop_locked(runner, repo_path, 0).await;
-                    Err(err)
-                }
-            }
-        }
-        _ => {
-            checkout_locked(runner, repo_path, target).await?;
-            Ok(CheckoutResult { stash: None })
+            Err(err)
         }
     }
+}
+
+/// Stash the working tree under a branch-labelled note. Shared by the existing
+/// checkout and branch-creation paths.
+async fn stash_for_switch(
+    runner: &GitRunner,
+    repo_path: &Path,
+    dirty_action: DirtyAction,
+    stash_message: Option<&str>,
+    include_untracked: bool,
+) -> Result<crate::state::StashPushResult, AppError> {
+    let source = current_branch_name(runner, repo_path)
+        .await?
+        .unwrap_or_else(|| "detached HEAD".to_string());
+    let prefix = match dirty_action {
+        DirtyAction::Leave => "Left changes on",
+        DirtyAction::Stash => "Stashed changes on",
+        DirtyAction::Bring => "Changes on",
+    };
+    let default_message = format!("{prefix} {source}");
+    let message = stash_message
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or(default_message.as_str());
+    // Leaving changes behind must take untracked files too, otherwise they
+    // would follow the switch or block it.
+    let include_untracked = include_untracked || dirty_action == DirtyAction::Leave;
+    stash_push_locked(runner, repo_path, Some(message), include_untracked).await
 }
 
 async fn checkout_locked(
@@ -503,6 +568,114 @@ pub async fn create_branch(
         }
     }
 
+    Ok(())
+}
+
+/// Create `name` at `start_point` and optionally check it out, dealing with
+/// uncommitted changes the same way [`checkout_target`] does.
+///
+/// On any failure the newly created branch is removed again and a parked stash
+/// is restored, so a refused switch leaves the repository exactly as it was.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_branch_with_changes(
+    runner: &GitRunner,
+    repo_path: &Path,
+    name: &str,
+    start_point: Option<&str>,
+    checkout: bool,
+    dirty_action: DirtyAction,
+    stash_message: Option<&str>,
+    include_untracked: bool,
+) -> Result<CheckoutResult, AppError> {
+    let branch = name.trim();
+    validate_branch_name(runner, repo_path, branch).await?;
+    let start = start_point.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    if !checkout {
+        create_branch_ref_locked(runner, repo_path, branch, start).await?;
+        return Ok(CheckoutResult {
+            stash: None,
+            carried_changes: false,
+        });
+    }
+
+    let dirty = working_tree_dirty(runner, repo_path).await?;
+    if dirty && dirty_action == DirtyAction::Bring {
+        create_branch_ref_locked(runner, repo_path, branch, start).await?;
+        match checkout_locked(runner, repo_path, branch).await {
+            Ok(()) => {
+                return Ok(CheckoutResult {
+                    stash: None,
+                    carried_changes: true,
+                })
+            }
+            Err(err) => {
+                // The branch pointer was created by this call; remove it so a
+                // refused switch does not leave an empty branch behind.
+                let _ = runner
+                    .run_write(repo_path, &["branch", "-D", branch], 20)
+                    .await;
+                return Err(err);
+            }
+        }
+    }
+
+    let push = if dirty {
+        Some(
+            stash_for_switch(
+                runner,
+                repo_path,
+                dirty_action,
+                stash_message,
+                include_untracked,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let stashed = push.as_ref().is_some_and(|push| push.stashed);
+
+    if let Err(err) = create_branch_ref_locked(runner, repo_path, branch, start).await {
+        if stashed {
+            let _ = stash_pop_locked(runner, repo_path, 0).await;
+        }
+        return Err(err);
+    }
+    match checkout_locked(runner, repo_path, branch).await {
+        Ok(()) => Ok(CheckoutResult {
+            stash: push.and_then(|push| push.entry),
+            carried_changes: false,
+        }),
+        Err(err) => {
+            let _ = runner
+                .run_write(repo_path, &["branch", "-D", branch], 20)
+                .await;
+            if stashed {
+                let _ = stash_pop_locked(runner, repo_path, 0).await;
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn create_branch_ref_locked(
+    runner: &GitRunner,
+    repo_path: &Path,
+    branch: &str,
+    start: Option<&str>,
+) -> Result<(), AppError> {
+    let mut args = vec!["branch", branch];
+    if let Some(start) = start {
+        args.push(start);
+    }
+    let out = runner.run_write(repo_path, &args, 20).await?;
+    if !out.success() {
+        return Err(AppError::other(out.stderr.trim().to_string()).with_stderr(out.stderr));
+    }
     Ok(())
 }
 
@@ -1157,6 +1330,320 @@ mod tests {
             err.message.contains("no-such-branch"),
             "git's own error should surface: {}",
             err.message
+        );
+    }
+
+    async fn current_branch(runner: &GitRunner, repo: &TempTestRepo) -> String {
+        runner
+            .run_read(&repo.path, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn checkout_leave_parks_changes_on_the_current_branch() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let default = current_branch(&runner, &repo).await;
+        repo.commit(&runner, "a.txt", "one\n", "first").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "feature"], 10)
+            .await
+            .unwrap();
+        repo.commit(&runner, "b.txt", "feature\n", "feature edit")
+            .await;
+        runner
+            .run_write(&repo.path, &["checkout", &default], 10)
+            .await
+            .unwrap();
+        fs::write(repo.path.join("a.txt"), "dirty\n").unwrap();
+        fs::write(repo.path.join("untracked.txt"), "new\n").unwrap();
+
+        let result = checkout_target(
+            &runner,
+            &repo.path,
+            "feature",
+            DirtyAction::Leave,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(current_branch(&runner, &repo).await, "feature");
+        let stash = result.stash.expect("leave keeps a stash entry");
+        assert!(
+            stash.subject.contains(&default),
+            "stash note names the branch it was left on: {}",
+            stash.subject
+        );
+        assert!(!repo.path.join("untracked.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        let stashes = crate::git::stash::list_stashes(&runner, &repo.path)
+            .await
+            .unwrap();
+        assert_eq!(stashes.len(), 1);
+
+        crate::git::stash::stash_pop(&runner, &repo.path, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+        assert!(repo.path.join("untracked.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn checkout_bring_carries_non_conflicting_changes() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "one\n", "first").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "feature"], 10)
+            .await
+            .unwrap();
+        repo.commit(&runner, "b.txt", "two\n", "second").await;
+        let default = current_branch(&runner, &repo).await;
+        runner
+            .run_write(&repo.path, &["checkout", &default], 10)
+            .await
+            .unwrap();
+        fs::write(repo.path.join("a.txt"), "carried\n").unwrap();
+
+        let result = checkout_target(
+            &runner,
+            &repo.path,
+            "feature",
+            DirtyAction::Bring,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(result.carried_changes);
+        assert!(result.stash.is_none());
+        assert_eq!(current_branch(&runner, &repo).await, "feature");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "carried\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_bring_refuses_collisions_and_leaves_the_tree_alone() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let default = current_branch(&runner, &repo).await;
+        repo.commit(&runner, "a.txt", "one\n", "first").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "feature"], 10)
+            .await
+            .unwrap();
+        repo.commit(&runner, "a.txt", "feature\n", "conflicting edit")
+            .await;
+        runner
+            .run_write(&repo.path, &["checkout", &default], 10)
+            .await
+            .unwrap();
+        fs::write(repo.path.join("a.txt"), "dirty\n").unwrap();
+
+        let error = checkout_target(
+            &runner,
+            &repo.path,
+            "feature",
+            DirtyAction::Bring,
+            None,
+            false,
+        )
+        .await
+        .expect_err("git must refuse to overwrite conflicting changes");
+        assert_eq!(error.code, "Dirty", "{error:?}");
+        assert_eq!(current_branch(&runner, &repo).await, default);
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+        assert!(crate::git::stash::list_stashes(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkout_stash_honours_include_untracked() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let default = current_branch(&runner, &repo).await;
+        repo.commit(&runner, "a.txt", "one\n", "first").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "feature"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["checkout", &default], 10)
+            .await
+            .unwrap();
+        fs::write(repo.path.join("a.txt"), "dirty\n").unwrap();
+        fs::write(repo.path.join("untracked.txt"), "new\n").unwrap();
+
+        let result = checkout_target(
+            &runner,
+            &repo.path,
+            "feature",
+            DirtyAction::Stash,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(result.stash.is_some());
+        assert!(!result.carried_changes);
+        assert_eq!(current_branch(&runner, &repo).await, "feature");
+        assert!(!repo.path.join("untracked.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        let stashes = crate::git::stash::list_stashes(&runner, &repo.path)
+            .await
+            .unwrap();
+        assert_eq!(stashes.len(), 1);
+        crate::git::stash::stash_pop(&runner, &repo.path, 0)
+            .await
+            .unwrap();
+        assert!(repo.path.join("untracked.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_failure_restores_the_parked_stash() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "one\n", "first").await;
+        fs::write(repo.path.join("a.txt"), "dirty\n").unwrap();
+
+        let error = checkout_target(
+            &runner,
+            &repo.path,
+            "no-such-branch",
+            DirtyAction::Leave,
+            None,
+            false,
+        )
+        .await
+        .expect_err("unknown branch must fail");
+        assert!(error.message.contains("no-such-branch"));
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "dirty\n",
+            "the parked change must come back when the switch fails"
+        );
+        assert!(crate::git::stash::list_stashes(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_branch_with_changes_carries_or_parks_dirty_work() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let default = current_branch(&runner, &repo).await;
+        repo.commit(&runner, "a.txt", "one\n", "first").await;
+        fs::write(repo.path.join("a.txt"), "dirty\n").unwrap();
+
+        let result = create_branch_with_changes(
+            &runner,
+            &repo.path,
+            "topic",
+            Some(&default),
+            true,
+            DirtyAction::Bring,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(result.carried_changes);
+        assert_eq!(current_branch(&runner, &repo).await, "topic");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+
+        runner
+            .run_write(&repo.path, &["checkout", &default], 10)
+            .await
+            .unwrap();
+        let result = create_branch_with_changes(
+            &runner,
+            &repo.path,
+            "parked",
+            Some(&default),
+            true,
+            DirtyAction::Leave,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(result.stash.is_some());
+        assert_eq!(current_branch(&runner, &repo).await, "parked");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_branch_with_changes_removes_the_ref_when_checkout_collides() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let default = current_branch(&runner, &repo).await;
+        repo.commit(&runner, "a.txt", "one\n", "first").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "feature"], 10)
+            .await
+            .unwrap();
+        repo.commit(&runner, "a.txt", "feature\n", "conflicting edit")
+            .await;
+        runner
+            .run_write(&repo.path, &["checkout", &default], 10)
+            .await
+            .unwrap();
+        fs::write(repo.path.join("a.txt"), "dirty\n").unwrap();
+
+        let error = create_branch_with_changes(
+            &runner,
+            &repo.path,
+            "copy",
+            Some("feature"),
+            true,
+            DirtyAction::Bring,
+            None,
+            false,
+        )
+        .await
+        .expect_err("checkout would overwrite dirty a.txt");
+        assert_eq!(error.code, "Dirty");
+        assert_eq!(current_branch(&runner, &repo).await, default);
+        assert!(
+            !list_branches(&runner, &repo.path)
+                .await
+                .unwrap()
+                .iter()
+                .any(|branch| branch.name == "copy"),
+            "a refused create-and-switch must not leave the branch behind"
         );
     }
 
