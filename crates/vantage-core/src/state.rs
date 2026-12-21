@@ -53,7 +53,7 @@ impl OperationKind {
             OperationKind::Rebase => "rebase",
             OperationKind::CherryPick => "cherry-pick",
             OperationKind::Revert => "revert",
-            OperationKind::Am => "am session",
+            OperationKind::Am => "git am session",
         }
     }
 

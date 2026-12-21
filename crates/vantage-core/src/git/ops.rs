@@ -117,12 +117,9 @@ async fn ensure_no_operation_in_progress(
 ) -> Result<(), AppError> {
     let git_dir = get_real_git_dir(runner, repo_path).await?;
     if let Some(kind) = detect_operation(&git_dir) {
-        let what = match kind {
-            OperationKind::Am => "A git am session".to_string(),
-            kind => format!("A {}", kind.label()),
-        };
         return Err(AppError::conflict(format!(
-            "{what} is in progress. Finish or abort it in the terminal before changing history."
+            "A {} is in progress. Finish or abort it in the terminal before changing history.",
+            kind.label()
         )));
     }
     Ok(())
@@ -4056,6 +4053,15 @@ mod tests {
         assert_eq!(operation_in_progress(&base), Some("rebase".to_string()));
         fs::remove_dir_all(base.join("rebase-merge")).unwrap();
 
+        // A `git am` series is a rebase-apply directory marked `applying`.
+        fs::create_dir_all(base.join("rebase-apply")).unwrap();
+        fs::write(base.join("rebase-apply/applying"), "").unwrap();
+        assert_eq!(
+            operation_in_progress(&base),
+            Some("git am session".to_string())
+        );
+        fs::remove_dir_all(base.join("rebase-apply")).unwrap();
+
         // Cherry-pick takes precedence over revert ordering.
         fs::write(base.join("CHERRY_PICK_HEAD"), "abc\n").unwrap();
         assert_eq!(
@@ -5183,6 +5189,160 @@ mod tests {
             "message: {}",
             err.message
         );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_treats_the_path_as_literal() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let glob = repo.path.join("*.txt");
+        let plain = repo.path.join("a.txt");
+        for f in [&glob, &plain] {
+            fs::write(f, "base\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["add", "-A"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        for f in [&glob, &plain] {
+            fs::write(f, "other\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["commit", "-am", "other"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        for f in [&glob, &plain] {
+            fs::write(f, "main\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "both files should conflict");
+        let plain_before = fs::read_to_string(&plain).unwrap();
+        assert!(plain_before.contains("<<<<<<<"), "a.txt is conflicted");
+
+        // The path is a file literally named `*.txt`; without literal
+        // pathspecs git would expand it and also take `a.txt`.
+        resolve_conflict(&runner, &repo.path, "*.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&glob).unwrap(), "other\n");
+        assert_eq!(
+            unmerged_paths(&runner, &repo.path).await.unwrap(),
+            ["a.txt"],
+            "resolving `*.txt` must leave the glob-matched a.txt unmerged"
+        );
+        assert_eq!(
+            fs::read_to_string(&plain).unwrap(),
+            plain_before,
+            "the working tree of a.txt is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_rename_delete_takes_each_side() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let old = repo.path.join("old.txt");
+        let renamed = repo.path.join("renamed.txt");
+        fs::write(&old, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "-A"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["mv", "old.txt", "renamed.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "rename"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["rm", "-q", "old.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "delete"], 10)
+            .await
+            .unwrap();
+
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "rename/delete should conflict");
+
+        // The renamed path keeps the base stage and the renamed side only.
+        let entries = conflict_entries(&runner, &repo.path).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "renamed.txt");
+        assert!(entries[0].has_base && !entries[0].has_ours && entries[0].has_theirs);
+        assert_eq!(entries[0].kind_label(), "deleted by us");
+
+        // Taking their side keeps the renamed file.
+        resolve_conflict(&runner, &repo.path, "renamed.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "base\n");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Redo the merge and take our side, which deleted it.
+        runner
+            .run_write(&repo.path, &["merge", "--abort"], 20)
+            .await
+            .unwrap();
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success());
+        resolve_conflict(&runner, &repo.path, "renamed.txt", ConflictSide::Ours)
+            .await
+            .unwrap();
+        assert!(!renamed.exists(), "our side deleted the renamed file");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
