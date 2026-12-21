@@ -23,6 +23,7 @@ use tokio::runtime::Runtime;
 use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
 use vantage_core::git::ops;
 pub use vantage_core::git::ops::{ConflictEntry, ConflictSide};
+use vantage_core::git::patch::SelectedLine;
 use vantage_core::git::refs::{
     checkout_branch, commit_exists, create_branch, create_tag, delete_branch, delete_tag,
     force_push_with_lease, has_upstream, list_branches, list_tags, merge_into_current,
@@ -1123,6 +1124,33 @@ impl Backend {
                 repo_path.display()
             )
         })
+    }
+
+    /// Stage, unstage or discard selected lines of one file.
+    ///
+    /// The engine re-reads the authoritative diff for the tree being changed,
+    /// verifies every selected line still matches, and applies the synthesized
+    /// patch atomically: a failure changes nothing. A line-level discard keeps
+    /// a backup ref, exactly like a whole-file discard.
+    pub fn partial_lines(
+        &self,
+        repo_id: &str,
+        path: &str,
+        selection: &[SelectedLine],
+        action: ops::PartialAction,
+    ) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        let result = self.runtime.block_on(ops::partial_lines(
+            &self.runner,
+            &repo_path,
+            path,
+            selection,
+            action,
+            false,
+        ));
+        result
+            .map(|_| ())
+            .with_context(|| format!("update the selected lines of `{path}`"))
     }
 
     /// Vantage groups live in `PersistedState.extra` under [`EXTRA_KEY`]:

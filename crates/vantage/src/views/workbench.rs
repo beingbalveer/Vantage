@@ -1079,6 +1079,7 @@ impl VantageApp {
                     this.expanded_file = Some(select_path.clone());
                     this.diff_search_current = 0;
                     this.diff_scroll.set_offset(point(px(0.0), px(0.0)));
+                    this.line_selection = None;
                     this.request_file_preview(preview_repo.clone(), &preview_file, cx);
                 }
                 cx.notify();
@@ -1532,6 +1533,16 @@ impl VantageApp {
             }),
         );
 
+        let selection_count = self
+            .line_selection_for(&repo.id, &file.path, staged)
+            .map(|selection| selection.count())
+            .unwrap_or(0);
+        let has_selectable = self
+            .expanded_preview_lines(&repo.id, &file)
+            .iter()
+            .any(crate::partial::is_selectable);
+        let line_tools = self.render_line_tools(&file, selection_count, has_selectable, cx);
+
         let toolbar = div()
             .flex()
             .items_center()
@@ -1609,6 +1620,7 @@ impl VantageApp {
                     ),
             )
             .child(div().flex_1())
+            .child(line_tools)
             .child(stage_chip)
             .child(file_menu);
 
@@ -1645,7 +1657,7 @@ impl VantageApp {
                             .border_color(t.border_default)
                             .bg(t.tile)
                             .overflow_x_scroll()
-                            .child(self.render_preview_body(repo, &file, &full_path)),
+                            .child(self.render_preview_body(repo, &file, &full_path, cx)),
                     ),
             )
             .into_any_element()
@@ -1880,10 +1892,11 @@ impl VantageApp {
     /// The patch body, from the on-demand preview when it has landed and from
     /// the scan's own preview otherwise. Image files get the picture itself.
     fn render_preview_body(
-        &self,
+        &mut self,
         repo: &Repository,
         file: &ChangedFile,
         full_path: &std::path::Path,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
         let t = theme.repoglance;
@@ -1923,7 +1936,10 @@ impl VantageApp {
                 .into_any_element();
         }
 
-        if let Some(preview) = self.file_preview(&repo.id, file) {
+        // Clone the preview (or the fallback lines) so the immutable borrow of
+        // the cache ends before rendering needs `cx`.
+        let preview = self.file_preview(&repo.id, file).cloned();
+        if let Some(preview) = preview {
             if preview.error.is_some() {
                 return preview_notice(&theme, "Preview unavailable.");
             }
@@ -1938,7 +1954,8 @@ impl VantageApp {
                 );
             }
             let (matches, active) = self.diff_search_marks(&preview.lines);
-            let mut body = diff_lines(&theme, &preview.lines, &matches, active);
+            let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
+            let mut body = self.render_diff_lines(&preview.lines, &matches, active, selection, cx);
             if preview.truncated {
                 body = body.child(preview_truncated_notice(&theme));
             }
@@ -1981,11 +1998,312 @@ impl VantageApp {
         }
 
         let (matches, active) = self.diff_search_marks(&file.diff_preview);
-        let mut body = diff_lines(&theme, &file.diff_preview, &matches, active);
+        let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
+        let mut body = self.render_diff_lines(&file.diff_preview, &matches, active, selection, cx);
         if file.preview_truncated {
             body = body.child(preview_truncated_notice(&theme));
         }
         body.into_any_element()
+    }
+
+    /// The diff toolbar's line tools: how many lines are selected and what can
+    /// be done with them, or a hint that changed lines are clickable.
+    fn render_line_tools(
+        &self,
+        file: &ChangedFile,
+        selection_count: usize,
+        has_selectable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let mut tools = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+
+        if selection_count == 0 {
+            if has_selectable {
+                tools = tools.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(SEGMENT_RADIUS))
+                        .scaled_fam(
+                            REPOGLANCE_FONT_SANS,
+                            TEXT_11_5,
+                            px(16.0),
+                            TextArea::Interface,
+                        )
+                        .fg(t.text_placeholder)
+                        .child(icon("file-diff", IconSize::Xs, t.text_placeholder))
+                        .child("Click lines to select"),
+                );
+            }
+            return tools.into_any_element();
+        }
+
+        let count_label = format!(
+            "{selection_count} line{}",
+            if selection_count == 1 { "" } else { "s" }
+        );
+        tools = tools.child(
+            div()
+                .debug_selector(|| "workbench-lines-count".to_string())
+                .flex()
+                .items_center()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(SEGMENT_RADIUS))
+                .bg(t.surface_subtle)
+                .scaled_fam(
+                    REPOGLANCE_FONT_MONO,
+                    TEXT_11_5,
+                    px(16.0),
+                    TextArea::Interface,
+                )
+                .medium()
+                .fg(t.text_secondary)
+                .child(count_label),
+        );
+
+        let (apply_icon, apply_label, apply_color) = if file.staged {
+            ("rotate-ccw", "Unstage", t.text_accent)
+        } else {
+            ("plus", "Stage", t.diff_add_fg)
+        };
+        tools = tools.child(
+            div()
+                .id("workbench-lines-apply")
+                .debug_selector(|| "workbench-lines-apply".to_string())
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(SEGMENT_RADIUS))
+                .border_1()
+                .border_color(t.border_default)
+                .bg(t.tile)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .scaled_fam(
+                    REPOGLANCE_FONT_SANS,
+                    TEXT_11_5,
+                    px(16.0),
+                    TextArea::Interface,
+                )
+                .medium()
+                .fg(apply_color)
+                .tooltip(label_tooltip(
+                    theme,
+                    if file.staged {
+                        "Unstage the selected lines"
+                    } else {
+                        "Stage the selected lines"
+                    },
+                ))
+                .on_click(cx.listener(|this, _e, _w, cx| this.apply_selected_lines(cx)))
+                .child(icon(apply_icon, IconSize::Xs, apply_color))
+                .child(apply_label),
+        );
+
+        if !file.staged {
+            tools = tools.child(
+                div()
+                    .id("workbench-lines-discard")
+                    .debug_selector(|| "workbench-lines-discard".to_string())
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(SEGMENT_RADIUS))
+                    .border_1()
+                    .border_color(t.border_default)
+                    .bg(t.tile)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.diverged.bg))
+                    .scaled_fam(
+                        REPOGLANCE_FONT_SANS,
+                        TEXT_11_5,
+                        px(16.0),
+                        TextArea::Interface,
+                    )
+                    .medium()
+                    .fg(t.diverged.fg)
+                    .tooltip(label_tooltip(theme, "Discard the selected lines"))
+                    .on_click(cx.listener(|this, _e, _w, cx| this.ask_discard_selected_lines(cx)))
+                    .child(icon("circle-x", IconSize::Xs, t.diverged.fg))
+                    .child("Discard"),
+            );
+        }
+
+        tools = tools.child(
+            div()
+                .id("workbench-lines-clear")
+                .debug_selector(|| "workbench-lines-clear".to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(24.0))
+                .h(px(28.0))
+                .rounded(px(SEGMENT_RADIUS))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .tooltip(label_tooltip(theme, "Clear the selection"))
+                .on_click(cx.listener(|this, _e, _w, cx| this.clear_line_selection(cx)))
+                .child(icon("x", IconSize::Xs, t.text_muted)),
+        );
+
+        tools.into_any_element()
+    }
+
+    /// The unified diff body: hunk headers and lines, with changed lines
+    /// selectable for partial operations.
+    fn render_diff_lines(
+        &self,
+        lines: &[PreviewLine],
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w(px(0.0))
+            .fg(t.text_primary)
+            .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(22.0), TextArea::Code);
+        for (index, line) in lines.iter().enumerate() {
+            let line_matches: Vec<DiffMatch> = matches
+                .iter()
+                .filter(|found| found.line == index)
+                .copied()
+                .collect();
+            body = body.child(self.render_diff_line(
+                index,
+                line,
+                &line_matches,
+                active,
+                selection,
+                cx,
+            ));
+        }
+        body
+    }
+
+    fn render_diff_line(
+        &self,
+        index: usize,
+        line: &PreviewLine,
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+
+        if line.kind == PreviewKind::Hunk {
+            let (head, context) = split_hunk(&line.text);
+            return div()
+                .id(SharedString::from(format!("workbench-diff-hunk-{index}")))
+                .debug_selector(move || format!("workbench-diff-hunk-{index}"))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .w_full()
+                .h(px(32.0))
+                .px(px(14.0))
+                .bg(alpha(t.accent_primary, 0.10))
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(move |s| s.bg(alpha(t.accent_primary, 0.18)))
+                .tooltip(label_tooltip(theme, "Select this hunk's changed lines"))
+                .on_click(cx.listener(move |this, _e, _w, cx| this.click_diff_hunk(index, cx)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
+                        .medium()
+                        .fg(t.accent_primary)
+                        .child(head),
+                )
+                .when_some(context, |d, context| {
+                    d.child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
+                            .fg(t.text_secondary)
+                            .child(context),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let (background, foreground, sign) = match line.kind {
+            PreviewKind::Added => (Some(t.diff_add_bg), t.diff_add_fg, "+"),
+            PreviewKind::Removed => (Some(t.diff_del_bg), t.diff_del_fg, "−"),
+            _ => (None, t.text_secondary, ""),
+        };
+        let tint = background.map(|_| alpha(foreground, 0.10));
+        let row_height = f32::from(scaled_px(22.0, TextArea::Code));
+        let selectable = crate::partial::is_selectable(line);
+        let selected = selectable && selection.is_some_and(|selection| selection.contains(index));
+
+        let mut row = div()
+            .id(SharedString::from(format!("workbench-diff-line-{index}")))
+            .debug_selector(move || format!("workbench-diff-line-{index}"))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row_height))
+            .whitespace_nowrap()
+            .when_some(background, |d, background| d.bg(background))
+            .when(selected, move |d| {
+                d.bg(alpha(t.accent_primary, 0.24))
+                    .border_l_2()
+                    .border_color(t.accent_primary)
+            })
+            .when(selectable && !selected, move |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(alpha(t.accent_primary, 0.10)))
+            });
+        if selectable {
+            row = row.on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                this.click_diff_line(index, event.modifiers(), cx)
+            }));
+        }
+        row.child(diff_gutter(&theme, line.old_line, row_height, tint))
+            .child(diff_gutter(&theme, line.new_line, row_height, tint))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(SIGN_WIDTH))
+                    .h(px(row_height))
+                    .flex_shrink_0()
+                    .font_weight(W_SEMIBOLD)
+                    .fg(foreground)
+                    .child(sign),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .pr(px(28.0))
+                    .fg(t.text_primary)
+                    .child(highlighted_text(&theme, &line.text, matches, active)),
+            )
+            .into_any_element()
     }
 
     // ---- Commits / Branches / Pull Requests ------------------------------
@@ -3516,113 +3834,6 @@ fn preview_truncated_notice(theme: &Theme) -> Div {
         .scaled_fam(REPOGLANCE_FONT_SANS, 12.0, px(18.0), TextArea::Interface)
         .fg(t.text_muted)
         .child("Preview stops here — open the file for the rest.")
-}
-
-/// Unified diff body: hunk headers plus lines with dual gutters.
-fn diff_lines(
-    theme: &Theme,
-    lines: &[PreviewLine],
-    matches: &[DiffMatch],
-    active: Option<DiffMatch>,
-) -> Div {
-    let t = theme.repoglance;
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w(px(0.0))
-        .fg(t.text_primary)
-        .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(22.0), TextArea::Code);
-    for (index, line) in lines.iter().enumerate() {
-        let line_matches: Vec<DiffMatch> = matches
-            .iter()
-            .filter(|found| found.line == index)
-            .copied()
-            .collect();
-        body = body.child(diff_line(theme, line, &line_matches, active));
-    }
-    body
-}
-
-fn diff_line(
-    theme: &Theme,
-    line: &PreviewLine,
-    matches: &[DiffMatch],
-    active: Option<DiffMatch>,
-) -> Div {
-    let t = theme.repoglance;
-    if line.kind == PreviewKind::Hunk {
-        let (head, context) = split_hunk(&line.text);
-        return div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .w_full()
-            .h(px(32.0))
-            .px(px(14.0))
-            .bg(alpha(t.accent_primary, 0.10))
-            .border_b_1()
-            .border_color(t.border_subtle)
-            .whitespace_nowrap()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
-                    .medium()
-                    .fg(t.accent_primary)
-                    .child(head),
-            )
-            .when_some(context, |d, context| {
-                d.child(
-                    div()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
-                        .fg(t.text_secondary)
-                        .child(context),
-                )
-            });
-    }
-
-    let (background, foreground, sign) = match line.kind {
-        PreviewKind::Added => (Some(t.diff_add_bg), t.diff_add_fg, "+"),
-        PreviewKind::Removed => (Some(t.diff_del_bg), t.diff_del_fg, "−"),
-        _ => (None, t.text_secondary, ""),
-    };
-    let tint = background.map(|_| alpha(foreground, 0.10));
-    let row_height = f32::from(scaled_px(22.0, TextArea::Code));
-
-    let mut row = div()
-        .flex()
-        .items_center()
-        .w_full()
-        .h(px(row_height))
-        .whitespace_nowrap()
-        .when_some(background, |d, background| d.bg(background));
-    row = row
-        .child(diff_gutter(theme, line.old_line, row_height, tint))
-        .child(diff_gutter(theme, line.new_line, row_height, tint))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(SIGN_WIDTH))
-                .h(px(row_height))
-                .flex_shrink_0()
-                .font_weight(W_SEMIBOLD)
-                .fg(foreground)
-                .child(sign),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .pr(px(28.0))
-                .fg(t.text_primary)
-                .child(highlighted_text(theme, &line.text, matches, active)),
-        );
-    row
 }
 
 /// One diff line's text, with search hits painted as run backgrounds.
