@@ -30,6 +30,7 @@ use vantage_core::git::refs::{
 };
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
 use vantage_core::git::status::query_repo_overview;
+use vantage_core::git::worktrees::{self as worktree_ops, WorktreeBranchSource};
 use vantage_core::persist::{PersistedState, StateBackup, StatePersistence};
 use vantage_core::{repos, CancelToken, GitRunner, RepoEntry};
 
@@ -427,6 +428,47 @@ impl Backend {
         Ok(self
             .runtime
             .block_on(delete_branch(&self.runner, &repo_path, name, force))?)
+    }
+
+    // ---- worktrees -------------------------------------------------------
+
+    /// Create a worktree at `path` and return its canonical path.
+    pub fn create_worktree(
+        &self,
+        repo_id: &str,
+        path: &str,
+        source: &WorktreeBranchSource,
+    ) -> Result<String> {
+        let repo_path = self.known_path(repo_id)?;
+        let created = self.runtime.block_on(worktree_ops::add_worktree(
+            &self.runner,
+            &repo_path,
+            Path::new(path),
+            source,
+        ))?;
+        Ok(created.to_string_lossy().to_string())
+    }
+
+    /// Remove a worktree. A dirty checkout is refused (`Dirty`) unless
+    /// `force` is set; the UI asks for that second confirmation.
+    pub fn remove_worktree(&self, repo_id: &str, path: &str, force: bool) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(worktree_ops::remove_worktree(
+            &self.runner,
+            &repo_path,
+            Path::new(path),
+            force,
+        ))?;
+        Ok(())
+    }
+
+    /// Drop metadata for worktrees whose folders are gone; returns what git
+    /// reported removing.
+    pub fn prune_worktrees(&self, repo_id: &str) -> Result<Vec<String>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(worktree_ops::prune_worktrees(&self.runner, &repo_path))?)
     }
 
     /// Create a fresh repository under `parent` and register it.

@@ -220,6 +220,9 @@ pub struct Repository {
     pub branches: Vec<BranchInfo>,
     /// Lazily loaded for the selected repository; empty in overview snapshots.
     pub recent_commits: Vec<CommitEntry>,
+    /// Worktrees sharing this repository, primary checkout first. Loaded with
+    /// the selected repository's details, not during the overview scan.
+    pub worktrees: Vec<vantage_core::git::worktrees::WorktreeInfo>,
     /// Full SHAs of commits reachable from HEAD that the upstream does not
     /// have — or, when the branch tracks nothing, that no remote has.
     ///
@@ -319,6 +322,7 @@ mod tests {
             uncommitted_files: Vec::new(),
             branches: Vec::new(),
             recent_commits: Vec::new(),
+            worktrees: Vec::new(),
             local_only_commits: HashSet::new(),
         }
     }

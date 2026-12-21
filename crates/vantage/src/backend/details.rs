@@ -14,6 +14,7 @@ use crate::model::{CommitIdentity, PreviewKind, PreviewLine};
 use vantage_core::git::runner::GitOutput;
 use vantage_core::git::stash;
 use vantage_core::git::status::StatusRecord;
+use vantage_core::git::worktrees::{self, WorktreeInfo};
 use vantage_core::git::{diff, log, refs};
 use vantage_core::{repos, AppError, GitRunner};
 
@@ -43,6 +44,8 @@ pub struct RepoDetails {
     pub author: Option<CommitIdentity>,
     pub branches: Vec<BranchInfo>,
     pub recent_commits: Vec<CommitEntry>,
+    /// Every checkout sharing this repository, primary one first.
+    pub worktrees: Vec<WorktreeInfo>,
     /// Commits on HEAD that no remote has; drives the local-only marker.
     pub local_only_commits: HashSet<String>,
 }
@@ -70,6 +73,11 @@ pub fn repo_details(
         Vec::new()
     };
     let stash_count = stash_count(rt, runner, path);
+    // A failed listing must not blank the whole inspector; the worktree
+    // section just shows nothing rather than an invented entry.
+    let worktrees = rt
+        .block_on(worktrees::list_worktrees(runner, path))
+        .unwrap_or_default();
     let author = commit_identity(path)?;
     let has_remote = has_remote(path)?;
     let local_only_commits = if has_remote {
@@ -84,6 +92,7 @@ pub fn repo_details(
         author,
         branches,
         recent_commits,
+        worktrees,
         local_only_commits,
     })
 }

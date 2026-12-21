@@ -66,6 +66,7 @@ pub fn map_repo(
         uncommitted_files,
         branches: Vec::new(),
         recent_commits: Vec::new(),
+        worktrees: Vec::new(),
         local_only_commits: std::collections::HashSet::new(),
     }
 }

@@ -882,6 +882,7 @@ mod tests {
             uncommitted_files: Vec::new(),
             branches: Vec::new(),
             recent_commits: Vec::new(),
+            worktrees: Vec::new(),
             local_only_commits: HashSet::new(),
         }
     }

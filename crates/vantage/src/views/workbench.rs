@@ -118,7 +118,7 @@ impl VantageApp {
                             .render_changes_workbench(&repo, window, cx)
                             .into_any_element(),
                         WorkbenchTab::Commits => self.render_commits_panel(&repo, cx),
-                        WorkbenchTab::Branches => self.render_branches_panel(&repo, cx),
+                        WorkbenchTab::Branches => self.render_branches_panel(&repo, window, cx),
                         WorkbenchTab::PullRequests => self.render_pull_requests_panel(),
                     }),
             )
@@ -2000,7 +2000,12 @@ impl VantageApp {
             .child(card)
     }
 
-    fn render_branches_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
+    fn render_branches_panel(
+        &mut self,
+        repo: &Repository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let t = theme.repoglance;
         match self.details_state(&repo.id) {
@@ -2018,11 +2023,6 @@ impl VantageApp {
                     )
                     .into_any_element();
             }
-            DetailsState::Ready if repo.branches.is_empty() => {
-                return self
-                    .render_workbench_notice("No local branches yet.", None, cx)
-                    .into_any_element();
-            }
             DetailsState::Ready => {}
         }
 
@@ -2035,6 +2035,18 @@ impl VantageApp {
             .rounded(px(12.0))
             .bg(t.tile)
             .overflow_hidden();
+
+        if repo.branches.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(16.0))
+                    .text_size(px(13.0))
+                    .text_color(t.text_muted)
+                    .child("No local branches yet."),
+            );
+        }
 
         for (index, branch) in repo.branches.iter().enumerate() {
             let display_name = branch
@@ -2202,9 +2214,318 @@ impl VantageApp {
                                     .child(repo.branches.len().to_string()),
                             ),
                     )
-                    .child(card),
+                    .child(card)
+                    .child(self.render_worktrees_section(repo, window, cx)),
             )
             .into_any_element()
+    }
+
+    /// Worktrees sharing this repository: create, open, remove and prune.
+    fn render_worktrees_section(
+        &mut self,
+        repo: &Repository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+
+        let visible = filter_worktrees(&repo.worktrees, &self.worktree_filter.value);
+        let has_stale = repo.worktrees.iter().any(|wt| wt.prunable || wt.missing);
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("Worktrees")
+                    .child(
+                        div()
+                            .ml(px(4.0))
+                            .opacity(0.8)
+                            .child(repo.worktrees.len().to_string()),
+                    ),
+            )
+            .child(div().flex_1());
+
+        header = header.child(
+            div()
+                .id("refresh-worktrees")
+                .debug_selector(|| "refresh-worktrees".to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .on_click(cx.listener(|this, _e, _w, cx| this.refresh_worktrees(cx)))
+                .child(icon("refresh-cw", IconSize::Xs, t.text_secondary)),
+        );
+
+        let new_repo = repo.id.clone();
+        header = header.child(
+            div()
+                .id("new-worktree")
+                .debug_selector(|| "new-worktree".to_string())
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(t.border_default)
+                .bg(t.tile)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .text_size(px(11.5))
+                .font_weight(W_MEDIUM)
+                .text_color(t.text_secondary)
+                .child(icon("plus", IconSize::Xs, t.text_secondary))
+                .child("New worktree")
+                .on_click(
+                    cx.listener(move |this, _e, _w, cx| this.open_worktree_dialog(&new_repo, cx)),
+                ),
+        );
+
+        if has_stale {
+            let prune_repo = repo.id.clone();
+            header = header.child(
+                div()
+                    .id("prune-worktrees")
+                    .debug_selector(|| "prune-worktrees".to_string())
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(alpha(t.diverged.fg, 0.35))
+                    .bg(t.diverged.bg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(alpha(t.diverged.fg, 0.18)))
+                    .text_size(px(11.5))
+                    .font_weight(W_MEDIUM)
+                    .text_color(t.diverged.fg)
+                    .child(icon("alert-triangle", IconSize::Xs, t.diverged.fg))
+                    .child("Prune missing")
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.ask_prune_worktrees(&prune_repo, cx)
+                    })),
+            );
+        }
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .border_1()
+            .border_color(t.border_default)
+            .rounded(px(12.0))
+            .bg(t.tile)
+            .overflow_hidden();
+
+        if visible.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(16.0))
+                    .text_size(px(13.0))
+                    .text_color(t.text_muted)
+                    .child(if repo.worktrees.is_empty() {
+                        "No worktree information for this repository."
+                    } else {
+                        "No worktrees match the filter."
+                    }),
+            );
+        }
+
+        for (index, wt) in visible.iter().enumerate() {
+            let registered = self.registered_repo_at(&wt.path).cloned();
+            let is_current = registered
+                .as_ref()
+                .is_some_and(|repo| self.selected_repo_id.as_deref() == Some(repo.id.as_str()));
+
+            let mut badges = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+            if wt.is_main {
+                badges = badges.child(worktree_badge("Main", t.accent_primary, t.on_accent));
+            }
+            if wt.is_locked {
+                badges = badges.child(worktree_badge("Locked", t.surface_subtle, t.text_secondary));
+            }
+            if wt.missing {
+                badges = badges.child(
+                    div()
+                        .debug_selector(move || format!("worktree-missing-{index}"))
+                        .child(worktree_badge(
+                            "Folder missing",
+                            t.diverged.bg,
+                            t.diverged.fg,
+                        )),
+                );
+            } else if wt.prunable {
+                badges = badges.child(worktree_badge("Prunable", t.diverged.bg, t.diverged.fg));
+            }
+            if registered.is_some() && !is_current {
+                badges = badges.child(worktree_badge(
+                    "In workspace",
+                    t.surface_subtle,
+                    t.text_secondary,
+                ));
+            }
+
+            let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+            if !wt.missing && !is_current {
+                let open_path = wt.path.clone();
+                let label = if registered.is_some() {
+                    "Switch"
+                } else {
+                    "Open"
+                };
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("worktree-open-{index}")))
+                        .debug_selector(move || format!("worktree-open-{index}"))
+                        .flex()
+                        .items_center()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(t.border_default)
+                        .bg(t.tile)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.hover))
+                        .text_size(px(11.5))
+                        .font_weight(W_MEDIUM)
+                        .text_color(t.text_secondary)
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |this, _e, _w, cx| this.open_worktree(&open_path, cx)),
+                        ),
+                );
+            }
+            // The checkout Vantage is running from cannot be removed under
+            // itself; git would refuse, so the row does not offer it.
+            if !wt.is_main && !wt.missing && !is_current {
+                let remove_repo = repo.id.clone();
+                let remove_path = wt.path.clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("worktree-remove-{index}")))
+                        .debug_selector(move || format!("worktree-remove-{index}"))
+                        .flex()
+                        .items_center()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.diverged.bg))
+                        .text_size(px(11.5))
+                        .font_weight(W_MEDIUM)
+                        .text_color(t.diverged.fg)
+                        .child("Remove")
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.ask_remove_worktree(&remove_repo, &remove_path, cx)
+                        })),
+                );
+            }
+
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("worktree-row-{index}")))
+                    .debug_selector(move || format!("worktree-row-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .min_h(px(56.0))
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .when(index > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                    .hover(move |s| s.bg(t.row_hover))
+                    .child(icon(
+                        if wt.is_main { "folder" } else { "git-branch" },
+                        IconSize::Md,
+                        if wt.is_main {
+                            t.text_secondary
+                        } else {
+                            t.accent_primary
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .scaled_fam(
+                                                REPOGLANCE_FONT_MONO,
+                                                TEXT_13,
+                                                px(20.0),
+                                                TextArea::Interface,
+                                            )
+                                            .semibold()
+                                            .fg(t.text_primary)
+                                            .child(wt.display_branch()),
+                                    )
+                                    .child(badges),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .scaled_fam(
+                                        REPOGLANCE_FONT_SANS,
+                                        12.0,
+                                        px(18.0),
+                                        TextArea::Interface,
+                                    )
+                                    .fg(t.text_muted)
+                                    .child(crate::path::contract(std::path::Path::new(&wt.path))),
+                            ),
+                    )
+                    .child(actions),
+            );
+        }
+
+        let mut section = div().flex().flex_col().w_full().gap(px(8.0)).child(header);
+        if self.worktree_filter_visible() {
+            section = section.child(
+                div()
+                    .debug_selector(|| "worktree-filter".to_string())
+                    .child(self.text_field(
+                        FieldId::WorktreeFilter,
+                        "Filter worktrees by branch or folder",
+                        crate::ui::FieldVariant::Search,
+                        window,
+                        cx,
+                    )),
+            );
+        }
+        section
+            .debug_selector(|| "worktrees-section".to_string())
+            .child(card)
     }
 
     /// Pull requests have no data source in Vantage yet: the tab is an honest
@@ -2518,6 +2839,37 @@ fn status_badge(pair: StatusPair, status: FileChangeStatus) -> Div {
 }
 
 /// The quiet second line of a branch row: upstream and last movement.
+/// Worktrees matching a case-insensitive filter on branch or folder.
+fn filter_worktrees(
+    worktrees: &[vantage_core::git::worktrees::WorktreeInfo],
+    filter: &str,
+) -> Vec<vantage_core::git::worktrees::WorktreeInfo> {
+    let filter = filter.trim().to_lowercase();
+    worktrees
+        .iter()
+        .filter(|wt| {
+            filter.is_empty()
+                || wt.path.to_lowercase().contains(&filter)
+                || wt.display_branch().to_lowercase().contains(&filter)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Small state chip in a worktree row (Main, Locked, Folder missing, …).
+fn worktree_badge(label: &'static str, bg: Rgba, fg: Rgba) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(1.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(11.0))
+        .font_weight(W_SEMIBOLD)
+        .child(label)
+}
+
 fn branch_meta(branch: &BranchInfo) -> String {
     let time = branch.last_commit_time.trim();
     match (branch.upstream.as_deref(), time.is_empty()) {
@@ -2729,4 +3081,35 @@ fn tail_directory(directory: &str) -> String {
     let parts: Vec<&str> = directory.split('/').collect();
     let start = parts.len().saturating_sub(2);
     format!("{}/", parts[start..].join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vantage_core::git::worktrees::WorktreeInfo;
+
+    fn worktree(path: &str, branch: &str) -> WorktreeInfo {
+        WorktreeInfo {
+            path: path.to_string(),
+            branch: Some(branch.to_string()),
+            ..WorktreeInfo::default()
+        }
+    }
+
+    #[test]
+    fn worktree_filter_matches_branch_or_path_case_insensitively() {
+        let list = vec![
+            worktree("/tmp/app", "main"),
+            worktree("/tmp/app-feature", "feature/login"),
+            worktree("/tmp/other", "bugfix"),
+        ];
+        assert_eq!(filter_worktrees(&list, "").len(), 3);
+        assert_eq!(filter_worktrees(&list, "FEATURE").len(), 1);
+        assert_eq!(
+            filter_worktrees(&list, "other").len(),
+            1,
+            "the folder is searchable too"
+        );
+        assert!(filter_worktrees(&list, "nope").is_empty());
+    }
 }
