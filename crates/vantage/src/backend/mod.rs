@@ -257,6 +257,47 @@ impl Backend {
         repos::scan_new_repositories(folder, &self.state())
     }
 
+    /// Id of the workspace entry for `path`, matched on the canonical path so
+    /// a symlink or a subdirectory resolves to the repository it belongs to.
+    pub fn known_repo_id(&self, path: &Path) -> Option<String> {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let known: Vec<(PathBuf, String)> = self
+            .state()
+            .repos
+            .iter()
+            .map(|repo| {
+                let stored = Path::new(&repo.path);
+                let real = std::fs::canonicalize(stored).unwrap_or_else(|_| stored.to_path_buf());
+                (real, repo.id.clone())
+            })
+            .collect();
+        // The path itself wins, then the closest folder containing it, so a
+        // path inside a repository opens that repository.
+        canon.ancestors().find_map(|candidate| {
+            known
+                .iter()
+                .find(|(real, _)| real == candidate)
+                .map(|(_, id)| id.clone())
+        })
+    }
+
+    /// Set or clear a repository's display alias. The folder on disk is never
+    /// renamed.
+    pub fn set_repo_alias(&self, repo_id: &str, alias: Option<String>) -> Result<()> {
+        let repo_id = repo_id.to_string();
+        self.update_now(move |state| repos::set_alias(state, &repo_id, alias.as_deref()))
+    }
+
+    /// Record that `repo_id` was opened, feeding the Recent sort. Debounced:
+    /// opening a repository is a frequent, low-priority preference change.
+    pub fn touch_repo_opened(&self, repo_id: &str) -> Result<()> {
+        let repo_id = repo_id.to_string();
+        self.update_debounced(move |state| {
+            repos::touch_opened(state, &repo_id);
+            Ok(())
+        })
+    }
+
     /// `git fetch --prune` for one repo. The caller re-scans the workspace once
     /// this returns.
     pub fn fetch(&self, repo_id: &str) -> Result<()> {
@@ -334,7 +375,7 @@ impl Backend {
     /// every event. Call [`Backend::flush_state`] before quitting.
     pub fn set_ui_settings(&self, settings: &UiSettings) -> Result<()> {
         let settings = settings.clone();
-        repos::update_state_debounced(move |state| {
+        self.update_debounced(move |state| {
             sets_ui_settings_in(state, &settings)
                 .map_err(|error| vantage_core::AppError::other(error.to_string()))
         })
@@ -343,7 +384,10 @@ impl Backend {
 
     /// Wait for queued preference writes to reach disk.
     pub fn flush_state(&self) -> Result<()> {
-        repos::flush_state().context("flush the workspace state")
+        match &self.persistence {
+            Some(persistence) => persistence.flush().context("flush the workspace state"),
+            None => repos::flush_state().context("flush the workspace state"),
+        }
     }
 
     /// The oldest asynchronous persistence problem, if any. The UI polls this
@@ -1149,6 +1193,20 @@ impl Backend {
         }
     }
 
+    /// Apply a low-priority mutation through the same persistence handle as
+    /// [`Backend::update_now`], coalesced with nearby writes.
+    fn update_debounced<F>(&self, update: F) -> Result<()>
+    where
+        F: FnOnce(&mut PersistedState) -> Result<(), vantage_core::AppError> + Send + 'static,
+    {
+        match &self.persistence {
+            Some(persistence) => persistence
+                .update_debounced(update)
+                .context("save the workspace state"),
+            None => repos::update_state_debounced(update).context("save the workspace state"),
+        }
+    }
+
     /// Move grouping settings written under the pre-rename key to
     /// [`EXTRA_KEY`], once, at startup.
     ///
@@ -1197,7 +1255,7 @@ impl Backend {
             None,
         ));
         if let Some(error) = snapshot.status.error.as_deref() {
-            return Err(format!("{}: {error}", entry.name));
+            return Err(format!("{}: {error}", entry.display_name()));
         }
         Ok(repo_map::map_repo(
             &self.runtime,
@@ -1957,6 +2015,41 @@ mod tests {
             Some(vantage_core::state::OperationKind::Merge),
             "the row must carry the in-progress merge for the banner"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn known_repo_id_resolves_a_subdirectory_to_its_repository() {
+        let dir = temp_state_dir("known_repo");
+        let repo = dir.join("alpha");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let path = dir.join("state.json");
+        let state = PersistedState {
+            repos: vec![RepoEntry {
+                id: "repo-1".to_string(),
+                path: repo.to_string_lossy().to_string(),
+                name: "alpha".to_string(),
+                alias: None,
+                branch: None,
+                pinned: false,
+                order: 1,
+                marker: None,
+                notes: Vec::new(),
+                last_opened_at: None,
+            }],
+            ..PersistedState::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+        let backend = Backend::with_state_path(path).unwrap();
+
+        assert_eq!(backend.known_repo_id(&repo).as_deref(), Some("repo-1"));
+        assert_eq!(
+            backend.known_repo_id(&repo.join("src")).as_deref(),
+            Some("repo-1"),
+            "a folder inside a repository opens that repository"
+        );
+        assert_eq!(backend.known_repo_id(&dir), None);
 
         std::fs::remove_dir_all(&dir).ok();
     }

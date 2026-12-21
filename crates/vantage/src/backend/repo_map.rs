@@ -44,11 +44,17 @@ pub fn map_repo(
     let path = Path::new(&entry.path);
     let current_branch = current_branch(status);
     let (last_activity_label, last_activity_minutes) = last_activity(status);
+    let last_opened_minutes = entry
+        .last_opened_at
+        .as_deref()
+        .and_then(parse_rfc3339_seconds)
+        .map(|then| now_seconds().saturating_sub(then).max(0) / SECONDS_PER_MINUTE);
     let uncommitted_files = details::changed_files(rt, runner, path, records);
 
     Repository {
         id: entry.id.clone(),
-        name: entry.name.clone(),
+        name: entry.display_name(),
+        alias: entry.alias.clone(),
         workspace: group,
         local_path: crate::path::contract(path),
         head_sha: head_sha.map(str::to_string),
@@ -64,6 +70,7 @@ pub fn map_repo(
         is_detached: status.detached_sha.is_some(),
         last_activity_label,
         last_activity_minutes,
+        last_opened_minutes,
         uncommitted_files,
         branches: Vec::new(),
         recent_commits: Vec::new(),
@@ -315,11 +322,13 @@ mod tests {
             id: "repo-op".to_string(),
             path: "/tmp/vantage-not-a-real-path".to_string(),
             name: "op".to_string(),
+            alias: None,
             branch: None,
             pinned: false,
             order: 1,
             marker: None,
             notes: Vec::new(),
+            last_opened_at: None,
         };
         let conflicted_status = RepoStatus {
             operation: Some(OperationKind::Merge),
@@ -468,11 +477,13 @@ mod tests {
             id: "repo-fixture".to_string(),
             path: dir.to_string_lossy().to_string(),
             name: "fixture".to_string(),
+            alias: None,
             branch: None,
             pinned: false,
             order: 1,
             marker: None,
             notes: Vec::new(),
+            last_opened_at: None,
         };
 
         // No upstream yet: `status` + `log` + the `git remote` probe used for
@@ -706,11 +717,13 @@ mod tests {
             id: "repo-unborn".to_string(),
             path: dir.to_string_lossy().to_string(),
             name: "unborn".to_string(),
+            alias: None,
             branch: None,
             pinned: false,
             order: 1,
             marker: None,
             notes: Vec::new(),
+            last_opened_at: None,
         };
         let snapshot = rt.block_on(query_repo_overview(&runner, &entry.id, &dir));
         let row = map_repo(

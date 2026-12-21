@@ -240,7 +240,12 @@ pub struct CommitIdentity {
 #[derive(Clone, Debug)]
 pub struct Repository {
     pub id: String,
+    /// Display name: the user's alias when one is set, the folder name
+    /// otherwise.
     pub name: String,
+    /// The alias behind `name`, kept so the rename prompt can prefill it and
+    /// clearing it can fall back to the folder name.
+    pub alias: Option<String>,
     pub workspace: String,
     pub local_path: String,
     /// Commit at HEAD when the overview was read. Inspector details are cached
@@ -271,6 +276,9 @@ pub struct Repository {
     pub is_detached: bool,
     pub last_activity_label: String,
     pub last_activity_minutes: i64,
+    /// Whole minutes since the user last opened this repository, if ever.
+    /// `None` sorts by commit activity instead.
+    pub last_opened_minutes: Option<i64>,
     pub uncommitted_files: Vec<ChangedFile>,
     /// Lazily loaded for the selected repository; empty in overview snapshots.
     pub branches: Vec<BranchInfo>,
@@ -411,6 +419,7 @@ mod tests {
         Repository {
             id: "repo-1".to_string(),
             name: "fixture".to_string(),
+            alias: None,
             workspace: "Ungrouped".to_string(),
             local_path: "/tmp/fixture".to_string(),
             head_sha: Some("abc123".to_string()),
@@ -426,6 +435,7 @@ mod tests {
             is_detached: false,
             last_activity_label: "just now".to_string(),
             last_activity_minutes: 0,
+            last_opened_minutes: None,
             uncommitted_files: Vec::new(),
             branches: Vec::new(),
             recent_commits: Vec::new(),
