@@ -24,6 +24,8 @@ use crate::theme::{
     alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
+use vantage_core::git::ops::PartialAction;
+use vantage_core::git::patch::SelectedLine;
 use vantage_core::persist::StateBackup;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub enum RepoOp {
     Stash,
     Revert,
     Merge,
+    /// A line-level stage, unstage or discard.
+    Lines,
 }
 
 impl RepoOp {
@@ -68,6 +72,7 @@ impl RepoOp {
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
             Self::Undo => "Undoing…",
+            Self::Lines => "Updating lines…",
         }
     }
 }
@@ -988,6 +993,8 @@ pub struct VantageApp {
     /// but the selection has to outlive a single render.
     pub workbench_prs_tab: bool,
     pub expanded_file: Option<String>,
+    /// Lines picked in the expanded file's diff preview, if any.
+    pub line_selection: Option<crate::partial::LineSelection>,
     pub group_menu_open: bool,
     /// Commit message, body and amend mode for the selected repository.
     /// Inactive repositories keep their unfinished drafts here too.
@@ -1226,6 +1233,7 @@ impl VantageApp {
             inspector_tab: InspectorTab::Changes,
             workbench_prs_tab: false,
             expanded_file: None,
+            line_selection: None,
             group_menu_open: false,
             composers: ComposerStore::default(),
             commit_focus: cx.focus_handle(),
@@ -1980,6 +1988,9 @@ impl VantageApp {
 
     /// Reload the expanded row's preview after a scan replaced its file list.
     fn refresh_expanded_preview(&mut self, cx: &mut Context<Self>) {
+        // The preview is about to be replaced, so stored line positions would
+        // point at different lines. Drop them before asking for the new one.
+        self.line_selection = None;
         let Some(path) = self.expanded_file.clone() else {
             return;
         };
@@ -2903,6 +2914,12 @@ impl VantageApp {
         };
         let root = expand_home(&self.repos[index].local_path);
 
+        // The expanded preview no longer describes this file once its staged
+        // state flips; drop any line selection in it.
+        if self.expanded_file.as_deref() == Some(path) {
+            self.line_selection = None;
+        }
+
         // Apply the tick before asking git, so a checkbox never waits on a
         // process. The rescan below confirms (or corrects) it.
         if let Some(file) = self.repos[index]
@@ -3729,6 +3746,16 @@ impl VantageApp {
                     ),
                     move |backend, id| backend.discard_paths(id, &paths),
                 );
+            }
+            ConfirmAction::DiscardLines {
+                repo_id,
+                path,
+                selection,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                self.run_partial_lines(&repo, &path, selection, PartialAction::Discard, cx);
             }
         }
         cx.notify();
@@ -5227,6 +5254,192 @@ impl VantageApp {
                 format!("Could not discard {file_path}"),
             ),
             move |backend, id| backend.discard(id, &file_path),
+        );
+    }
+
+    // ---- partial line staging -------------------------------------------
+
+    /// The expanded file's row and its repository, if the workbench still
+    /// shows it.
+    fn expanded_changed_file(&self) -> Option<(Repository, ChangedFile)> {
+        let repo = self.selected_repo()?.clone();
+        let path = self.expanded_file.as_deref()?;
+        let file = repo
+            .uncommitted_files
+            .iter()
+            .find(|file| file.path == path)?
+            .clone();
+        Some((repo, file))
+    }
+
+    /// The lines the diff panel is drawing for the expanded file: the loaded
+    /// preview when it matches the row, the scan's own patch otherwise.
+    pub(crate) fn expanded_preview_lines(
+        &self,
+        repo_id: &str,
+        file: &ChangedFile,
+    ) -> Vec<PreviewLine> {
+        self.file_preview(repo_id, file)
+            .map(|preview| preview.lines.clone())
+            .unwrap_or_else(|| file.diff_preview.clone())
+    }
+
+    /// The line selection in the expanded file's preview, when it still
+    /// applies to this file and side.
+    pub fn line_selection_for(
+        &self,
+        path: &str,
+        staged: bool,
+    ) -> Option<&crate::partial::LineSelection> {
+        crate::partial::active_selection(&self.line_selection, path, staged)
+    }
+
+    /// Apply a click on one diff line: select it, extend from the anchor with
+    /// shift, or toggle it with the platform modifier.
+    pub fn click_diff_line(
+        &mut self,
+        index: usize,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((repo, file)) = self.expanded_changed_file() else {
+            return;
+        };
+        let lines = self.expanded_preview_lines(&repo.id, &file);
+        crate::partial::selection_entry(&mut self.line_selection, &file.path, file.staged).click(
+            &lines,
+            index,
+            modifiers.shift,
+            modifiers.secondary(),
+        );
+        cx.notify();
+    }
+
+    /// Select or clear every changed line of the hunk whose header was clicked.
+    pub fn click_diff_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((repo, file)) = self.expanded_changed_file() else {
+            return;
+        };
+        let lines = self.expanded_preview_lines(&repo.id, &file);
+        crate::partial::selection_entry(&mut self.line_selection, &file.path, file.staged)
+            .toggle_hunk(&lines, index);
+        cx.notify();
+    }
+
+    pub fn clear_line_selection(&mut self, cx: &mut Context<Self>) {
+        if self.line_selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Stage or unstage the selected lines, following the expanded file's view:
+    /// the unstaged preview stages, the staged one unstages.
+    pub fn apply_selected_lines(&mut self, cx: &mut Context<Self>) {
+        let Some((repo, file)) = self.expanded_changed_file() else {
+            return;
+        };
+        let lines = self.expanded_preview_lines(&repo.id, &file);
+        let request = self
+            .line_selection_for(&file.path, file.staged)
+            .map(|selection| crate::partial::patch_request(&lines, selection))
+            .unwrap_or_default();
+        if request.is_empty() {
+            self.show_toast("Select at least one added or removed line", cx);
+            return;
+        }
+        let action = if file.staged {
+            PartialAction::Unstage
+        } else {
+            PartialAction::Stage
+        };
+        self.run_partial_lines(&repo, &file.path, request, action, cx);
+    }
+
+    /// Ask before throwing away the selected working-tree lines.
+    pub fn ask_discard_selected_lines(&mut self, cx: &mut Context<Self>) {
+        let Some((repo, file)) = self.expanded_changed_file() else {
+            return;
+        };
+        if file.staged {
+            self.show_toast("Unstage the lines first to discard them", cx);
+            return;
+        }
+        let lines = self.expanded_preview_lines(&repo.id, &file);
+        let request = self
+            .line_selection_for(&file.path, file.staged)
+            .map(|selection| crate::partial::patch_request(&lines, selection))
+            .unwrap_or_default();
+        if request.is_empty() {
+            self.show_toast("Select at least one added or removed line", cx);
+            return;
+        }
+        let count = request.len();
+        // Reverting part of a deletion would leave a file the patch format
+        // cannot describe, so core only accepts the whole deletion. Say so
+        // before opening a confirmation that would fail.
+        if file.status == FileChangeStatus::Deleted
+            && count
+                < lines
+                    .iter()
+                    .filter(|line| crate::partial::is_selectable(line))
+                    .count()
+        {
+            self.show_toast(
+                "Only the whole deletion of this file can be discarded. Select every removed line.",
+                cx,
+            );
+            return;
+        }
+        self.confirm = Some(ConfirmPrompt {
+            title: format!(
+                "Discard {count} selected line{} in {}?",
+                if count == 1 { "" } else { "s" },
+                file.path
+            ),
+            body: "The selected lines are removed from the working tree. A backup is kept in \
+                   the repository's refs, but the edit disappears from the file."
+                .to_string(),
+            label: "Discard lines",
+            action: ConfirmAction::DiscardLines {
+                repo_id: repo.id.clone(),
+                path: file.path.clone(),
+                selection: request,
+            },
+        });
+        cx.notify();
+    }
+
+    /// Run one line-level operation through the shared repository-op path, so
+    /// it is serialized, reports progress and rescans the tree when it ends.
+    fn run_partial_lines(
+        &mut self,
+        repo: &Repository,
+        path: &str,
+        request: Vec<SelectedLine>,
+        action: PartialAction,
+        cx: &mut Context<Self>,
+    ) {
+        let count = request.len();
+        let path = path.to_string();
+        let task_path = path.clone();
+        let (verb, done) = match action {
+            PartialAction::Stage => ("stage", "Staged"),
+            PartialAction::Unstage => ("unstage", "Unstaged"),
+            PartialAction::Discard => ("discard", "Discarded"),
+        };
+        self.run_repo_op(
+            repo,
+            cx,
+            RepoOp::Lines,
+            RepoOpReport::new(
+                format!(
+                    "{done} {count} line{} in {path}",
+                    if count == 1 { "" } else { "s" }
+                ),
+                format!("Could not {verb} the selected lines in {path}"),
+            )
+            .on_success(|app, ()| app.line_selection = None),
+            move |backend, repo_id| backend.partial_lines(repo_id, &task_path, &request, action),
         );
     }
 
@@ -6894,11 +7107,30 @@ pub struct ConfirmPrompt {
 
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
-    DiscardRepository { repo_id: String, paths: Vec<String> },
-    ForgetRepository { repo_id: String },
-    MergeBranch { repo_id: String, target: String },
-    UpdateFromDefault { repo_id: String },
-    ResetToCommit { repo_id: String, sha: String },
+    DiscardRepository {
+        repo_id: String,
+        paths: Vec<String>,
+    },
+    /// Throw away selected lines of one file, after the diff was re-verified.
+    DiscardLines {
+        repo_id: String,
+        path: String,
+        selection: Vec<SelectedLine>,
+    },
+    ForgetRepository {
+        repo_id: String,
+    },
+    MergeBranch {
+        repo_id: String,
+        target: String,
+    },
+    UpdateFromDefault {
+        repo_id: String,
+    },
+    ResetToCommit {
+        repo_id: String,
+        sha: String,
+    },
 }
 
 /// A commit opened in the detail view: its files, and which one is on screen.
@@ -7747,7 +7979,7 @@ mod tests {
     use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
-    use crate::model::{ChangedFile, FileChangeStatus};
+    use crate::model::{ChangedFile, FileChangeStatus, PreviewKind, PreviewLine};
     use crate::root::RootView;
     fn temp_state_dir(name: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
@@ -9133,6 +9365,201 @@ mod tests {
         assert!(
             window.debug_bounds("workbench-canvas").is_some(),
             "selecting a file swaps the empty state for its patch"
+        );
+    }
+
+    /// One changed file whose preview has two hunks with context, so line
+    /// selection has something to skip.
+    fn repo_with_selectable_diff() -> Repository {
+        let mut changed = file("src/lib.rs", false);
+        changed.diff_preview = vec![
+            PreviewLine {
+                kind: PreviewKind::Hunk,
+                old_line: None,
+                new_line: None,
+                text: "@@ -1,3 +1,3 @@".to_string(),
+            },
+            PreviewLine {
+                kind: PreviewKind::Context,
+                old_line: Some(1),
+                new_line: Some(1),
+                text: "keep".to_string(),
+            },
+            PreviewLine {
+                kind: PreviewKind::Removed,
+                old_line: Some(2),
+                new_line: None,
+                text: "old".to_string(),
+            },
+            PreviewLine {
+                kind: PreviewKind::Added,
+                old_line: None,
+                new_line: Some(2),
+                text: "new".to_string(),
+            },
+            PreviewLine {
+                kind: PreviewKind::Hunk,
+                old_line: None,
+                new_line: None,
+                text: "@@ -10,2 +10,2 @@".to_string(),
+            },
+            PreviewLine {
+                kind: PreviewKind::Added,
+                old_line: None,
+                new_line: Some(10),
+                text: "more".to_string(),
+            },
+            PreviewLine {
+                kind: PreviewKind::Removed,
+                old_line: Some(11),
+                new_line: None,
+                text: "gone".to_string(),
+            },
+        ];
+        repo_with(vec![changed])
+    }
+
+    fn selected_lines(
+        window: &mut VisualTestContext,
+        app: &gpui::Entity<VantageApp>,
+    ) -> Vec<usize> {
+        window.update(|_window, cx| {
+            app.read(cx)
+                .line_selection
+                .as_ref()
+                .map(|selection| selection.lines.iter().copied().collect())
+                .unwrap_or_default()
+        })
+    }
+
+    fn center_of(window: &mut VisualTestContext, selector: String) -> gpui::Point<gpui::Pixels> {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+            .center()
+    }
+
+    #[gpui::test]
+    fn diff_lines_are_selected_with_click_shift_click_and_hunk_click(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![repo_with_selectable_diff()]);
+        draw(window);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                // No engine: the scan's own preview stands in for the
+                // on-demand read, so the diff is drawn synchronously.
+                app.backend = None;
+                app.open_workspace("repo-1".to_string(), cx);
+            });
+        });
+        draw(window);
+
+        let file_row = center_of(window, "workbench-file-src/lib.rs".to_string());
+        window.simulate_click(file_row, Modifiers::none());
+        draw(window);
+
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).expanded_file.clone()),
+            Some("src/lib.rs".to_string())
+        );
+        assert!(window.debug_bounds("workbench-canvas").is_some());
+
+        // Context lines are not selectable: they carry no patch side.
+        let context = center_of(window, "workbench-diff-line-1".to_string());
+        window.simulate_click(context, Modifiers::none());
+        draw(window);
+        assert!(selected_lines(window, &app).is_empty());
+
+        let removed = center_of(window, "workbench-diff-line-2".to_string());
+        window.simulate_click(removed, Modifiers::none());
+        draw(window);
+        assert_eq!(selected_lines(window, &app), vec![2]);
+        assert!(
+            window.debug_bounds("workbench-lines-apply").is_some(),
+            "a selection reveals the line actions"
+        );
+
+        let added = center_of(window, "workbench-diff-line-5".to_string());
+        window.simulate_click(added, Modifiers::shift());
+        draw(window);
+        assert_eq!(
+            selected_lines(window, &app),
+            vec![2, 3, 5],
+            "shift-click extends to the range, skipping hunk headers and context"
+        );
+
+        let hunk = center_of(window, "workbench-diff-hunk-4".to_string());
+        window.simulate_click(hunk, Modifiers::none());
+        draw(window);
+        assert_eq!(
+            selected_lines(window, &app),
+            vec![2, 3, 5, 6],
+            "clicking a hunk header adds all of its changed lines"
+        );
+        window.simulate_click(hunk, Modifiers::none());
+        draw(window);
+        assert_eq!(
+            selected_lines(window, &app),
+            vec![2, 3],
+            "clicking it again clears that hunk"
+        );
+
+        let clear = center_of(window, "workbench-lines-clear".to_string());
+        window.simulate_click(clear, Modifiers::none());
+        draw(window);
+        assert!(selected_lines(window, &app).is_empty());
+    }
+
+    #[gpui::test]
+    fn discarding_selected_lines_asks_first_and_keeps_the_request(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![repo_with_selectable_diff()]);
+        draw(window);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.backend = None;
+                app.open_workspace("repo-1".to_string(), cx);
+            });
+        });
+        draw(window);
+
+        let file_row = center_of(window, "workbench-file-src/lib.rs".to_string());
+        window.simulate_click(file_row, Modifiers::none());
+        draw(window);
+
+        let removed = center_of(window, "workbench-diff-line-2".to_string());
+        window.simulate_click(removed, Modifiers::none());
+        draw(window);
+
+        let discard = center_of(window, "workbench-lines-discard".to_string());
+        window.simulate_click(discard, Modifiers::none());
+        draw(window);
+
+        let prompt = window
+            .update(|_window, cx| app.read(cx).confirm.clone())
+            .expect("discarding lines goes through the confirmation pattern");
+        assert_eq!(prompt.label, "Discard lines");
+        match prompt.action {
+            ConfirmAction::DiscardLines {
+                repo_id,
+                path,
+                selection,
+            } => {
+                assert_eq!(repo_id, "repo-1");
+                assert_eq!(path, "src/lib.rs");
+                assert_eq!(selection.len(), 1);
+                assert_eq!(selection[0].text, "old");
+                assert_eq!(selection[0].old_no, Some(2));
+            }
+            other => panic!("unexpected confirmation action: {other:?}"),
+        }
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.cancel_confirm(cx));
+        });
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).confirm.is_none()),
+            "cancelling keeps the file untouched"
         );
     }
 

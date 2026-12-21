@@ -12,6 +12,7 @@ mod icons;
 mod layout;
 mod menu;
 mod model;
+mod partial;
 mod path;
 mod root;
 mod settings;
