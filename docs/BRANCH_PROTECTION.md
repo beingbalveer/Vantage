@@ -74,8 +74,8 @@ can always be created and pushed; the rules only restrict updates to `main` and
 
 Created or updated with `gh label create --force`:
 
-`feat`, `fix`, `docs`, `chore`, `ci`, `release`, `dependencies`,
-`autorelease: pending`, `autorelease: tagged`.
+`feat`, `fix`, `docs`, `chore`, `ci`, `release`, `app`, `engine`,
+`dependencies`, `autorelease: pending`, `autorelease: tagged`.
 
 The `autorelease:*` labels are managed by release-please.
 

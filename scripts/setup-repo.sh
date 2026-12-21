@@ -298,6 +298,8 @@ LABELS=(
   "chore|FBCA04|Maintenance tasks"
   "ci|BFD4F2|CI/CD changes"
   "release|5319E7|Release management"
+  "app|0052CC|Vantage app changes"
+  "engine|006B75|Vantage core engine changes"
   "dependencies|0366D6|Dependency updates"
   "autorelease: pending|E4E669|Release Please release PR pending"
   "autorelease: tagged|0E8A16|Release Please release tagged"
