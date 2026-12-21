@@ -673,6 +673,7 @@ impl Backend {
         staged: bool,
         status: FileChangeStatus,
         orig_path: Option<&str>,
+        options: crate::model::DiffOptions,
     ) -> Result<(Vec<PreviewLine>, bool)> {
         let repo_path = self.known_path(repo_id)?;
         details::file_preview(
@@ -683,6 +684,7 @@ impl Backend {
             staged,
             status,
             orig_path,
+            options,
         )
     }
 
@@ -1313,6 +1315,8 @@ mod tests {
         let mut state = PersistedState::default();
         let settings = UiSettings {
             theme: crate::settings::ThemeChoice::Dark,
+            diff_ignore_whitespace: true,
+            diff_context: crate::model::DiffContext::WholeFile,
             ..UiSettings::default()
         };
         sets_ui_settings_in(&mut state, &settings).unwrap();
@@ -1326,6 +1330,11 @@ mod tests {
         assert_eq!(groups_from(&state).0, ["SE".to_string()]);
         let loaded = UiSettings::from_state(&state);
         assert_eq!(loaded.theme, crate::settings::ThemeChoice::Dark);
+        assert!(
+            loaded.diff_ignore_whitespace,
+            "diff controls survive a write and reload"
+        );
+        assert_eq!(loaded.diff_context, crate::model::DiffContext::WholeFile);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 pub mod add_repo_modal;
 pub mod dashboard;
+pub mod diff_search;
 #[allow(dead_code)]
 pub mod inspector;
 #[allow(dead_code)]

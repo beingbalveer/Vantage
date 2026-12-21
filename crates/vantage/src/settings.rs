@@ -9,7 +9,7 @@ use vantage_core::git::refs::PullStrategy;
 use vantage_core::persist::PersistedState;
 use vantage_core::state::{validate_branch_name, Theme as LegacyTheme, WindowBounds};
 
-use crate::model::NavSection;
+use crate::model::{DiffContext, NavSection};
 
 const SETTINGS_VERSION: u32 = 2;
 const EXTRA_KEY: &str = "vantage";
@@ -180,6 +180,17 @@ fn os_version() -> String {
     std::env::consts::OS.to_string()
 }
 
+/// Read `diffContext` without letting an unknown value discard the whole
+/// settings object: a file written by a newer build falls back to the default
+/// context, and every other preference still loads.
+fn diff_context_or_default<'de, D>(deserializer: D) -> Result<DiffContext, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
@@ -214,6 +225,11 @@ pub struct UiSettings {
     pub commit_font_size: f32,
     /// Size of monospace code and diff text in points.
     pub code_font_size: f32,
+    /// Diff viewer: hide whitespace-only changes (`git diff -w`).
+    pub diff_ignore_whitespace: bool,
+    /// Diff viewer: unchanged context kept around each hunk.
+    #[serde(default, deserialize_with = "diff_context_or_default")]
+    pub diff_context: DiffContext,
 }
 
 impl Default for UiSettings {
@@ -237,6 +253,8 @@ impl Default for UiSettings {
             interface_font_size: crate::theme::DEFAULT_INTERFACE_TEXT_SIZE,
             commit_font_size: crate::theme::DEFAULT_COMMIT_TEXT_SIZE,
             code_font_size: crate::theme::DEFAULT_CODE_TEXT_SIZE,
+            diff_ignore_whitespace: false,
+            diff_context: DiffContext::Standard,
         }
     }
 }
@@ -390,6 +408,8 @@ mod tests {
             settings.code_font_size,
             crate::theme::DEFAULT_CODE_TEXT_SIZE
         );
+        assert!(!settings.diff_ignore_whitespace);
+        assert_eq!(settings.diff_context, DiffContext::Standard);
     }
 
     #[test]
@@ -490,6 +510,8 @@ mod tests {
             interface_font_size: 16.0,
             commit_font_size: 13.0,
             code_font_size: 14.0,
+            diff_ignore_whitespace: true,
+            diff_context: DiffContext::WholeFile,
             ..UiSettings::default()
         };
         let value = serde_json::to_value(&settings).unwrap();
@@ -519,6 +541,36 @@ mod tests {
         assert_eq!(loaded.interface_font_size, 16.0);
         assert_eq!(loaded.commit_font_size, 13.0);
         assert_eq!(loaded.code_font_size, 14.0);
+        assert!(loaded.diff_ignore_whitespace);
+        assert_eq!(loaded.diff_context, DiffContext::WholeFile);
+    }
+
+    #[test]
+    fn an_unknown_diff_context_falls_back_without_discarding_other_settings() {
+        let settings = UiSettings::from_state(&state_with_vantage(serde_json::json!({
+            "settings": {
+                "theme": "dark",
+                "diffIgnoreWhitespace": true,
+                "diffContext": "sideBySide"
+            }
+        })));
+
+        assert_eq!(
+            settings.theme,
+            ThemeChoice::Dark,
+            "the rest of the object still loads"
+        );
+        assert!(settings.diff_ignore_whitespace);
+        assert_eq!(settings.diff_context, DiffContext::Standard);
+    }
+
+    #[test]
+    fn settings_without_diff_fields_use_the_defaults() {
+        let settings = UiSettings::from_state(&state_with_vantage(serde_json::json!({
+            "settings": { "theme": "light" }
+        })));
+        assert!(!settings.diff_ignore_whitespace);
+        assert_eq!(settings.diff_context, DiffContext::Standard);
     }
 
     #[test]

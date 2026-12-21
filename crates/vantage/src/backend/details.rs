@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::model::{CommitIdentity, PreviewKind, PreviewLine};
+use crate::model::{CommitIdentity, DiffOptions, PreviewKind, PreviewLine};
 
 use vantage_core::git::runner::GitOutput;
 use vantage_core::git::stash;
@@ -487,7 +487,7 @@ fn insert_block_preview(previews: &mut HashMap<String, Vec<PreviewLine>>, block:
     let Some(path) = block_path(block) else {
         return;
     };
-    let (lines, _truncated) = preview_lines(&block.join("\n"));
+    let (lines, _truncated) = preview_lines(&block.join("\n"), PREVIEW_LINES);
     previews.insert(path, lines);
 }
 
@@ -547,13 +547,14 @@ fn unquote_path(path: &str) -> String {
     unquoted
 }
 
-/// Turn one file's patch into the lines the row renders.
+/// Turn one file's patch into the lines the row renders, keeping at most
+/// `max_lines`.
 ///
 /// File metadata (`diff --git`, `index`, `---`, `+++`, mode and rename lines) is
 /// dropped: it says nothing about the change and used to fill the whole preview.
 /// Hunk headers and context lines are kept, and both line numbers are tracked so
 /// the view can draw a real gutter.
-fn preview_lines(patch: &str) -> (Vec<PreviewLine>, bool) {
+fn preview_lines(patch: &str, max_lines: usize) -> (Vec<PreviewLine>, bool) {
     let mut preview: Vec<PreviewLine> = Vec::new();
     // (next old line, next new line) from the current `@@` header.
     let mut old_number: Option<u32> = None;
@@ -561,7 +562,7 @@ fn preview_lines(patch: &str) -> (Vec<PreviewLine>, bool) {
 
     let mut truncated = false;
     for line in patch.lines() {
-        if preview.len() == PREVIEW_LINES {
+        if preview.len() == max_lines {
             truncated = true;
             break;
         }
@@ -706,6 +707,7 @@ fn untracked_preview(repo_path: &Path, relative: &str) -> (Vec<PreviewLine>, boo
 /// one) and stops at [`MAX_PATCH_BYTES`], so a huge generated file cannot put
 /// an unbounded patch in memory. Untracked files have no diff and are read
 /// from disk instead.
+#[allow(clippy::too_many_arguments)]
 pub fn file_preview(
     rt: &tokio::runtime::Runtime,
     runner: &GitRunner,
@@ -714,12 +716,25 @@ pub fn file_preview(
     staged: bool,
     status: FileChangeStatus,
     orig_path: Option<&str>,
+    options: DiffOptions,
 ) -> anyhow::Result<(Vec<PreviewLine>, bool)> {
     if matches!(status, FileChangeStatus::Untracked) {
+        // There is no diff for a path git has never tracked, so whitespace and
+        // context options have nothing to act on.
         return Ok(untracked_preview(repo_path, relative));
     }
 
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
+    let context = format!("-U{}", options.context.git_u());
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "-M",
+        context.as_str(),
+    ];
+    if options.ignore_whitespace {
+        args.push("-w");
+    }
     if staged {
         args.push("--cached");
     }
@@ -741,7 +756,10 @@ pub fn file_preview(
         }));
     }
 
-    let (lines, line_truncated) = preview_lines(&limited.output.stdout_string());
+    let (lines, line_truncated) = preview_lines(
+        &limited.output.stdout_string(),
+        options.context.preview_line_cap(),
+    );
     Ok((lines, line_truncated || limited.truncated))
 }
 
@@ -1254,7 +1272,7 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
         ]
         .join("\n");
 
-        let (preview, truncated) = preview_lines(&patch);
+        let (preview, truncated) = preview_lines(&patch, PREVIEW_LINES);
         assert!(!truncated, "six lines fit well under the cap");
         assert_eq!(
             preview
@@ -1284,9 +1302,24 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
         for index in 0..400 {
             patch.push_str(&format!("+line {index}\n"));
         }
-        let (preview, truncated) = preview_lines(&patch);
+        let (preview, truncated) = preview_lines(&patch, PREVIEW_LINES);
         assert_eq!(preview.len(), PREVIEW_LINES);
         assert!(truncated, "the view needs to know it stopped early");
+    }
+
+    #[test]
+    fn a_wider_preview_keeps_more_lines_but_stays_bounded() {
+        let mut patch = String::from("--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,400 @@\n");
+        for index in 0..400 {
+            patch.push_str(&format!("+line {index}\n"));
+        }
+        let (preview, truncated) = preview_lines(&patch, 2000);
+        assert_eq!(preview.len(), 401, "the whole 400-line change fits");
+        assert!(!truncated);
+
+        let (preview, truncated) = preview_lines(&patch, 100);
+        assert_eq!(preview.len(), 100);
+        assert!(truncated);
     }
 
     #[test]
@@ -1388,6 +1421,7 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
             files[0].staged,
             files[0].status,
             files[0].orig_path.as_deref(),
+            crate::model::DiffOptions::default(),
         )
         .expect("read the file's patch when expanded");
         assert!(!truncated);
@@ -1397,6 +1431,167 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
                 .any(|line| line.kind == PreviewKind::Added && line.text == "fn two() {}"),
             "the expanded row shows the change it counted: {lines:?}"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A disposable repository with the QA identity configured.
+    fn temp_git_repo(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vantage_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.email", "qa@example.com"]);
+        git(&dir, &["config", "user.name", "QA"]);
+        dir
+    }
+
+    fn preview_options(
+        ignore_whitespace: bool,
+        context: crate::model::DiffContext,
+    ) -> crate::model::DiffOptions {
+        crate::model::DiffOptions {
+            ignore_whitespace,
+            context,
+        }
+    }
+
+    #[test]
+    fn whitespace_only_edits_disappear_when_ignoring_whitespace() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let dir = temp_git_repo("whitespace");
+        std::fs::write(dir.join("app.rs"), "fn one() {}\nfn two() {}\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "initial"]);
+        // The change is whitespace inside a line, which `-w` folds away.
+        std::fs::write(dir.join("app.rs"), "fn one() {  }\nfn two() {}\n").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let read = |options| {
+            file_preview(
+                &rt,
+                &runner,
+                &dir,
+                "app.rs",
+                false,
+                FileChangeStatus::Modified,
+                None,
+                options,
+            )
+            .unwrap()
+        };
+
+        let (plain, _) = read(preview_options(false, crate::model::DiffContext::Standard));
+        assert!(
+            plain.iter().any(|line| line.kind == PreviewKind::Added),
+            "the whitespace edit is visible by default: {plain:?}"
+        );
+        let (ignored, _) = read(preview_options(true, crate::model::DiffContext::Standard));
+        assert!(
+            ignored.is_empty(),
+            "-w must hide a whitespace-only change: {ignored:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn context_size_controls_the_unchanged_lines_around_a_hunk() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        use crate::model::DiffContext;
+
+        let dir = temp_git_repo("context");
+        let content: String = (1..=40).map(|index| format!("line {index}\n")).collect();
+        std::fs::write(dir.join("app.rs"), &content).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "initial"]);
+        let edited = content.replace("line 20\n", "line 20 changed\n");
+        std::fs::write(dir.join("app.rs"), edited).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let context_count = |context| {
+            let (lines, _) = file_preview(
+                &rt,
+                &runner,
+                &dir,
+                "app.rs",
+                false,
+                FileChangeStatus::Modified,
+                None,
+                preview_options(false, context),
+            )
+            .unwrap();
+            lines
+                .iter()
+                .filter(|line| line.kind == PreviewKind::Context)
+                .count()
+        };
+
+        assert_eq!(context_count(DiffContext::Standard), 6, "three each side");
+        assert_eq!(context_count(DiffContext::Expanded), 20, "ten each side");
+        assert_eq!(
+            context_count(DiffContext::WholeFile),
+            39,
+            "every unchanged line of the file"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn whole_file_context_is_bounded_and_reports_truncation() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        use crate::model::DiffContext;
+
+        let dir = temp_git_repo("whole_file_cap");
+        let content: String = (1..=2200).map(|index| format!("line {index}\n")).collect();
+        std::fs::write(dir.join("app.rs"), &content).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "initial"]);
+        let edited = content.replace("line 1\n", "line 1 changed\n");
+        std::fs::write(dir.join("app.rs"), edited).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let read = |context| {
+            file_preview(
+                &rt,
+                &runner,
+                &dir,
+                "app.rs",
+                false,
+                FileChangeStatus::Modified,
+                None,
+                preview_options(false, context),
+            )
+            .unwrap()
+        };
+
+        let (standard, standard_truncated) = read(DiffContext::Standard);
+        assert!(standard.len() < 200, "hunk context stays small");
+        assert!(!standard_truncated);
+
+        let (whole, truncated) = read(DiffContext::WholeFile);
+        assert_eq!(whole.len(), 2000, "the whole-file cap");
+        assert!(truncated, "the view needs to know it stopped early");
 
         std::fs::remove_dir_all(&dir).ok();
     }
