@@ -170,6 +170,9 @@ pub enum StashOperation {
     Reset {
         sha: String,
     },
+    Revert {
+        sha: String,
+    },
 }
 
 impl StashOperation {
@@ -181,6 +184,7 @@ impl StashOperation {
             Self::Merge { target } => format!("merge {target}"),
             Self::UpdateFromDefault => "update from the default branch".to_string(),
             Self::Reset { sha } => format!("reset to {sha}"),
+            Self::Revert { sha } => format!("revert {sha}"),
         }
     }
 
@@ -194,6 +198,7 @@ impl StashOperation {
                 "Stash changes and update from the default branch?".to_string()
             }
             Self::Reset { sha } => format!("Stash changes and reset to {sha}?"),
+            Self::Revert { sha } => format!("Stash changes and revert {sha}?"),
         }
     }
 }
@@ -3927,12 +3932,18 @@ impl VantageApp {
             ),
             StashOperation::CreateBranch { name, .. } => (
                 RepoOp::Branch,
-                format!("Created {name} from {}", repo.current_branch),
+                format!(
+                    "Created {name} from {} (changes stashed)",
+                    repo.current_branch
+                ),
                 format!("Could not create {name}"),
             ),
             StashOperation::Pull { .. } => (
                 RepoOp::Pull,
-                format!("Pulled {} into {}", repo.current_branch, repo.name),
+                format!(
+                    "Pulled {} into {} (changes stashed)",
+                    repo.current_branch, repo.name
+                ),
                 format!("Pull failed for {}", repo.name),
             ),
             StashOperation::Merge { target } => (
@@ -3949,6 +3960,11 @@ impl VantageApp {
                 RepoOp::Merge,
                 format!("Reset to {sha} (changes stashed)"),
                 format!("Could not reset to {sha}"),
+            ),
+            StashOperation::Revert { sha } => (
+                RepoOp::Revert,
+                format!("Reverted {sha} (changes stashed)"),
+                format!("Could not revert {sha}"),
             ),
         };
         let label = operation.label();
@@ -3986,6 +4002,10 @@ impl VantageApp {
                 StashOperation::Reset { sha } => {
                     backend.stash_workspace(id, Some(&stash_message), include_untracked)?;
                     backend.reset_to(id, &sha)
+                }
+                StashOperation::Revert { sha } => {
+                    backend.stash_workspace(id, Some(&stash_message), include_untracked)?;
+                    backend.revert(id, &sha).map(|_| ())
                 }
             },
         );
@@ -4614,7 +4634,8 @@ impl VantageApp {
             &repo,
             cx,
             RepoOp::Revert,
-            RepoOpReport::new(format!("Reverted {sha}"), format!("Could not revert {sha}")),
+            RepoOpReport::new(format!("Reverted {sha}"), format!("Could not revert {sha}"))
+                .stash_retry(StashOperation::Revert { sha: sha.clone() }),
             move |backend, id| backend.revert(id, &sha).map(|_| ()),
         );
     }
@@ -5775,11 +5796,11 @@ impl VantageApp {
                         let dirty = find_app_error(&error).is_some_and(|e| e.is_dirty());
                         let prompted = if dirty {
                             match stash_retry {
-                                Some(operation) => {
+                                Some(operation) if app.confirm.is_none() => {
                                     app.open_stash_prompt(&id, operation, cx);
                                     true
                                 }
-                                None => false,
+                                _ => false,
                             }
                         } else {
                             false

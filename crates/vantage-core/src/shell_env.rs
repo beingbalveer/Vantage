@@ -112,8 +112,12 @@ pub fn load_login_shell_env(
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    // Detach the reader threads instead of joining them: a
+                    // grandchild that inherited the pipes (for example a
+                    // background process started by the shell profile) would
+                    // keep them open and block the join past the timeout.
+                    drop(stdout_reader);
+                    drop(stderr_reader);
                     return Err(format!(
                         "Shell '{shell}' did not finish within {}s.",
                         timeout.as_secs()
@@ -208,7 +212,7 @@ mod tests {
             .expect("sh should be able to print its environment");
         assert!(
             vars.iter().any(|(key, _)| key == "PATH"),
-            "expected PATH in overlay: {vars:?}"
+            "expected PATH in the loaded overlay"
         );
     }
 
@@ -220,5 +224,35 @@ mod tests {
             Duration::from_millis(200),
         );
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_returns_even_when_a_grandchild_keeps_the_pipes_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = std::env::temp_dir().join(format!(
+            "vantage-slow-shell-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&script, "#!/bin/sh\nsleep 3 &\nwait\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let started = Instant::now();
+        let result = load_login_shell_env(script.to_str().unwrap(), Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(&script);
+
+        assert!(result.is_err(), "a hanging shell must time out");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "timeout must not wait for grandchildren holding the pipes: {elapsed:?}"
+        );
     }
 }

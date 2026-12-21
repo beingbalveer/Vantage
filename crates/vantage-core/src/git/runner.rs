@@ -272,7 +272,7 @@ impl GitRunner {
 
             // Check for index.lock
             if stderr.contains("index.lock") {
-                return Err(AppError::dirty(
+                return Err(AppError::other(
                     "Another Git process is running. Try again in a moment.",
                 )
                 .with_stderr(stderr));

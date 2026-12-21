@@ -169,7 +169,7 @@ async fn latest_head_summary(
 /// Directory Git resolves hooks from for this repository.
 async fn hooks_dir(runner: &GitRunner, repo_path: &Path) -> PathBuf {
     if let Ok(out) = runner
-        .run_read(repo_path, &["config", "--get", "core.hooksPath"])
+        .run_read(repo_path, &["config", "--path", "--get", "core.hooksPath"])
         .await
     {
         if out.success() {
@@ -190,30 +190,60 @@ async fn hooks_dir(runner: &GitRunner, repo_path: &Path) -> PathBuf {
         .join("hooks")
 }
 
+/// Whether a hook file is present and executable, which is how Git decides to
+/// run it. A directory or non-executable file with the hook name is ignored.
+fn hook_file_enabled(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Whether any hook that can reject a commit is installed.
 async fn has_commit_hooks(runner: &GitRunner, repo_path: &Path) -> bool {
     let dir = hooks_dir(runner, repo_path).await;
     ["pre-commit", "prepare-commit-msg", "commit-msg"]
         .iter()
-        .any(|name| dir.join(name).exists())
+        .any(|name| hook_file_enabled(&dir.join(name)))
 }
 
 /// Turn a failed `git commit` invocation into an [`AppError`].
 ///
-/// When hooks are installed (and were not bypassed), the failure is reported as
-/// a hook failure with the stripped hook output, so the UI can title it "Hook
-/// failed" and offer an explicit `--no-verify` retry. Anything else keeps
-/// Git's output as both message and stderr.
+/// Git exits 1 when a hook rejects the commit. When a commit hook is installed
+/// (and was not bypassed), that failure is reported as a hook failure with the
+/// stripped hook output, so the UI can title it "Hook failed" and offer an
+/// explicit `--no-verify` retry. Anything else (exit 128 from a missing
+/// identity, signing failure, empty commit, ...) keeps Git's output as both
+/// message and stderr.
 async fn commit_failure(
     runner: &GitRunner,
     repo_path: &Path,
     stderr: String,
     no_verify: bool,
+    exit_code: Option<i32>,
 ) -> AppError {
     let cleaned = crate::error::strip_ansi(&stderr);
     let trimmed = cleaned.trim().to_string();
-    let nothing_to_commit = trimmed.to_ascii_lowercase().contains("nothing to commit");
-    if !no_verify && !nothing_to_commit && has_commit_hooks(runner, repo_path).await {
+    let lower = trimmed.to_ascii_lowercase();
+    let nothing_to_commit = lower.contains("nothing to commit")
+        || lower.contains("nothing added to commit")
+        || lower.contains("no changes added to commit");
+    if exit_code == Some(1)
+        && !no_verify
+        && !nothing_to_commit
+        && has_commit_hooks(runner, repo_path).await
+    {
         return AppError::hook_failed(stderr);
     }
     AppError::other(trimmed).with_stderr(cleaned)
@@ -420,7 +450,8 @@ async fn commit_using_temp_index(
     let _ = fs::remove_file(&temp_index);
     let out = out?;
     if !out.success() {
-        return Err(commit_failure(runner, repo_path, out.stderr, no_verify).await);
+        let exit_code = out.status.code();
+        return Err(commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await);
     }
 
     // Make the real index agree with the new HEAD for paths that came from the
@@ -606,7 +637,8 @@ async fn commit_root_using_temp_index(
         )
         .await?;
     if !out.success() {
-        return Err(commit_failure(runner, repo_path, out.stderr, no_verify).await);
+        let exit_code = out.status.code();
+        return Err(commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await);
     }
 
     Ok(())
@@ -859,7 +891,10 @@ pub async fn commit_with_options(
                     }
                     let _ = runner.run_write_literal(repo_path, &reset_args, 20).await;
                 }
-                return Err(commit_failure(runner, repo_path, out.stderr, no_verify).await);
+                let exit_code = out.status.code();
+                return Err(
+                    commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await,
+                );
             }
             Err(e) => {
                 if !untracked_in_paths.is_empty() {
@@ -1128,7 +1163,8 @@ pub async fn amend_commit_with_options(
                 }
                 let _ = runner.run_write_literal(repo_path, &reset_args, 20).await;
             }
-            return Err(commit_failure(runner, repo_path, out.stderr, no_verify).await);
+            let exit_code = out.status.code();
+            return Err(commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await);
         }
         Err(e) => {
             if !untracked_in_paths.is_empty() {
@@ -5004,5 +5040,102 @@ mod tests {
             fs::read_to_string(repo.path.join("hook-env.txt")).unwrap(),
             "hello-from-shell"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_custom_relative_hooks_path_is_recognised_and_non_hook_failures_stay_other() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let hooks = repo.path.join(".githooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\necho custom-hook-blocked >&2\nexit 1\n").unwrap();
+        let mut perms = fs::metadata(&hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hook, perms).unwrap();
+        runner
+            .run_write(&repo.path, &["config", "core.hooksPath", ".githooks"], 10)
+            .await
+            .unwrap();
+
+        fs::write(repo.path.join("chosen.txt"), "one\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "chosen.txt"], 10)
+            .await
+            .unwrap();
+        let error = commit(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "blocked by custom hook",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("the custom-path hook must reject the commit");
+        assert!(
+            error.is_hook_failure(),
+            "code: {} message: {}",
+            error.code,
+            error.message
+        );
+        assert!(error
+            .output()
+            .unwrap_or_default()
+            .contains("custom-hook-blocked"));
+
+        // Same hook, but git fails for a non-hook reason (exit 128 from
+        // signing): it must not be offered as a hook failure.
+        let pass_hook = hooks.join("pre-commit");
+        fs::write(&pass_hook, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&pass_hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&pass_hook, perms).unwrap();
+        runner
+            .run_write(&repo.path, &["config", "commit.gpgsign", "true"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["config", "gpg.program", "/usr/bin/false"], 10)
+            .await
+            .unwrap();
+        let error = commit(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "signing fails",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("signing failure must still fail the commit");
+        assert!(!error.is_hook_failure(), "code: {}", error.code);
+        assert_eq!(error.code, "Other");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_non_executable_hook_file_is_not_treated_as_installed() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        fs::write(
+            repo.path.join(".git/hooks/pre-commit"),
+            "#!/bin/sh\nexit 1\n",
+        )
+        .unwrap();
+        assert!(
+            !has_commit_hooks(&runner, &repo.path).await,
+            "a non-executable hook file is not a hook Git will run"
+        );
+        let mut perms = fs::metadata(repo.path.join(".git/hooks/pre-commit"))
+            .unwrap()
+            .permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        fs::set_permissions(repo.path.join(".git/hooks/pre-commit"), perms).unwrap();
+        assert!(has_commit_hooks(&runner, &repo.path).await);
     }
 }

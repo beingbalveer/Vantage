@@ -1640,7 +1640,7 @@ mod tests {
         let loaded = backend.hook_env();
         assert!(
             loaded.iter().any(|(key, _)| key == "PATH"),
-            "expected PATH from /bin/sh, got {loaded:?}"
+            "expected PATH from /bin/sh in the loaded overlay"
         );
 
         settings.load_shell_env = false;
