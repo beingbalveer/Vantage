@@ -9078,12 +9078,17 @@ pub enum SummaryFilter {
     Uncommitted,
     Unpushed,
     Clean,
-    /// The RepoGlance overview's "Needs action" chip: everything that is not
-    /// fully clean and in sync.
+    /// Everything that is not fully clean and in sync.
+    // These three are no longer set from the overview (its status chips were
+    // removed), but the filter model and `filtered_repos` still understand
+    // them, so they stay reachable from state.
+    #[allow(dead_code)]
     NeedsAction,
     /// Repositories with commits to pull.
+    #[allow(dead_code)]
     Behind,
     /// Repositories with local commits to push.
+    #[allow(dead_code)]
     Ahead,
 }
 
@@ -9093,7 +9098,7 @@ impl SummaryFilter {
     pub const ALL: [Self; 4] = [Self::All, Self::Uncommitted, Self::Unpushed, Self::Clean];
 
     /// Position in the legacy summary strip, if this filter has a pill there.
-    /// The overview-only chips are rendered by the dashboard instead.
+    /// The overview-only filters have no pill there.
     fn index(self) -> Option<usize> {
         match self {
             Self::All => Some(0),
@@ -11033,45 +11038,6 @@ mod tests {
             2,
             "clearing the search restores both rows"
         );
-    }
-
-    #[gpui::test]
-    fn filter_tabs_toggle_the_filter_and_all_clears_it(cx: &mut TestAppContext) {
-        let mut clean = list_repo("repo-2", "beta-ui", 1);
-        clean.uncommitted_files.clear();
-        let (app, window) =
-            open_test_window(cx, vec![list_repo("repo-1", "alpha-service", 0), clean]);
-        draw(window);
-
-        let changes = window
-            .debug_bounds("tile-filter-changes")
-            .expect("the Changes tab is drawn");
-        window.simulate_click(changes.center(), Modifiers::none());
-        draw(window);
-        let (filter, ids) = window.update(|_window, cx| {
-            let app = app.read(cx);
-            (
-                app.summary_filter,
-                app.filtered_repos()
-                    .iter()
-                    .map(|repo| repo.id.clone())
-                    .collect::<Vec<_>>(),
-            )
-        });
-        assert_eq!(filter, Some(SummaryFilter::Uncommitted));
-        assert_eq!(ids, vec!["repo-1".to_string()]);
-
-        let all = window
-            .debug_bounds("tile-filter-all")
-            .expect("the All tab is drawn");
-        window.simulate_click(all.center(), Modifiers::none());
-        draw(window);
-        let (filter, len) = window.update(|_window, cx| {
-            let app = app.read(cx);
-            (app.summary_filter, app.filtered_repos().len())
-        });
-        assert_eq!(filter, None, "All clears the summary filter");
-        assert_eq!(len, 2, "the full list returns");
     }
 
     #[gpui::test]
