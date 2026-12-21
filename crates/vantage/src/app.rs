@@ -27,6 +27,7 @@ use crate::theme::{
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use crate::update_check::{UpdateOutcome, UpdateState};
 use crate::views::diff_search::{diff_scroll_offset, find_diff_matches, next_match_index};
+use vantage_core::git::identity::GitIdentity;
 use vantage_core::git::ops::PartialAction;
 use vantage_core::git::patch::SelectedLine;
 use vantage_core::git::refs::{RebaseOutcome, SquashMergePlan, TagInfo};
@@ -149,6 +150,9 @@ pub struct RepoOpReport<T = ()> {
     ok_message: RepoOpMessage<T>,
     fail_message: String,
     on_success: Option<SuccessHook<T>>,
+    /// Push the repository afterwards when it tracks an upstream. Set by the
+    /// commit composer's per-repository auto-push option.
+    auto_push: bool,
 }
 
 /// The success toast of an operation: fixed, or derived from what it returned
@@ -164,6 +168,7 @@ impl<T> RepoOpReport<T> {
             ok_message: RepoOpMessage::Fixed(ok_message),
             fail_message,
             on_success: None,
+            auto_push: false,
         }
     }
 
@@ -176,6 +181,14 @@ impl<T> RepoOpReport<T> {
     /// Run `hook` on the UI thread when the operation returns successfully.
     pub fn on_success(mut self, hook: impl FnOnce(&mut VantageApp, T) + 'static) -> Self {
         self.on_success = Some(Box::new(hook));
+        self
+    }
+
+    /// Push this repository after the operation succeeds, when the branch
+    /// tracks an upstream. A branch without one is left alone: publishing it
+    /// stays an explicit action.
+    pub fn auto_push(mut self, on: bool) -> Self {
+        self.auto_push = on;
         self
     }
 }
@@ -261,6 +274,16 @@ impl Toast {
 pub struct ComposerState {
     pub message: FieldState,
     pub body: FieldState,
+    /// Validated `Name <email>` co-author entries for this commit.
+    pub co_authors: Vec<String>,
+    /// The entry being typed before it is added to the list.
+    pub co_author_input: FieldState,
+    /// Why the last co-author entry was refused, shown under the field.
+    pub co_author_error: Option<String>,
+    /// Append a `Signed-off-by` trailer from the resolved identity.
+    pub sign_off: bool,
+    /// Create a commit even when no file is selected.
+    pub allow_empty: bool,
     /// The next commit rewrites the tip instead of creating a new one.
     pub amending: bool,
     /// The tip captured when amend mode started; cleared with the mode.
@@ -271,7 +294,18 @@ impl ComposerState {
     fn clear(&mut self) {
         self.message.clear();
         self.body.clear();
+        self.co_authors.clear();
+        self.co_author_input.clear();
+        self.co_author_error = None;
+        self.sign_off = false;
+        self.allow_empty = false;
         self.cancel_amend();
+    }
+
+    /// Whether anything was typed that deserves to survive a repository
+    /// switch as a draft.
+    fn has_content(&self) -> bool {
+        !self.message.value.is_empty() || !self.body.value.is_empty() || !self.co_authors.is_empty()
     }
 
     /// Amend mode belongs to the repository it started in and never moves.
@@ -335,7 +369,7 @@ impl ComposerStore {
         };
         let mut composer = std::mem::take(&mut self.active);
         composer.cancel_amend();
-        if composer.message.value.is_empty() && composer.body.value.is_empty() {
+        if !composer.has_content() {
             self.drafts.remove(&repo_id);
         } else {
             self.drafts.insert(repo_id, composer);
@@ -992,6 +1026,11 @@ pub enum FieldId {
     WorktreePath,
     /// Search inside the Worktrees section of the Branches tab.
     WorktreeFilter,
+    /// The co-author entry field under the commit composer.
+    CoAuthor,
+    /// Repository-local identity fields in the author dialog.
+    AuthorName,
+    AuthorEmail,
 }
 
 impl FieldId {
@@ -1014,6 +1053,8 @@ impl FieldId {
                 | Self::TagMessage
                 | Self::WorktreeBranch
                 | Self::WorktreePath
+                | Self::AuthorName
+                | Self::AuthorEmail
         )
     }
 }
@@ -1159,6 +1200,8 @@ pub struct VantageApp {
     /// Right-click menu, at the pointer.
     pub context_menu: Option<ContextMenu>,
     commit_body_focus: FocusHandle,
+    /// The co-author entry field under the commit composer.
+    pub co_author_focus: FocusHandle,
     /// A branch action waiting for its name or confirmation.
     pub branch_prompt: Option<BranchPrompt>,
     /// A tag action waiting for its name/message or confirmation.
@@ -1177,6 +1220,10 @@ pub struct VantageApp {
     pub alias_prompt: Option<AliasPrompt>,
     alias_field: FieldState,
     alias_focus: FocusHandle,
+    /// The commit author dialog, open for one repository at a time.
+    pub author_prompt: Option<AuthorPrompt>,
+    pub author_name_focus: FocusHandle,
+    pub author_email_focus: FocusHandle,
     /// A destructive action waiting for its confirm.
     pub confirm: Option<ConfirmPrompt>,
     /// Stash list dialog: repository and its entries.
@@ -1280,7 +1327,7 @@ pub struct VantageApp {
     /// One-shot focus request, used when the inline New Group row appears.
     pending_focus: Option<FocusTarget>,
     /// Set by dialog close paths; consumed by the next render.
-    restore_focus: bool,
+    pub(crate) restore_focus: bool,
     /// Flushes queued preference writes before the process exits.
     _quit_subscription: gpui::Subscription,
 }
@@ -1427,6 +1474,7 @@ impl VantageApp {
             last_commit: None,
             context_menu: None,
             commit_body_focus: cx.focus_handle(),
+            co_author_focus: cx.focus_handle(),
             branch_prompt: None,
             tag_prompt: None,
             worktree_prompt: None,
@@ -1440,6 +1488,9 @@ impl VantageApp {
             alias_prompt: None,
             alias_field: FieldState::new(),
             alias_focus: cx.focus_handle(),
+            author_prompt: None,
+            author_name_focus: cx.focus_handle(),
+            author_email_focus: cx.focus_handle(),
             confirm: None,
             stash_modal: None,
             conflict_dialog: None,
@@ -1948,6 +1999,11 @@ impl VantageApp {
         self.composers.active()
     }
 
+    /// Mutable access to the selected repository's composer.
+    pub fn composer_mut(&mut self) -> &mut ComposerState {
+        self.composers.active_mut()
+    }
+
     /// Whether the selected repository's inspector details are loading,
     /// failed, or ready.
     pub fn details_state(&self, repo_id: &str) -> DetailsState {
@@ -2059,7 +2115,7 @@ impl VantageApp {
         .detach();
     }
 
-    fn refresh_selected_details(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_selected_details(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.selected_repo().cloned() else {
             return;
         };
@@ -2067,7 +2123,7 @@ impl VantageApp {
     }
 
     /// Drop the cached details so the next scan/selection reads them again.
-    fn invalidate_details(&mut self, repo_id: &str) {
+    pub(crate) fn invalidate_details(&mut self, repo_id: &str) {
         self.details.invalidate(repo_id);
         self.clear_details_for(repo_id);
     }
@@ -3629,6 +3685,12 @@ impl VantageApp {
     }
 
     pub fn commit_selected(&mut self, cx: &mut Context<Self>) {
+        self.commit_selected_inner(false, cx);
+    }
+
+    /// Commit with `confirmed_empty` set once the empty-commit confirmation
+    /// was accepted.
+    fn commit_selected_inner(&mut self, confirmed_empty: bool, cx: &mut Context<Self>) {
         // The composer only exists on the Changes tab of an open pane or the
         // workbench; committing from anywhere else would be an invisible action.
         if !self.composer_visible() {
@@ -3663,9 +3725,26 @@ impl VantageApp {
         }
         let paths = self.ticked_paths(&repo);
         // An amend may rewrite only the message, so a clean tree is valid
-        // there. A normal commit still needs at least one selected path.
-        if paths.is_empty() && commit_needs_selected_paths(composer.amending) {
+        // there. A normal commit needs a selected path unless the composer
+        // explicitly opted into an empty commit.
+        if paths.is_empty() && commit_needs_selected_paths(composer.amending, composer.allow_empty)
+        {
             self.show_toast("Stage the files you want to commit", cx);
+            return;
+        }
+        if paths.is_empty() && !composer.amending && !confirmed_empty {
+            self.confirm = Some(ConfirmPrompt {
+                title: "Create an empty commit?".to_string(),
+                body: "No file is selected, so this commit records only the message. It is \
+                       useful as a marker or to re-run CI, but it changes nothing in the \
+                       working tree."
+                    .to_string(),
+                label: "Create commit",
+                action: ConfirmAction::EmptyCommit {
+                    repo_id: repo.id.clone(),
+                },
+            });
+            cx.notify();
             return;
         }
         let target = composer.commit_target(&repo);
@@ -3712,9 +3791,36 @@ impl VantageApp {
             return;
         }
 
+        // Trailers: a sign-off uses the identity the commit will carry. Both
+        // are validated here so a bad entry never spends the composer.
+        let trailers: Vec<String> = if composer.sign_off {
+            match repo.author.as_ref() {
+                Some(author) => vec![vantage_core::git::identity::sign_off_trailer(
+                    &author.name,
+                    &author.email,
+                )],
+                None => {
+                    self.show_toast("Set your Git identity before signing off", cx);
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let co_authors = composer.co_authors.clone();
+        for entry in &co_authors {
+            if let Err(error) = vantage_core::git::coauthors::validate_co_author(entry) {
+                self.show_toast(error.message, cx);
+                return;
+            }
+        }
+
         let count = paths.len();
+        let empty = count == 0;
         let name = repo.name.clone();
-        let ok_message = if count == 1 {
+        let ok_message = if empty {
+            format!("Created an empty commit in {name}")
+        } else if count == 1 {
             format!("Committed 1 file to {name}")
         } else {
             format!("Committed {count} files to {name}")
@@ -3723,11 +3829,13 @@ impl VantageApp {
         let record_summary = message.clone();
         let previous_tip = repo.recent_commits.first().map(|commit| commit.sha.clone());
         let target_for_op = target;
+        let auto_push = self.settings.auto_push_repos.contains(&repo.id) && repo.has_upstream;
         self.run_repo_op(
             &repo,
             cx,
             RepoOp::Commit,
             RepoOpReport::new(ok_message, format!("Commit failed for {name}"))
+                .auto_push(auto_push)
                 // The message is only spent once git accepted it, so a failed
                 // commit leaves the composer intact for a retry.
                 .on_success(move |app, short: String| {
@@ -3753,7 +3861,15 @@ impl VantageApp {
                     return Err(anyhow::anyhow!(refusal));
                 }
                 let body = (!body.is_empty()).then_some(body.as_str());
-                backend.commit(repo_id, &paths, &message, body)
+                backend.commit_extended(
+                    repo_id,
+                    &paths,
+                    &message,
+                    body,
+                    &co_authors,
+                    &trailers,
+                    composer.allow_empty,
+                )
             },
         );
     }
@@ -4646,6 +4762,11 @@ impl VantageApp {
                     return;
                 };
                 self.run_partial_lines(&repo, &path, selection, PartialAction::Discard, cx);
+            }
+            ConfirmAction::EmptyCommit { repo_id } => {
+                if self.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
+                    self.commit_selected_inner(true, cx);
+                }
             }
         }
         cx.notify();
@@ -8046,6 +8167,13 @@ impl VantageApp {
         composer.base_tip = base_tip;
         composer.message.set(subject.to_string());
         composer.body.set(body.to_string());
+        // Co-authors, sign-off and empty-commit only apply to new commits; an
+        // amend must not silently carry them.
+        composer.co_authors.clear();
+        composer.co_author_input.clear();
+        composer.co_author_error = None;
+        composer.sign_off = false;
+        composer.allow_empty = false;
         cx.notify();
     }
 
@@ -8374,6 +8502,14 @@ impl VantageApp {
                         };
                         if let Some(on_success) = report.on_success {
                             on_success(app, value);
+                        }
+                        if report.auto_push {
+                            if let Some(repo) = app.repos.iter().find(|repo| repo.id == id).cloned()
+                            {
+                                if repo.has_upstream {
+                                    app.push_repo(&repo, cx);
+                                }
+                            }
                         }
                         app.show_toast(ok_message, cx);
                     }
@@ -9406,6 +9542,7 @@ impl VantageApp {
             || self.tag_prompt.is_some()
             || self.worktree_prompt.is_some()
             || self.alias_prompt.is_some()
+            || self.author_prompt.is_some()
     }
 
     /// The repository tiles are on screen and can take list navigation.
@@ -9462,6 +9599,9 @@ impl VantageApp {
             FieldId::WorktreeBranch,
             FieldId::WorktreePath,
             FieldId::WorktreeFilter,
+            FieldId::CoAuthor,
+            FieldId::AuthorName,
+            FieldId::AuthorEmail,
         ] {
             if handle == &self.field_focus(id) {
                 return Some(FocusTarget::Field(id));
@@ -9523,6 +9663,8 @@ impl VantageApp {
                 ),
                 FieldId::WorktreeBranch | FieldId::WorktreePath => self.worktree_prompt.is_some(),
                 FieldId::WorktreeFilter => self.worktree_filter_visible(),
+                FieldId::CoAuthor => self.commit_bar_visible(),
+                FieldId::AuthorName | FieldId::AuthorEmail => self.author_prompt.is_some(),
             },
         }
     }
@@ -9662,6 +9804,8 @@ impl VantageApp {
             self.close_add_modal(cx);
         } else if self.tag_prompt.is_some() {
             self.cancel_tag_prompt(cx);
+        } else if self.author_prompt.is_some() {
+            self.cancel_author_prompt(cx);
         } else if self.branch_prompt.is_some() {
             self.cancel_branch_prompt(cx);
         } else if self.worktree_prompt.is_some() {
@@ -9730,6 +9874,21 @@ impl VantageApp {
             FieldId::WorktreeBranch => &mut self.worktree_branch,
             FieldId::WorktreePath => &mut self.worktree_path,
             FieldId::WorktreeFilter => &mut self.worktree_filter,
+            FieldId::CoAuthor => &mut self.composers.active_mut().co_author_input,
+            FieldId::AuthorName => {
+                &mut self
+                    .author_prompt
+                    .as_mut()
+                    .expect("author name field exists only while its dialog is open")
+                    .name
+            }
+            FieldId::AuthorEmail => {
+                &mut self
+                    .author_prompt
+                    .as_mut()
+                    .expect("author email field exists only while its dialog is open")
+                    .email
+            }
         }
     }
 
@@ -9757,6 +9916,21 @@ impl VantageApp {
             FieldId::WorktreeBranch => &self.worktree_branch,
             FieldId::WorktreePath => &self.worktree_path,
             FieldId::WorktreeFilter => &self.worktree_filter,
+            FieldId::CoAuthor => &self.composers.active().co_author_input,
+            FieldId::AuthorName => {
+                &self
+                    .author_prompt
+                    .as_ref()
+                    .expect("author name field exists only while its dialog is open")
+                    .name
+            }
+            FieldId::AuthorEmail => {
+                &self
+                    .author_prompt
+                    .as_ref()
+                    .expect("author email field exists only while its dialog is open")
+                    .email
+            }
         }
     }
 
@@ -9784,6 +9958,9 @@ impl VantageApp {
             FieldId::WorktreeBranch => self.worktree_branch_focus.clone(),
             FieldId::WorktreePath => self.worktree_path_focus.clone(),
             FieldId::WorktreeFilter => self.worktree_filter_focus.clone(),
+            FieldId::CoAuthor => self.co_author_focus.clone(),
+            FieldId::AuthorName => self.author_name_focus.clone(),
+            FieldId::AuthorEmail => self.author_email_focus.clone(),
         }
     }
 
@@ -9894,6 +10071,17 @@ impl VantageApp {
             self.cancel_alias_prompt(cx);
             return;
         }
+        if id == FieldId::CoAuthor {
+            let composer = self.composers.active_mut();
+            composer.co_author_input.clear();
+            composer.co_author_error = None;
+            cx.notify();
+            return;
+        }
+        if matches!(id, FieldId::AuthorName | FieldId::AuthorEmail) {
+            self.cancel_author_prompt(cx);
+            return;
+        }
         if id == FieldId::CommitMessage && self.composer().amending {
             self.cancel_amend(cx);
             return;
@@ -9943,6 +10131,8 @@ impl VantageApp {
             FieldId::NewRepoParent => self.submit_new_repo(cx),
             FieldId::TagName | FieldId::TagMessage => self.submit_tag_prompt(cx),
             FieldId::WorktreeBranch | FieldId::WorktreePath => self.submit_worktree_prompt(cx),
+            FieldId::CoAuthor => self.add_co_author(cx),
+            FieldId::AuthorName | FieldId::AuthorEmail => self.submit_author_prompt(cx),
             // The search fields have no submit action of their own; Enter is
             // handled by the field wrapper (diff search) or ignored.
             FieldId::RepoSearch
@@ -10239,6 +10429,10 @@ impl Render for VantageApp {
         }
         if self.alias_prompt.is_some() {
             let modal = self.render_alias_modal(window, cx);
+            root = root.child(deferred(modal));
+        }
+        if self.author_prompt.is_some() {
+            let modal = self.render_author_modal(window, cx);
             root = root.child(deferred(modal));
         }
         if self.is_add_modal_open {
@@ -10561,6 +10755,10 @@ pub enum ConfirmAction {
     PruneWorktrees {
         repo_id: String,
     },
+    /// The composer opted into an empty commit and the user confirmed it.
+    EmptyCommit {
+        repo_id: String,
+    },
 }
 
 /// A commit opened in the detail view: its files, and which one is on screen.
@@ -10705,6 +10903,20 @@ pub enum TagPromptKind {
     /// Retry the delete after the tag was found on origin. Deletes the local
     /// ref only; the remote tag stays.
     ForceDelete { name: String },
+}
+
+/// The commit author dialog for one repository: what identity the next commit
+/// will use, where it comes from, and the repository-local override being
+/// edited.
+#[derive(Clone)]
+pub struct AuthorPrompt {
+    pub repo_id: String,
+    pub name: FieldState,
+    pub email: FieldState,
+    pub error: Option<String>,
+    /// Loaded from git when the dialog opens; `None` while it is in flight or
+    /// when the read failed.
+    pub identity: Option<GitIdentity>,
 }
 
 /// Refuse a prompt whose branch has changed state since the menu opened.
@@ -11573,10 +11785,11 @@ fn ticked_paths(
         .collect()
 }
 
-/// A normal commit needs at least one ticked path; an amend can rewrite only
-/// the message, so it is valid on a clean tree.
-fn commit_needs_selected_paths(amending: bool) -> bool {
-    !amending
+/// A normal commit needs at least one ticked path unless the composer opted
+/// into an empty commit; an amend can rewrite only the message, so it is valid
+/// on a clean tree.
+fn commit_needs_selected_paths(amending: bool, allow_empty: bool) -> bool {
+    !amending && !allow_empty
 }
 
 /// The contract shown before a reset: the branch and the tracked working tree
@@ -12620,12 +12833,16 @@ mod tests {
     #[test]
     fn amend_does_not_require_a_ticked_file_but_a_commit_does() {
         assert!(
-            !commit_needs_selected_paths(true),
+            !commit_needs_selected_paths(true, false),
             "message-only amend must work on a clean tree"
         );
         assert!(
-            commit_needs_selected_paths(false),
+            commit_needs_selected_paths(false, false),
             "a normal commit still needs at least one file"
+        );
+        assert!(
+            !commit_needs_selected_paths(false, true),
+            "an empty commit is an explicit opt-in"
         );
     }
 
@@ -12697,6 +12914,50 @@ mod tests {
         )
         .expect_err("git refuses to delete the checked-out branch, so say so first");
         assert!(error.contains("now the checked-out branch"), "{error}");
+    }
+
+    #[gpui::test]
+    fn typing_a_co_author_and_pressing_enter_adds_it(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Changes;
+                app.settings.right_panel_open = true;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        let focus = window.update(|_window, cx| app.read(cx).field_focus(FieldId::CoAuthor));
+        window.update(|window, _cx| window.focus(&focus));
+        draw(window);
+
+        // An invalid entry is refused inline instead of being committed.
+        window.simulate_keystrokes("abc");
+        window.simulate_keystrokes("enter");
+        assert!(
+            window.update(|_window, cx| app.read(cx).composer().co_author_error.is_some()),
+            "invalid input shows an inline error"
+        );
+        assert!(
+            window.update(|_window, cx| app.read(cx).composer().co_authors.is_empty()),
+            "invalid input is not added"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                app.composer_mut()
+                    .co_author_input
+                    .set("Jane Doe <jane@example.com>".to_string());
+            });
+        });
+        window.simulate_keystrokes("enter");
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).composer().co_authors.clone()),
+            vec!["Jane Doe <jane@example.com>".to_string()]
+        );
     }
 
     #[gpui::test]
@@ -16921,6 +17182,131 @@ mod tests {
                 Some(0),
                 "opening from the CLI feeds the Recent sort"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn co_author_entries_are_validated_and_deduped(cx: &mut TestAppContext) {
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.composer_mut()
+                    .co_author_input
+                    .set("Jane Doe <jane@example.com>".to_string());
+                app.add_co_author(cx);
+                assert_eq!(
+                    app.composer().co_authors,
+                    vec!["Jane Doe <jane@example.com>".to_string()]
+                );
+                assert!(app.composer().co_author_error.is_none());
+                assert!(app.composer().co_author_input.value.is_empty());
+
+                // Same email, different spelling: refused with an inline hint.
+                app.composer_mut()
+                    .co_author_input
+                    .set("Jane <JANE@example.com>".to_string());
+                app.add_co_author(cx);
+                assert_eq!(app.composer().co_authors.len(), 1);
+                assert!(app.composer().co_author_error.is_some());
+
+                app.composer_mut()
+                    .co_author_input
+                    .set("not an entry".to_string());
+                app.add_co_author(cx);
+                assert_eq!(app.composer().co_authors.len(), 1);
+                assert!(app
+                    .composer()
+                    .co_author_error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Invalid co-author"));
+
+                app.remove_co_author(0, cx);
+                assert!(app.composer().co_authors.is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn empty_commit_asks_for_confirmation_before_queueing(cx: &mut TestAppContext) {
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![repo_named("repo-1", "alpha")];
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.inspector_tab = InspectorTab::Changes;
+                app.settings.right_panel_open = true;
+                app.composer_mut().message.set("marker".to_string());
+                app.composer_mut().allow_empty = true;
+
+                app.commit_selected(cx);
+
+                let prompt = app
+                    .confirm
+                    .as_ref()
+                    .expect("an empty commit is confirmed first");
+                assert!(matches!(&prompt.action, ConfirmAction::EmptyCommit { .. }));
+                assert!(
+                    app.busy_repos.is_empty(),
+                    "nothing may run before the confirmation"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn author_prompt_starts_from_the_effective_identity_and_keeps_errors_inline(
+        cx: &mut TestAppContext,
+    ) {
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut repo = repo_named("repo-1", "alpha");
+                repo.author = Some(crate::model::CommitIdentity {
+                    name: "Ada Lovelace".to_string(),
+                    email: "ada@example.com".to_string(),
+                });
+                app.repos = vec![repo];
+                app.selected_repo_id = Some("repo-1".to_string());
+
+                app.open_author_prompt(cx);
+                let prompt = app.author_prompt.as_ref().expect("the dialog opens");
+                assert_eq!(prompt.name.value, "Ada Lovelace");
+                assert_eq!(prompt.email.value, "ada@example.com");
+
+                app.author_prompt
+                    .as_mut()
+                    .unwrap()
+                    .email
+                    .set("not-an-email".to_string());
+                app.submit_author_prompt(cx);
+                assert!(
+                    app.author_prompt
+                        .as_ref()
+                        .and_then(|prompt| prompt.error.as_deref())
+                        .is_some_and(|error| error.contains("valid email")),
+                    "invalid input stays in the dialog with a message"
+                );
+                assert!(app.author_prompt.is_some());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn auto_push_is_off_by_default_and_toggles_per_repository(cx: &mut TestAppContext) {
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, _cx| {
+                assert!(!app.settings.auto_push_repos.contains("repo-1"));
+                assert!(app.set_auto_push("repo-1", true));
+                assert!(app.settings.auto_push_repos.contains("repo-1"));
+                assert!(
+                    !app.set_auto_push("repo-1", true),
+                    "setting it again is a no-op"
+                );
+                assert!(app.set_auto_push("repo-1", false));
+                assert!(!app.settings.auto_push_repos.contains("repo-1"));
+            });
         });
     }
 }

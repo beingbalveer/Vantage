@@ -12,6 +12,9 @@
 
 // A design-token catalogue: several tokens and struct fields exist for
 // upcoming screens and are read only by design references, not code.
+// The palette deliberately keeps the whole design-token set even where a
+// screen does not use a token yet; a newer compiler's dead-code analysis must
+// not turn the design system into a warning.
 #![allow(dead_code)]
 
 use gpui::{px, rgb, FontWeight, Pixels, Rgba};

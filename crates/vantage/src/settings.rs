@@ -254,6 +254,9 @@ pub struct UiSettings {
     /// Diff viewer: unchanged context kept around each hunk.
     #[serde(default, deserialize_with = "diff_context_or_default")]
     pub diff_context: DiffContext,
+    /// Repositories that push automatically after a successful commit, by id.
+    /// Empty by default: auto-push is opt-in per repository.
+    pub auto_push_repos: std::collections::BTreeSet<String>,
 }
 
 impl Default for UiSettings {
@@ -282,6 +285,7 @@ impl Default for UiSettings {
             code_font_size: crate::theme::DEFAULT_CODE_TEXT_SIZE,
             diff_ignore_whitespace: false,
             diff_context: DiffContext::Standard,
+            auto_push_repos: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -368,6 +372,8 @@ impl UiSettings {
             &[11.0, 12.0, 13.0, 14.0, 16.0],
             crate::theme::DEFAULT_CODE_TEXT_SIZE,
         );
+        self.auto_push_repos
+            .retain(|repo_id| !repo_id.trim().is_empty());
         self
     }
 
@@ -440,6 +446,27 @@ mod tests {
         );
         assert!(!settings.diff_ignore_whitespace);
         assert_eq!(settings.diff_context, DiffContext::Standard);
+        assert!(settings.auto_push_repos.is_empty());
+    }
+
+    #[test]
+    fn auto_push_repositories_round_trip_and_drop_blank_ids() {
+        let mut settings = UiSettings::default();
+        settings.auto_push_repos.insert("repo-1".to_string());
+        settings.auto_push_repos.insert("   ".to_string());
+        let settings = settings.sanitized();
+        assert_eq!(
+            settings.auto_push_repos,
+            ["repo-1".to_string()].into_iter().collect()
+        );
+
+        let restored: UiSettings =
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert!(restored.auto_push_repos.contains("repo-1"));
+
+        // A state file written before this option existed still loads.
+        let legacy: UiSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(legacy.auto_push_repos.is_empty());
     }
 
     #[test]

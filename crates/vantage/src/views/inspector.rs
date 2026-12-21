@@ -1106,8 +1106,10 @@ impl VantageApp {
         let busy = running.is_some();
         let message_ready = !self.composer().message.value.trim().is_empty();
         let amending = self.composer().amending;
-        // Amending can be message-only, so files are optional there.
-        let can_commit = !busy && message_ready && (amending || staged > 0);
+        let allow_empty = self.composer().allow_empty;
+        // Amending can be message-only and an empty commit has no files, so
+        // both are valid without a staged path.
+        let can_commit = !busy && message_ready && (amending || staged > 0 || allow_empty);
 
         let label = if committing || amending && busy {
             if amending {
@@ -1124,7 +1126,11 @@ impl VantageApp {
                 "Amend commit".to_string()
             }
         } else if staged == 0 {
-            "Commit".to_string()
+            if allow_empty {
+                "Commit (empty)".to_string()
+            } else {
+                "Commit".to_string()
+            }
         } else if staged == 1 {
             "Commit 1 file".to_string()
         } else {
@@ -1192,6 +1198,8 @@ impl VantageApp {
                         crate::ui::AVATAR_SM,
                     )
                     .id("commit-author-avatar")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| this.open_author_prompt(cx)))
                     .tooltip(move |_window, cx| {
                         cx.new(|_| {
                             crate::ui::IdentityTooltip::new(theme, name.clone(), email.clone())
@@ -1270,6 +1278,8 @@ impl VantageApp {
                     cx,
                 )),
             ))
+            // Co-authors, sign-off, empty commit, auto-push and the author.
+            .child(self.render_commit_extras(repo, window, cx))
     }
 
     fn render_undo_strip(

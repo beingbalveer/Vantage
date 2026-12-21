@@ -543,6 +543,16 @@ async fn commit_root_using_temp_index(
     Ok(())
 }
 
+/// Extra options the commit composer can attach to a commit.
+#[derive(Debug, Clone, Default)]
+pub struct CommitExtras {
+    /// Fully formatted trailer lines, e.g. `Signed-off-by: Ada <ada@example.com>`.
+    pub trailers: Vec<String>,
+    /// Create the commit even when it changes no files
+    /// (`git commit --allow-empty`).
+    pub allow_empty: bool,
+}
+
 /// Commit with the repository's configured identity.
 pub async fn commit(
     runner: &GitRunner,
@@ -565,11 +575,37 @@ pub async fn commit_with_author(
     co_authors: &[String],
     author: Option<&CommitAuthor>,
 ) -> Result<CommitSummary, AppError> {
+    commit_with_extras(
+        runner,
+        repo_path,
+        paths,
+        summary,
+        body,
+        co_authors,
+        author,
+        &CommitExtras::default(),
+    )
+    .await
+}
+
+/// Commit with a one-off author and extra composer options (trailers, empty
+/// commits).
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_with_extras(
+    runner: &GitRunner,
+    repo_path: &Path,
+    paths: &[String],
+    summary: &str,
+    body: Option<&str>,
+    co_authors: &[String],
+    author: Option<&CommitAuthor>,
+    extras: &CommitExtras,
+) -> Result<CommitSummary, AppError> {
     if summary.trim().is_empty() {
         return Err(AppError::other("Commit summary cannot be empty"));
     }
 
-    if paths.is_empty() {
+    if paths.is_empty() && !extras.allow_empty {
         return Err(AppError::other("No files selected for commit"));
     }
 
@@ -595,8 +631,11 @@ pub async fn commit_with_author(
         Some(b) if !b.trim().is_empty() => format!("{}\n\n{}", summary, b),
         _ => summary.to_string(),
     };
-    let trailer_block =
-        crate::git::coauthors::co_author_trailer_block(&existing_message, co_authors)?;
+    let trailer_block = crate::git::coauthors::merged_trailer_block(
+        &existing_message,
+        co_authors,
+        &extras.trailers,
+    )?;
 
     // Acquire per-repo mutex across the entire staging & commit operation
     let repo_lock = runner.get_repo_lock(repo_path).await;
@@ -616,6 +655,38 @@ pub async fn commit_with_author(
             "Cannot commit while files still have conflicts. Resolve them, then try again.",
             &conflicts,
         )));
+    }
+
+    // An empty commit changes no files, so there is no index to reconcile:
+    // plain `git commit --allow-empty` runs hooks and signing like any other
+    // commit. `--allow-empty` is deliberately not combined with the pathspec
+    // flows below; the composer only offers it when nothing is selected.
+    if extras.allow_empty && paths.is_empty() {
+        // `--only` with no pathspec keeps any pre-staged index entries out of
+        // the commit, so "empty" really records only the message and leaves
+        // the index (and working tree) untouched.
+        let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
+        commit_args.extend_from_slice(&["commit", "--allow-empty", "--only", "-m", summary]);
+        let body_str;
+        if let Some(b) = body {
+            if !b.trim().is_empty() {
+                body_str = b.to_string();
+                commit_args.push("-m");
+                commit_args.push(&body_str);
+            }
+        }
+        let trailer_str;
+        if let Some(t) = &trailer_block {
+            trailer_str = t.clone();
+            commit_args.push("-m");
+            commit_args.push(&trailer_str);
+        }
+
+        let out = runner.run_write(repo_path, &commit_args, 60).await?;
+        if !out.success() {
+            return Err(AppError::other(out.stderr));
+        }
+        return latest_head_summary(runner, repo_path).await;
     }
 
     // Check if HEAD exists
@@ -3471,6 +3542,135 @@ mod tests {
             .stdout_string();
         assert!(status.contains("A  other.txt"), "status was: {}", status);
         assert!(status.contains(" M f.txt"), "status was: {}", status);
+    }
+
+    #[tokio::test]
+    async fn test_empty_commit_requires_the_option() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "a\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let refused = commit(&runner, &repo.path, &[], "empty commit", None, &[]).await;
+        assert!(refused.is_err(), "an empty commit needs an explicit opt-in");
+
+        // A pre-staged file that was not selected must stay out of the empty
+        // commit and remain staged for the next real commit.
+        fs::write(repo.path.join("other.txt"), "staged\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "other.txt"], 10)
+            .await
+            .unwrap();
+
+        let extras = CommitExtras {
+            allow_empty: true,
+            ..CommitExtras::default()
+        };
+        let made = commit_with_extras(
+            &runner,
+            &repo.path,
+            &[],
+            "empty commit",
+            Some("no files changed"),
+            &[],
+            None,
+            &extras,
+        )
+        .await
+        .expect("--allow-empty commit should succeed");
+        assert_eq!(made.subject, "empty commit");
+
+        let count = runner
+            .run_read(&repo.path, &["rev-list", "--count", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert_eq!(count.trim(), "2");
+
+        let committed_files = runner
+            .run_read(&repo.path, &["show", "--name-only", "--format=", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(
+            committed_files.trim().is_empty(),
+            "empty commit must not include pre-staged files: {committed_files}"
+        );
+        let status = runner
+            .run_read(&repo.path, &["status", "--porcelain"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(
+            status.contains("A  other.txt"),
+            "pre-staged file must stay staged: {status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sign_off_and_co_author_trailers() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "a\n").unwrap();
+
+        let co = vec!["Jane Doe <jane@example.com>".to_string()];
+        let extras = CommitExtras {
+            trailers: vec![crate::git::identity::sign_off_trailer(
+                "Vantage Test",
+                "vantage@test.local",
+            )],
+            allow_empty: false,
+        };
+        commit_with_extras(
+            &runner,
+            &repo.path,
+            &["f.txt".to_string()],
+            "add file",
+            None,
+            &co,
+            None,
+            &extras,
+        )
+        .await
+        .expect("commit with trailers should succeed");
+
+        let message = runner
+            .run_read(&repo.path, &["log", "-1", "--format=%B"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(message.contains("Co-authored-by: Jane Doe <jane@example.com>"));
+        assert!(message.contains("Signed-off-by: Vantage Test <vantage@test.local>"));
+
+        // A sign-off the user already typed is not appended again.
+        fs::write(&f, "b\n").unwrap();
+        commit_with_extras(
+            &runner,
+            &repo.path,
+            &["f.txt".to_string()],
+            "second",
+            Some("Signed-off-by: Vantage Test <vantage@test.local>"),
+            &[],
+            None,
+            &extras,
+        )
+        .await
+        .unwrap();
+        let message = runner
+            .run_read(&repo.path, &["log", "-1", "--format=%B"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert_eq!(message.matches("Signed-off-by: Vantage Test").count(), 1);
     }
 
     #[tokio::test]
