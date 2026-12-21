@@ -61,6 +61,7 @@ pub fn map_repo(
         behind_count: status.behind as i32,
         has_upstream: status.upstream.is_some(),
         is_detached: status.detached_sha.is_some(),
+        operation: status.operation,
         last_activity_label,
         last_activity_minutes,
         uncommitted_files,
@@ -272,6 +273,14 @@ mod tests {
             ..behind
         };
         assert_eq!(sync_state(&conflicted), RepoSyncState::Conflict);
+
+        // An operation in progress is not itself a working-tree conflict: a
+        // rebase stopped for an edit has no unmerged paths.
+        let operation_only = RepoStatus {
+            operation: Some(vantage_core::state::OperationKind::Rebase),
+            ..status()
+        };
+        assert_eq!(sync_state(&operation_only), RepoSyncState::Clean);
     }
 
     #[test]
@@ -293,6 +302,53 @@ mod tests {
             ..status()
         };
         assert_eq!(current_branch(&unborn), FALLBACK_BRANCH);
+    }
+
+    #[test]
+    fn operation_is_copied_from_the_status_onto_the_row() {
+        use vantage_core::state::OperationKind;
+
+        let rt = Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let entry = RepoEntry {
+            id: "repo-op".to_string(),
+            path: "/tmp/vantage-not-a-real-path".to_string(),
+            name: "op".to_string(),
+            branch: None,
+            pinned: false,
+            order: 1,
+            marker: None,
+            notes: Vec::new(),
+        };
+        let conflicted_status = RepoStatus {
+            operation: Some(OperationKind::Merge),
+            conflicted_count: 1,
+            conflicted_paths: vec!["f.txt".to_string()],
+            ..status()
+        };
+
+        let row = map_repo(
+            &rt,
+            &runner,
+            &entry,
+            &conflicted_status,
+            &[],
+            None,
+            "Ungrouped".to_string(),
+        );
+        assert_eq!(row.operation, Some(OperationKind::Merge));
+        assert_eq!(row.sync_state, RepoSyncState::Conflict);
+
+        let idle = map_repo(
+            &rt,
+            &runner,
+            &entry,
+            &status(),
+            &[],
+            None,
+            "Ungrouped".to_string(),
+        );
+        assert_eq!(idle.operation, None);
     }
 
     #[test]
@@ -419,8 +475,8 @@ mod tests {
         };
 
         // No upstream yet: `status` + `log` + the `git remote` probe used for
-        // the unpushed-commit fallback. Still no branch list, history, stash,
-        // identity or remote-detail reads.
+        // the unpushed-commit fallback + the operation probe. Still no branch
+        // list, history, stash, identity or remote-detail reads.
         let before = runner.commands_run();
         let snapshot = rt.block_on(query_repo_overview(&runner, &entry.id, &dir));
         assert!(
@@ -439,8 +495,8 @@ mod tests {
         );
         assert_eq!(
             runner.commands_run() - before,
-            3,
-            "overview paid for more than status, activity and the remote probe"
+            4,
+            "overview paid for more than status, activity, the remote probe and the operation probe"
         );
         assert_eq!(clean.id, "repo-fixture");
         assert_eq!(clean.name, "fixture");
@@ -578,8 +634,8 @@ mod tests {
         );
         assert_eq!(
             runner.commands_run() - before,
-            2,
-            "a clean repo with an upstream costs one status and one activity log"
+            3,
+            "a clean repo with an upstream costs one status, one activity log and the operation probe"
         );
         assert!(published.has_upstream, "push -u sets the upstream");
         assert_eq!(published.ahead_count, 0);

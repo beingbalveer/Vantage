@@ -1768,6 +1768,7 @@ mod tests {
             behind_count: 0,
             has_upstream: true,
             is_detached: false,
+            operation: None,
             last_activity_label: "2m ago".to_string(),
             last_activity_minutes: 2,
             uncommitted_files: Vec::new(),

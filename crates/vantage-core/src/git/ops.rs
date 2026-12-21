@@ -101,22 +101,14 @@ fn porcelain_v2_path(line: &str, fields: usize) -> Option<&str> {
 /// Detects an in-progress history-mutating git operation by inspecting the
 /// repository's real git directory. Pure (path in, operation name out) so it is
 /// cheap to reason about and test. Returns `None` when the tree is at rest.
+///
+/// Delegates to [`detect_operation`] so the status banner and the commit/amend
+/// guards can never disagree about which operation is running.
 pub fn operation_in_progress(git_dir: &Path) -> Option<String> {
-    let has = |name: &str| git_dir.join(name).exists();
-    if has("MERGE_HEAD") {
-        Some("merge".to_string())
-    } else if has("rebase-merge") || has("rebase-apply") {
-        Some("rebase".to_string())
-    } else if has("CHERRY_PICK_HEAD") {
-        Some("cherry-pick".to_string())
-    } else if has("REVERT_HEAD") {
-        Some("revert".to_string())
-    } else {
-        None
-    }
+    detect_operation(git_dir).map(|kind| kind.label().to_string())
 }
 
-/// Refuses amend/undo while a merge/rebase/cherry-pick/revert is in progress.
+/// Refuses amend/undo while a merge/rebase/cherry-pick/revert/am is in progress.
 /// The user finishes it in the terminal (F13/§12) rather than letting the app
 /// silently rewrite a half-applied history.
 async fn ensure_no_operation_in_progress(
@@ -124,10 +116,10 @@ async fn ensure_no_operation_in_progress(
     repo_path: &Path,
 ) -> Result<(), AppError> {
     let git_dir = get_real_git_dir(runner, repo_path).await?;
-    if let Some(op) = operation_in_progress(&git_dir) {
+    if let Some(kind) = detect_operation(&git_dir) {
         return Err(AppError::conflict(format!(
             "A {} is in progress. Finish or abort it in the terminal before changing history.",
-            op
+            kind.label()
         )));
     }
     Ok(())
@@ -2084,12 +2076,198 @@ fn unmerged_message(reason: &str, paths: &[String]) -> String {
     msg
 }
 
+/// Which side of a conflicted path a resolution takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictSide {
+    /// The checked-out branch's version (stage 2).
+    Ours,
+    /// The incoming branch's version (stage 3).
+    Theirs,
+}
+
+impl ConflictSide {
+    /// Lower-case name used in prompts and messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ours => "ours",
+            Self::Theirs => "theirs",
+        }
+    }
+
+    /// The `git checkout` flag that takes this side.
+    fn checkout_flag(self) -> &'static str {
+        match self {
+            Self::Ours => "--ours",
+            Self::Theirs => "--theirs",
+        }
+    }
+}
+
+/// One unmerged path with the index stages git recorded for it.
+///
+/// A modify/delete conflict has no stage for the deleted side, and a path added
+/// on both branches has no base. `has_*` lets the UI explain what resolving
+/// each side will do (keep the edits, or delete the file) before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictEntry {
+    pub path: String,
+    pub has_base: bool,
+    pub has_ours: bool,
+    pub has_theirs: bool,
+}
+
+impl ConflictEntry {
+    /// Short description of the conflict shape for the dialog's kind chip.
+    pub fn kind_label(&self) -> &'static str {
+        match (self.has_base, self.has_ours, self.has_theirs) {
+            (true, true, true) => "modified in both",
+            (false, true, true) => "added in both",
+            (true, true, false) => "deleted by them",
+            (true, false, true) => "deleted by us",
+            (false, true, false) => "added by us",
+            (false, false, true) => "added by them",
+            (true, false, false) => "deleted in both",
+            (false, false, false) => "unmerged",
+        }
+    }
+
+    /// Whether the chosen side has content: a deletion conflict has no stage
+    /// for the side that deleted it.
+    pub fn has_side(&self, side: ConflictSide) -> bool {
+        match side {
+            ConflictSide::Ours => self.has_ours,
+            ConflictSide::Theirs => self.has_theirs,
+        }
+    }
+
+    /// Whether taking the other side of this conflict deletes the file.
+    pub fn side_deletes(&self, side: ConflictSide) -> bool {
+        !self.has_side(side)
+    }
+}
+
+/// Parse `git ls-files -u -z` into one entry per path.
+///
+/// Record shape: `<mode> <object> <stage>\t<path>\0`, up to three stages per
+/// path (1 = base, 2 = ours, 3 = theirs).
+fn parse_conflict_entries(output: &[u8]) -> Vec<ConflictEntry> {
+    let mut entries: Vec<ConflictEntry> = Vec::new();
+    for record in output.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&record[..tab]);
+        let Some(stage) = meta.split(' ').nth(2).and_then(|s| s.parse::<u8>().ok()) else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&record[tab + 1..]).to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let index = match entries.iter().position(|entry| entry.path == path) {
+            Some(index) => index,
+            None => {
+                entries.push(ConflictEntry {
+                    path,
+                    has_base: false,
+                    has_ours: false,
+                    has_theirs: false,
+                });
+                entries.len() - 1
+            }
+        };
+        match stage {
+            1 => entries[index].has_base = true,
+            2 => entries[index].has_ours = true,
+            3 => entries[index].has_theirs = true,
+            _ => {}
+        }
+    }
+    entries
+}
+
+/// Every unmerged path, with the stages git recorded for it.
+pub async fn conflict_entries(
+    runner: &GitRunner,
+    repo_path: &Path,
+) -> Result<Vec<ConflictEntry>, AppError> {
+    let out = runner
+        .run_read(repo_path, &["ls-files", "-u", "-z"])
+        .await?;
+    if !out.success() {
+        return Err(AppError::other(out.stderr));
+    }
+    Ok(parse_conflict_entries(&out.stdout))
+}
+
+/// Resolve one conflicted path by taking `side`'s content and staging it.
+///
+/// `git checkout --ours|--theirs` writes the chosen stage to the working tree
+/// but leaves the index unmerged, so the following `git add` is what actually
+/// resolves the path. When the chosen side deleted the file there is no stage
+/// to check out, and `git rm` removes it from the index and the working tree
+/// instead. Pathspecs are literal: a file named `*.txt` is that file.
+pub async fn resolve_conflict(
+    runner: &GitRunner,
+    repo_path: &Path,
+    path: &str,
+    side: ConflictSide,
+) -> Result<(), AppError> {
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    let entries = conflict_entries(runner, repo_path).await?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path == path)
+        .ok_or_else(|| {
+            AppError::conflict(format!(
+                "`{path}` is not conflicted any more; refresh the list and try again."
+            ))
+        })?;
+
+    if entry.has_side(side) {
+        let out = runner
+            .run_write_literal(
+                repo_path,
+                &["checkout", side.checkout_flag(), "--", path],
+                30,
+            )
+            .await?;
+        if !out.success() {
+            return Err(AppError::other(out.stderr));
+        }
+        let out = runner
+            .run_write_literal(repo_path, &["add", "-A", "--", path], 30)
+            .await?;
+        if !out.success() {
+            return Err(AppError::other(out.stderr));
+        }
+    } else {
+        // The chosen side deleted the file: drop it from the index and the
+        // working tree instead of leaving half a resolution behind. `git rm`
+        // already stages the deletion, so there is nothing left to add.
+        let out = runner
+            .run_write_literal(repo_path, &["rm", "-q", "--", path], 30)
+            .await?;
+        if !out.success() {
+            return Err(AppError::other(out.stderr));
+        }
+    }
+
+    Ok(())
+}
+
 fn continue_args(kind: OperationKind) -> &'static [&'static str] {
     match kind {
         OperationKind::Merge => &["merge", "--continue"],
         OperationKind::Rebase => &["rebase", "--continue"],
         OperationKind::CherryPick => &["cherry-pick", "--continue"],
         OperationKind::Revert => &["revert", "--continue"],
+        OperationKind::Am => &["am", "--continue"],
     }
 }
 
@@ -2099,22 +2277,36 @@ fn abort_args(kind: OperationKind) -> &'static [&'static str] {
         OperationKind::Rebase => &["rebase", "--abort"],
         OperationKind::CherryPick => &["cherry-pick", "--abort"],
         OperationKind::Revert => &["revert", "--abort"],
+        OperationKind::Am => &["am", "--abort"],
     }
 }
 
-/// Finish an in-progress merge/rebase/cherry-pick/revert.
+/// Finish an in-progress merge/rebase/cherry-pick/revert/am.
 ///
 /// `GIT_EDITOR=true` is always set so the continue step can never block waiting
-/// for an editor. If conflicts remain, the returned error carries git's own
-/// stderr plus the list of unmerged paths.
+/// for an editor. Unmerged paths are checked first: continuing with conflicts
+/// would only make git stop again (and can leave a half-written commit
+/// message), so the error names the files and nothing is mutated. Other
+/// failures carry git's own stderr.
 pub async fn continue_operation(runner: &GitRunner, repo_path: &Path) -> Result<(), AppError> {
     let repo_lock = runner.get_repo_lock(repo_path).await;
     let _repo_guard = repo_lock.lock().await;
 
     let git_dir = get_real_git_dir(runner, repo_path).await?;
     let kind = detect_operation(&git_dir).ok_or_else(|| {
-        AppError::other("No merge, rebase, cherry-pick, or revert is in progress.")
+        AppError::other("No merge, rebase, cherry-pick, revert, or am session is in progress.")
     })?;
+
+    let remaining = unmerged_paths(runner, repo_path).await?;
+    if !remaining.is_empty() {
+        return Err(AppError::conflict(unmerged_message(
+            &format!(
+                "Cannot continue the {}: resolve the remaining conflicts first.",
+                kind.label()
+            ),
+            &remaining,
+        )));
+    }
 
     let out = runner
         .run_env(
@@ -2141,15 +2333,16 @@ pub async fn continue_operation(runner: &GitRunner, repo_path: &Path) -> Result<
     Ok(())
 }
 
-/// Abandon an in-progress merge/rebase/cherry-pick/revert. Refused when nothing
-/// is in progress so the UI can explain instead of running a no-op git command.
+/// Abandon an in-progress merge/rebase/cherry-pick/revert/am. Refused when
+/// nothing is in progress so the UI can explain instead of running a no-op git
+/// command.
 pub async fn abort_operation(runner: &GitRunner, repo_path: &Path) -> Result<(), AppError> {
     let repo_lock = runner.get_repo_lock(repo_path).await;
     let _repo_guard = repo_lock.lock().await;
 
     let git_dir = get_real_git_dir(runner, repo_path).await?;
     let kind = detect_operation(&git_dir).ok_or_else(|| {
-        AppError::other("There is no merge, rebase, cherry-pick, or revert to abort.")
+        AppError::other("There is no merge, rebase, cherry-pick, revert, or am session to abort.")
     })?;
 
     let out = runner
@@ -3891,6 +4084,15 @@ mod tests {
         assert_eq!(operation_in_progress(&base), Some("rebase".to_string()));
         fs::remove_dir_all(base.join("rebase-merge")).unwrap();
 
+        // A `git am` series is a rebase-apply directory marked `applying`.
+        fs::create_dir_all(base.join("rebase-apply")).unwrap();
+        fs::write(base.join("rebase-apply/applying"), "").unwrap();
+        assert_eq!(
+            operation_in_progress(&base),
+            Some("git am session".to_string())
+        );
+        fs::remove_dir_all(base.join("rebase-apply")).unwrap();
+
         // Cherry-pick takes precedence over revert ordering.
         fs::write(base.join("CHERRY_PICK_HEAD"), "abc\n").unwrap();
         assert_eq!(
@@ -4528,6 +4730,7 @@ mod tests {
             continue_args(OperationKind::Revert),
             &["revert", "--continue"]
         );
+        assert_eq!(continue_args(OperationKind::Am), &["am", "--continue"]);
 
         assert_eq!(abort_args(OperationKind::Merge), &["merge", "--abort"]);
         assert_eq!(abort_args(OperationKind::Rebase), &["rebase", "--abort"]);
@@ -4536,6 +4739,7 @@ mod tests {
             &["cherry-pick", "--abort"]
         );
         assert_eq!(abort_args(OperationKind::Revert), &["revert", "--abort"]);
+        assert_eq!(abort_args(OperationKind::Am), &["am", "--abort"]);
     }
 
     #[tokio::test]
@@ -4694,6 +4898,16 @@ mod tests {
         abort_operation(&runner, &repo.path).await.unwrap();
         assert_eq!(detect_operation(&git_dir), None);
         assert_eq!(fs::read_to_string(&f).unwrap(), "base two\n");
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            base_branch,
+            "aborting a detached rebase returns to the branch it started from"
+        );
 
         // Rebase again and finish it.
         runner
@@ -4995,5 +5209,567 @@ mod tests {
             "message: {}",
             err.message
         );
+    }
+
+    // ---- conflict resolution --------------------------------------------
+
+    /// Create a merge conflict on `f.txt`: the checked-out branch has `main`,
+    /// the `other` branch has `other`, both edited from a `base` commit.
+    /// Returns the checked-out branch name.
+    async fn start_conflicting_merge(runner: &GitRunner, repo: &TempTestRepo) -> String {
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = runner
+            .run_read(&repo.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "other\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "other"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "main\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "merge should conflict");
+        base_branch
+    }
+
+    async fn head_sha(runner: &GitRunner, repo: &TempTestRepo) -> String {
+        runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    async fn branch_name(runner: &GitRunner, repo: &TempTestRepo) -> String {
+        runner
+            .run_read(&repo.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn test_parse_conflict_entries_stage_matrix() {
+        let input = b"100644 aaa 1\tf.txt\x00100644 bbb 2\tf.txt\x00100644 ccc 3\tf.txt\x00100644 ddd 2\tadd-add.txt\x00100644 eee 3\tadd-add.txt\x00100644 fff 1\tdel.txt\x00100644 ggg 2\tdel.txt\x00";
+        let entries = parse_conflict_entries(input);
+        assert_eq!(entries.len(), 3);
+
+        let both = &entries[0];
+        assert_eq!(both.path, "f.txt");
+        assert!(both.has_base && both.has_ours && both.has_theirs);
+        assert_eq!(both.kind_label(), "modified in both");
+        assert!(both.has_side(ConflictSide::Ours));
+        assert!(!both.side_deletes(ConflictSide::Theirs));
+
+        let added = &entries[1];
+        assert!(!added.has_base && added.has_ours && added.has_theirs);
+        assert_eq!(added.kind_label(), "added in both");
+
+        let deleted = &entries[2];
+        assert!(deleted.has_base && deleted.has_ours && !deleted.has_theirs);
+        assert_eq!(deleted.kind_label(), "deleted by them");
+        assert!(deleted.side_deletes(ConflictSide::Theirs));
+        assert!(!deleted.side_deletes(ConflictSide::Ours));
+    }
+
+    #[tokio::test]
+    async fn test_conflict_entries_report_the_merge_stage_matrix() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        start_conflicting_merge(&runner, &repo).await;
+
+        let entries = conflict_entries(&runner, &repo.path).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "f.txt");
+        assert!(entries[0].has_base && entries[0].has_ours && entries[0].has_theirs);
+        assert_eq!(entries[0].kind_label(), "modified in both");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_takes_each_side_and_stages_it() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        start_conflicting_merge(&runner, &repo).await;
+
+        // Theirs: the incoming branch's content, staged.
+        resolve_conflict(&runner, &repo.path, "f.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "other\n");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+        let staged = runner
+            .run_read(&repo.path, &["show", ":f.txt"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert_eq!(staged, "other\n", "the resolution must be what is staged");
+
+        // Redo the conflict and take ours this time.
+        runner
+            .run_write(&repo.path, &["merge", "--abort"], 20)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        resolve_conflict(&runner, &repo.path, "f.txt", ConflictSide::Ours)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "main\n");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_deletion_side_removes_the_file() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let d = repo.path.join("d.txt");
+
+        fs::write(&d, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "d.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["rm", "-q", "d.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "delete"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        fs::write(&d, "main\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "modify"], 10)
+            .await
+            .unwrap();
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "modify/delete should conflict");
+
+        let entries = conflict_entries(&runner, &repo.path).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].has_base && entries[0].has_ours && !entries[0].has_theirs);
+        assert!(entries[0].side_deletes(ConflictSide::Theirs));
+
+        resolve_conflict(&runner, &repo.path, "d.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert!(!d.exists(), "taking the deleting side removes the file");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_refuses_a_path_that_is_not_unmerged() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        fs::write(repo.path.join("clean.txt"), "clean\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "clean.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+
+        let err = resolve_conflict(&runner, &repo.path, "clean.txt", ConflictSide::Ours)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "Conflict");
+        assert!(
+            err.message.contains("clean.txt"),
+            "message: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_treats_the_path_as_literal() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let glob = repo.path.join("*.txt");
+        let plain = repo.path.join("a.txt");
+        for f in [&glob, &plain] {
+            fs::write(f, "base\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["add", "-A"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        for f in [&glob, &plain] {
+            fs::write(f, "other\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["commit", "-am", "other"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        for f in [&glob, &plain] {
+            fs::write(f, "main\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "both files should conflict");
+        let plain_before = fs::read_to_string(&plain).unwrap();
+        assert!(plain_before.contains("<<<<<<<"), "a.txt is conflicted");
+
+        // The path is a file literally named `*.txt`; without literal
+        // pathspecs git would expand it and also take `a.txt`.
+        resolve_conflict(&runner, &repo.path, "*.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&glob).unwrap(), "other\n");
+        assert_eq!(
+            unmerged_paths(&runner, &repo.path).await.unwrap(),
+            ["a.txt"],
+            "resolving `*.txt` must leave the glob-matched a.txt unmerged"
+        );
+        assert_eq!(
+            fs::read_to_string(&plain).unwrap(),
+            plain_before,
+            "the working tree of a.txt is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_rename_delete_takes_each_side() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let old = repo.path.join("old.txt");
+        let renamed = repo.path.join("renamed.txt");
+        fs::write(&old, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "-A"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["mv", "old.txt", "renamed.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "rename"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["rm", "-q", "old.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "delete"], 10)
+            .await
+            .unwrap();
+
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "rename/delete should conflict");
+
+        // The renamed path keeps the base stage and the renamed side only.
+        let entries = conflict_entries(&runner, &repo.path).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "renamed.txt");
+        assert!(entries[0].has_base && !entries[0].has_ours && entries[0].has_theirs);
+        assert_eq!(entries[0].kind_label(), "deleted by us");
+
+        // Taking their side keeps the renamed file.
+        resolve_conflict(&runner, &repo.path, "renamed.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "base\n");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Redo the merge and take our side, which deleted it.
+        runner
+            .run_write(&repo.path, &["merge", "--abort"], 20)
+            .await
+            .unwrap();
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success());
+        resolve_conflict(&runner, &repo.path, "renamed.txt", ConflictSide::Ours)
+            .await
+            .unwrap();
+        assert!(!renamed.exists(), "our side deleted the renamed file");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_continue_precheck_names_files_without_mutating() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        start_conflicting_merge(&runner, &repo).await;
+        let before = head_sha(&runner, &repo).await;
+
+        let err = continue_operation(&runner, &repo.path).await.unwrap_err();
+        assert_eq!(err.code, "Conflict");
+        assert!(err.message.contains("f.txt"), "message: {}", err.message);
+        assert!(
+            err.message.contains("resolve"),
+            "message should say what to do: {}",
+            err.message
+        );
+
+        // The pre-check must not have run git's continue (which would have
+        // written a merge commit or changed HEAD).
+        assert_eq!(head_sha(&runner, &repo).await, before);
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::Merge));
+    }
+
+    #[tokio::test]
+    async fn test_abort_operation_restores_head_for_each_kind() {
+        let runner = GitRunner::new();
+
+        // Merge.
+        let repo = TempTestRepo::new(&runner).await;
+        let base_branch = start_conflicting_merge(&runner, &repo).await;
+        let before = head_sha(&runner, &repo).await;
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(head_sha(&runner, &repo).await, before);
+        assert_eq!(branch_name(&runner, &repo).await, base_branch);
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), None);
+
+        // Cherry-pick.
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "topic"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "topic\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "topic"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["checkout", "-"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "main\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+        let before = head_sha(&runner, &repo).await;
+        let out = runner
+            .run_write(&repo.path, &["cherry-pick", "topic"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "cherry-pick should conflict");
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(head_sha(&runner, &repo).await, before);
+
+        // Revert: the commit is conflicted by a later edit of the same line.
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "one\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "one"], 10)
+            .await
+            .unwrap();
+        let one = head_sha(&runner, &repo).await;
+        fs::write(&f, "two\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "two"], 10)
+            .await
+            .unwrap();
+        let before = head_sha(&runner, &repo).await;
+        let out = runner
+            .run_write(&repo.path, &["revert", "--no-edit", &one], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "revert should conflict");
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(head_sha(&runner, &repo).await, before);
+    }
+
+    #[tokio::test]
+    async fn test_am_operation_is_detected_and_aborted() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        let patches = repo.path.join("patches");
+        fs::create_dir_all(&patches).unwrap();
+
+        fs::write(&f, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "topic"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "topic\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "topic"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(
+                &repo.path,
+                &["format-patch", "-1", "-o", patches.to_str().unwrap()],
+                20,
+            )
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "main\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+
+        let patch = fs::read_dir(&patches)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path().to_string_lossy().to_string())
+            .next()
+            .expect("one patch");
+        let before = head_sha(&runner, &repo).await;
+        let out = runner
+            .run_write(&repo.path, &["am", &patch], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "am should conflict");
+
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::Am));
+
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(head_sha(&runner, &repo).await, before);
+        assert_eq!(branch_name(&runner, &repo).await, base_branch);
+        assert_eq!(detect_operation(&git_dir), None);
     }
 }

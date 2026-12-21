@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::backend::details::RepoDetails;
-use crate::backend::{Backend, BranchDeleteOutcome, TagDeleteOutcome};
+use crate::backend::{Backend, BranchDeleteOutcome, ConflictEntry, ConflictSide, TagDeleteOutcome};
 use crate::model::{
     ChangedFile, DiffContext, DiffOptions, FileChangeStatus, NavSection, PreviewLine,
     RepoSyncState, Repository,
@@ -28,6 +28,7 @@ use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use crate::views::diff_search::{diff_scroll_offset, find_diff_matches, next_match_index};
 use vantage_core::git::refs::TagInfo;
 use vantage_core::persist::StateBackup;
+use vantage_core::state::OperationKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InspectorTab {
@@ -55,6 +56,9 @@ pub enum RepoOp {
     Merge,
     Tag,
     Checkout,
+    Resolve,
+    Continue,
+    Abort,
 }
 
 impl RepoOp {
@@ -70,6 +74,9 @@ impl RepoOp {
             Self::Revert => "Reverting…",
             Self::Merge => "Merging…",
             Self::Tag => "Updating tags…",
+            Self::Resolve => "Resolving…",
+            Self::Continue => "Continuing…",
+            Self::Abort => "Aborting…",
             Self::Pull => "Pulling…",
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
@@ -1067,6 +1074,9 @@ pub struct VantageApp {
     pub confirm: Option<ConfirmPrompt>,
     /// Stash list dialog: repository and its entries.
     pub stash_modal: Option<StashModal>,
+    /// Conflict list dialog: unmerged paths of one repository with their
+    /// per-file resolution actions.
+    pub conflict_dialog: Option<ConflictDialog>,
     /// Clone dialog: url, destination and whether git is running.
     pub is_clone_modal_open: bool,
     /// Create-repository dialog.
@@ -1306,6 +1316,7 @@ impl VantageApp {
             tag_prompt: None,
             confirm: None,
             stash_modal: None,
+            conflict_dialog: None,
             is_clone_modal_open: false,
             is_new_repo_modal_open: false,
             new_repo_name: FieldState::new(),
@@ -4059,6 +4070,88 @@ impl VantageApp {
                     move |backend, id| backend.discard_paths(id, &paths),
                 );
             }
+            ConfirmAction::ResolveConflict {
+                repo_id,
+                path,
+                side,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let resolved_path = path.clone();
+                let side_name = side.label();
+                let resolved_repo = repo_id;
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Resolve,
+                    RepoOpReport::new(
+                        format!("Resolved {resolved_path} ({side_name})"),
+                        format!("Could not resolve {resolved_path}"),
+                    )
+                    .on_success(move |app, ()| {
+                        // Only the row git actually resolved leaves the list;
+                        // a concurrent external resolution of another path is
+                        // re-read by the rescan that follows.
+                        apply_resolved_conflict(
+                            app.conflict_dialog.as_mut(),
+                            &resolved_repo,
+                            &resolved_path,
+                        );
+                    }),
+                    move |backend, id| backend.resolve_conflict(id, &path, side),
+                );
+            }
+            ConfirmAction::ContinueOperation { repo_id } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let dialog_repo = repo_id.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Continue,
+                    RepoOpReport::new(
+                        "Continued the operation".to_string(),
+                        "Could not continue the operation".to_string(),
+                    )
+                    .on_success(move |app, ()| {
+                        if app
+                            .conflict_dialog
+                            .as_ref()
+                            .is_some_and(|dialog| dialog.repo_id == dialog_repo)
+                        {
+                            app.conflict_dialog = None;
+                        }
+                    }),
+                    move |backend, id| backend.continue_operation(id),
+                );
+            }
+            ConfirmAction::AbortOperation { repo_id } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                let dialog_repo = repo_id.clone();
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Abort,
+                    RepoOpReport::new(
+                        "Aborted the operation".to_string(),
+                        "Could not abort the operation".to_string(),
+                    )
+                    .on_success(move |app, ()| {
+                        if app
+                            .conflict_dialog
+                            .as_ref()
+                            .is_some_and(|dialog| dialog.repo_id == dialog_repo)
+                        {
+                            app.conflict_dialog = None;
+                        }
+                    }),
+                    move |backend, id| backend.abort_operation(id),
+                );
+            }
         }
         cx.notify();
     }
@@ -4173,6 +4266,161 @@ impl VantageApp {
             ),
             move |backend, id| backend.stash_drop(id, index),
         );
+    }
+
+    // ---- conflict resolution --------------------------------------------
+
+    /// Open the conflict list for a repository. The dialog opens immediately in
+    /// a loading state, so closing it before git answers cannot bring it back.
+    pub fn open_conflict_dialog(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let request = self.begin_load(repo.id.clone(), LoadKind::Conflicts);
+        self.conflict_dialog = Some(ConflictDialog::loading(request.clone(), &repo.id));
+        let Some(backend) = self.backend.clone() else {
+            apply_conflict_result(
+                self.conflict_dialog.as_mut(),
+                &request,
+                Err("vantage-core engine unavailable".to_string()),
+            );
+            cx.notify();
+            return;
+        };
+        let load_id = request.repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let entries = cx
+                .background_executor()
+                .spawn(async move { backend.conflicts(&load_id) })
+                .await;
+            let entries = entries.map_err(|error| format!("{error:#}"));
+            this.update(cx, |app, cx| {
+                if apply_conflict_result(app.conflict_dialog.as_mut(), &request, entries) {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn close_conflict_dialog(&mut self, cx: &mut Context<Self>) {
+        self.conflict_dialog = None;
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    /// Re-read the dialog's repository after a load error.
+    pub fn retry_conflict_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_id) = self
+            .conflict_dialog
+            .as_ref()
+            .map(|dialog| dialog.repo_id.clone())
+        else {
+            return;
+        };
+        self.open_conflict_dialog(&repo_id, cx);
+    }
+
+    /// Ask before replacing one conflicted path with `side`'s version.
+    pub fn ask_resolve_conflict(
+        &mut self,
+        repo_id: &str,
+        path: &str,
+        side: ConflictSide,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .conflict_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.entries.iter().find(|entry| entry.path == path))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let side_name = match side {
+            ConflictSide::Ours => "our",
+            ConflictSide::Theirs => "their",
+        };
+        let mut body = if entry.side_deletes(side) {
+            format!(
+                "This takes the {side_name} side, which deleted {path}. The file is removed from \
+                 the working tree and the deletion is staged. Edits from the other side are \
+                 discarded."
+            )
+        } else {
+            format!(
+                "The working tree is replaced with the {side_name} version of {path} and the \
+                 result is staged, so it stops blocking the operation. Edits from the other side \
+                 are discarded; open the file first if you need both."
+            )
+        };
+        if matches!(repo.operation, Some(OperationKind::Rebase)) {
+            body.push_str(
+                " During a rebase, \"ours\" is the branch being rebased onto and \"theirs\" is \
+                 the commit being replayed.",
+            );
+        }
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Use {side_name} version of {path}?"),
+            body,
+            label: match side {
+                ConflictSide::Ours => "Use ours",
+                ConflictSide::Theirs => "Use theirs",
+            },
+            action: ConfirmAction::ResolveConflict {
+                repo_id: repo_id.to_string(),
+                path: path.to_string(),
+                side,
+            },
+        });
+        cx.notify();
+    }
+
+    /// Ask before finishing the in-progress operation.
+    pub fn ask_continue_operation(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let Some(kind) = repo.operation else {
+            return;
+        };
+        if repo.conflict_count() > 0 {
+            self.show_toast("Resolve the remaining conflicts first", cx);
+            return;
+        }
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Continue the {}?", kind.label()),
+            body: continue_operation_body(kind),
+            label: "Continue",
+            action: ConfirmAction::ContinueOperation {
+                repo_id: repo_id.to_string(),
+            },
+        });
+        cx.notify();
+    }
+
+    /// Ask before abandoning the in-progress operation.
+    pub fn ask_abort_operation(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let Some(kind) = repo.operation else {
+            return;
+        };
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Abort the {}?", kind.label()),
+            body: abort_operation_body(kind),
+            label: "Abort",
+            action: ConfirmAction::AbortOperation {
+                repo_id: repo_id.to_string(),
+            },
+        });
+        cx.notify();
     }
 
     /// Ignore one file by adding its path to `.gitignore`.
@@ -4444,7 +4692,8 @@ impl VantageApp {
         self.confirm = Some(ConfirmPrompt {
             title: format!("Merge {target} into {}?", repo.current_branch),
             body: "Git will merge and commit automatically. If the branches conflict, the merge \
-                   stops and the files are left for you to resolve."
+                   stops and the operation banner at the top of the workbench walks you through \
+                   resolving the files, continuing or aborting."
                 .to_string(),
             label: "Merge",
             action: ConfirmAction::MergeBranch {
@@ -5444,6 +5693,227 @@ impl VantageApp {
             )
     }
 
+    /// The unmerged paths of one repository, with per-file resolution actions.
+    fn render_conflict_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let Some(dialog) = self.conflict_dialog.clone() else {
+            return div();
+        };
+        if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.modal_focus);
+        }
+
+        let repo = self.repos.iter().find(|repo| repo.id == dialog.repo_id);
+        let repo_name = repo
+            .map(|repo| repo.name.clone())
+            .unwrap_or_else(|| dialog.repo_id.clone());
+        let local_path = repo.map(|repo| repo.local_path.clone()).unwrap_or_default();
+        let operation = repo.and_then(|repo| repo.operation);
+
+        let mut list = div().flex().flex_col().gap(px(6.0)).w_full();
+        if dialog.loading {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .py(px(18.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
+                    .child(crate::ui::spinner(
+                        format!("conflicts-{}", dialog.repo_id),
+                        "refresh-cw",
+                        crate::ui::IconSize::Xs,
+                        t.muted,
+                    ))
+                    .child("Loading conflicted files…"),
+            );
+        } else if let Some(error) = &dialog.error {
+            list = list
+                .child(
+                    overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
+                        .child(format!("Could not load conflicts: {error}")),
+                )
+                .child(
+                    crate::ui::secondary_button(&theme, "Retry", Some("refresh-cw"))
+                        .id("conflict-retry")
+                        .on_click(cx.listener(|this, _e, _w, cx| this.retry_conflict_dialog(cx))),
+                );
+        } else if dialog.entries.is_empty() {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(18.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
+                    .child("No conflicted files left in this repository."),
+            );
+        }
+
+        for entry in &dialog.entries {
+            let path = entry.path.clone();
+            let kind = entry.kind_label();
+            let repo_id = dialog.repo_id.clone();
+            let open_path = if local_path.is_empty() {
+                path.clone()
+            } else {
+                std::path::Path::new(&local_path)
+                    .join(&path)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            let open_selector = format!("conflict-open-{path}");
+            let ours_selector = format!("conflict-ours-{path}");
+            let theirs_selector = format!("conflict-theirs-{path}");
+
+            let ours_repo = repo_id.clone();
+            let ours_path = path.clone();
+            let theirs_repo = repo_id;
+            let theirs_path = path.clone();
+            let row_selector = format!("conflict-row-{path}");
+
+            list = list.child(
+                div()
+                    .id(gpui::SharedString::from(row_selector.clone()))
+                    .debug_selector(move || row_selector.clone())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(OVERLAY_ROW_RADIUS))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.tile)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .w_full()
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.field)
+                                    .text_size(px(10.5))
+                                    .text_color(t.muted)
+                                    .whitespace_nowrap()
+                                    .child(kind),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .font_family(REPOGLANCE_FONT_MONO)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text)
+                                    .truncate()
+                                    .child(path.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                conflict_action(&theme, format!("conflict-open-{path}"), "Open")
+                                    .debug_selector(move || open_selector.clone())
+                                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                                        this.open_in_editor(open_path.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                conflict_action(&theme, format!("conflict-ours-{path}"), "Ours")
+                                    .debug_selector(move || ours_selector.clone())
+                                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                                        this.ask_resolve_conflict(
+                                            &ours_repo,
+                                            &ours_path,
+                                            ConflictSide::Ours,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                conflict_action(
+                                    &theme,
+                                    format!("conflict-theirs-{path}"),
+                                    "Theirs",
+                                )
+                                .debug_selector(move || theirs_selector.clone())
+                                .on_click(cx.listener(
+                                    move |this, _e, _w, cx| {
+                                        this.ask_resolve_conflict(
+                                            &theirs_repo,
+                                            &theirs_path,
+                                            ConflictSide::Theirs,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        let intro = match operation {
+            Some(kind) => format!(
+                "A {} is in progress in {repo_name}. Take a side per file, or open it in your \
+                 editor and stage your own resolution. Continue from the banner once every file \
+                 is resolved.",
+                kind.label()
+            ),
+            None => format!("These files in {repo_name} have unmerged changes."),
+        };
+
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.close_conflict_dialog(cx)),
+            )
+            .child(
+                overlay_card(&theme, 560.0)
+                    .debug_selector(|| "conflict-dialog".to_string())
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "Resolve conflicts"))
+                    .child(
+                        overlay_content()
+                            .child(overlay_body(&theme, intro))
+                            .child(list),
+                    )
+                    .child(
+                        overlay_footer(&theme).child(
+                            crate::ui::secondary_button(&theme, "Close", None)
+                                .id("conflict-close")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.close_conflict_dialog(cx)),
+                                ),
+                        ),
+                    ),
+            )
+    }
+
     /// Dialog for starting a repository: name, folder, and a starter ignore file.
     fn render_new_repo_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
@@ -6153,11 +6623,14 @@ impl VantageApp {
                         if matches!(
                             op_kind,
                             RepoOp::Amend
+                                | RepoOp::Abort
                                 | RepoOp::Branch
                                 | RepoOp::Checkout
                                 | RepoOp::Commit
+                                | RepoOp::Continue
                                 | RepoOp::Merge
                                 | RepoOp::Pull
+                                | RepoOp::Resolve
                                 | RepoOp::Revert
                                 | RepoOp::Stash
                                 | RepoOp::Undo
@@ -6937,6 +7410,7 @@ impl VantageApp {
             || self.is_clone_modal_open
             || self.is_new_repo_modal_open
             || self.stash_modal.is_some()
+            || self.conflict_dialog.is_some()
             || self.confirm.is_some()
             || self.branch_prompt.is_some()
             || self.tag_prompt.is_some()
@@ -7176,6 +7650,8 @@ impl VantageApp {
             self.cancel_branch_prompt(cx);
         } else if self.confirm.is_some() {
             self.cancel_confirm(cx);
+        } else if self.conflict_dialog.is_some() {
+            self.close_conflict_dialog(cx);
         } else if self.is_clone_modal_open {
             self.close_clone_modal(cx);
         } else if self.is_new_repo_modal_open {
@@ -7676,6 +8152,10 @@ impl Render for VantageApp {
             let modal = self.render_clone_modal(window, cx);
             root = root.child(deferred(modal));
         }
+        if self.conflict_dialog.is_some() {
+            let modal = self.render_conflict_dialog(window, cx);
+            root = root.child(deferred(modal));
+        }
         if self.confirm.is_some() {
             let modal = self.render_confirm_modal(window, cx);
             root = root.child(deferred(modal));
@@ -7721,6 +8201,7 @@ pub enum LoadKind {
     Commit { sha: String },
     Compare { base: String, other: String },
     Stashes,
+    Conflicts,
 }
 
 /// Why a clone attempt did not register a repository.
@@ -7807,6 +8288,76 @@ fn apply_stash_result(
     true
 }
 
+/// The conflict list, opened as a dialog.
+#[derive(Clone, Debug)]
+pub struct ConflictDialog {
+    pub repo_id: String,
+    pub entries: Vec<ConflictEntry>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The load this dialog is waiting on; a result for any other request is
+    /// discarded.
+    pub request: LoadRequest,
+}
+
+impl ConflictDialog {
+    fn loading(request: LoadRequest, repo_id: &str) -> Self {
+        Self {
+            repo_id: repo_id.to_string(),
+            entries: Vec::new(),
+            loading: true,
+            error: None,
+            request,
+        }
+    }
+}
+
+/// Apply a finished conflict load only while the dialog still waits on it.
+///
+/// Returns whether the result was applied. A dialog that was closed (or
+/// replaced by a newer request) ignores the result instead of reopening.
+fn apply_conflict_result(
+    dialog: Option<&mut ConflictDialog>,
+    request: &LoadRequest,
+    result: Result<Vec<ConflictEntry>, String>,
+) -> bool {
+    let Some(dialog) = dialog else {
+        return false;
+    };
+    if dialog.request != *request {
+        return false;
+    }
+    dialog.loading = false;
+    match result {
+        Ok(entries) => {
+            dialog.entries = entries;
+            dialog.error = None;
+        }
+        Err(error) => {
+            dialog.entries.clear();
+            dialog.error = Some(error);
+        }
+    }
+    true
+}
+
+/// Drop one resolved path from an open dialog, leaving the other rows alone.
+///
+/// The dialog must belong to the repository the resolution ran in: if the
+/// selection (and the dialog) moved on while git was working, the result is for
+/// a list that is no longer on screen. Returns whether a row was removed.
+fn apply_resolved_conflict(dialog: Option<&mut ConflictDialog>, repo_id: &str, path: &str) -> bool {
+    let Some(dialog) = dialog else {
+        return false;
+    };
+    if dialog.repo_id != repo_id {
+        return false;
+    }
+    let before = dialog.entries.len();
+    dialog.entries.retain(|entry| entry.path != path);
+    dialog.entries.len() != before
+}
+
 /// A destructive action waiting for confirmation.
 #[derive(Clone, Debug)]
 pub struct ConfirmPrompt {
@@ -7818,13 +8369,43 @@ pub struct ConfirmPrompt {
 
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
-    DiscardRepository { repo_id: String, paths: Vec<String> },
-    ForgetRepository { repo_id: String },
-    MergeBranch { repo_id: String, target: String },
-    UpdateFromDefault { repo_id: String },
-    ResetToCommit { repo_id: String, sha: String },
-    CheckoutCommit { repo_id: String, sha: String },
-    UndoCommit { repo_id: String, sha: String },
+    DiscardRepository {
+        repo_id: String,
+        paths: Vec<String>,
+    },
+    ForgetRepository {
+        repo_id: String,
+    },
+    MergeBranch {
+        repo_id: String,
+        target: String,
+    },
+    UpdateFromDefault {
+        repo_id: String,
+    },
+    ResetToCommit {
+        repo_id: String,
+        sha: String,
+    },
+    CheckoutCommit {
+        repo_id: String,
+        sha: String,
+    },
+    UndoCommit {
+        repo_id: String,
+        sha: String,
+    },
+    ResolveConflict {
+        repo_id: String,
+        path: String,
+        side: ConflictSide,
+    },
+    ContinueOperation {
+        repo_id: String,
+    },
+    AbortOperation {
+        repo_id: String,
+    },
 }
 
 /// A commit opened in the detail view: its files, and which one is on screen.
@@ -8699,6 +9280,65 @@ fn reset_refusal(repo: &Repository) -> Option<String> {
     ))
 }
 
+/// What Continue will actually make git do, per operation.
+fn continue_operation_body(kind: OperationKind) -> String {
+    let body = match kind {
+        OperationKind::Merge => {
+            "Git records the merge commit with everything currently staged. The message git \
+             prepared is kept."
+        }
+        OperationKind::Rebase => {
+            "Git continues replaying the remaining commits on top of the new base. An empty \
+             commit stops the rebase with git's own message; resolve or skip it as git asks."
+        }
+        OperationKind::CherryPick => {
+            "Git continues the cherry-pick with the staged resolution and records the commit."
+        }
+        OperationKind::Revert => {
+            "Git continues the revert with the staged resolution and records the revert commit."
+        }
+        OperationKind::Am => "Git continues applying the patch series from the staged resolution.",
+    };
+    format!("{body} Unstaged edits are left alone; git reports anything it cannot continue with.")
+}
+
+/// What Abort discards, per operation.
+fn abort_operation_body(kind: OperationKind) -> String {
+    let origin = match kind {
+        OperationKind::Merge => "the commit the merge started from",
+        OperationKind::Rebase => "the branch that was being rebased",
+        OperationKind::CherryPick => "the commit the cherry-pick started from",
+        OperationKind::Revert => "the commit the revert started from",
+        OperationKind::Am => "the branch the patch series started on",
+    };
+    format!(
+        "Every resolution made so far is discarded and the working tree returns to {origin}. \
+         Staged and unstaged edits made while resolving are lost."
+    )
+}
+
+/// Small bordered action inside a conflict row.
+fn conflict_action(theme: &Theme, id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    let t = theme.repoglance;
+    div()
+        .id(gpui::SharedString::from(id))
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(crate::ui::HIT_TARGET_MIN))
+        .px(px(10.0))
+        .rounded(px(OVERLAY_ROW_RADIUS))
+        .border_1()
+        .border_color(t.line)
+        .bg(t.tile)
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .font_weight(W_MEDIUM)
+        .text_color(t.text2)
+        .hover(move |s| s.bg(t.hover))
+        .child(label)
+}
+
 /// The commit an Undo would reset, given the row's state and this session's
 /// last commit.
 ///
@@ -8829,6 +9469,7 @@ mod tests {
     use super::*;
     use crate::model::{ChangedFile, FileChangeStatus};
     use crate::root::RootView;
+    use vantage_core::state::OperationKind;
     fn temp_state_dir(name: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -8871,6 +9512,7 @@ mod tests {
             behind_count: 0,
             has_upstream: true,
             is_detached: false,
+            operation: None,
             last_activity_label: "just now".to_string(),
             last_activity_minutes: 0,
             uncommitted_files: files,
@@ -10808,6 +11450,372 @@ mod tests {
         });
         draw(window);
         assert!(focused(window, &card));
+    }
+
+    // ---- merge conflict resolution --------------------------------------
+
+    /// A repository with an in-progress operation and `conflicts` unmerged
+    /// files, ready to render the workbench banner.
+    fn operation_repo(id: &str, operation: OperationKind, conflicts: usize) -> Repository {
+        let mut repo = repo_named(id, "alpha");
+        repo.operation = Some(operation);
+        repo.uncommitted_files = (0..conflicts)
+            .map(|index| ChangedFile {
+                status: FileChangeStatus::Conflicted,
+                ..file(&format!("conflict-{index}.txt"), false)
+            })
+            .collect();
+        repo
+    }
+
+    fn show_workbench(window: &mut VisualTestContext, app: &gpui::Entity<VantageApp>) {
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = app.repos.first().map(|repo| repo.id.clone());
+                app.active_section = NavSection::Changes;
+                cx.notify();
+            });
+        });
+        draw(window);
+    }
+
+    fn conflict_dialog_with(entries: Vec<ConflictEntry>) -> ConflictDialog {
+        ConflictDialog {
+            repo_id: "repo-1".to_string(),
+            entries,
+            loading: false,
+            error: None,
+            request: LoadRequest {
+                generation: 1,
+                repo_id: "repo-1".to_string(),
+                kind: LoadKind::Conflicts,
+            },
+        }
+    }
+
+    #[gpui::test]
+    fn operation_banner_renders_only_while_an_operation_is_in_progress(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        show_workbench(window, &app);
+        assert!(
+            window.debug_bounds("operation-banner").is_none(),
+            "a repository at rest has no operation banner"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos[0] = operation_repo("repo-1", OperationKind::Merge, 1);
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        assert!(
+            window.debug_bounds("operation-banner").is_some(),
+            "an in-progress merge shows the banner"
+        );
+        assert!(
+            window.debug_bounds("operation-banner-resolve").is_some(),
+            "with conflicts, the banner offers the conflict list"
+        );
+        assert!(window.debug_bounds("operation-banner-continue").is_some());
+        assert!(window.debug_bounds("operation-banner-abort").is_some());
+    }
+
+    #[gpui::test]
+    fn continue_is_inert_while_conflicts_remain_and_confirms_when_clear(cx: &mut TestAppContext) {
+        let (app, window) =
+            open_test_window(cx, vec![operation_repo("repo-1", OperationKind::Merge, 1)]);
+        show_workbench(window, &app);
+
+        let button = window
+            .debug_bounds("operation-banner-continue")
+            .expect("the banner draws Continue");
+        window.simulate_click(button.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).confirm.is_none()),
+            "Continue must not offer to run while conflicts remain"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos[0].uncommitted_files.clear();
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        let button = window
+            .debug_bounds("operation-banner-continue")
+            .expect("the banner still draws Continue");
+        window.simulate_click(button.center(), Modifiers::none());
+        draw(window);
+        let action = window.update(|_window, cx| {
+            app.read(cx)
+                .confirm
+                .as_ref()
+                .map(|prompt| prompt.action.clone())
+        });
+        assert!(
+            matches!(action, Some(ConfirmAction::ContinueOperation { .. })),
+            "with every conflict resolved Continue asks before running: {action:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn abort_asks_before_discarding_the_operation(cx: &mut TestAppContext) {
+        let (app, window) =
+            open_test_window(cx, vec![operation_repo("repo-1", OperationKind::Rebase, 0)]);
+        show_workbench(window, &app);
+
+        let button = window
+            .debug_bounds("operation-banner-abort")
+            .expect("the banner draws Abort");
+        window.simulate_click(button.center(), Modifiers::none());
+        draw(window);
+
+        let prompt = window.update(|_window, cx| app.read(cx).confirm.clone());
+        let prompt = prompt.expect("Abort asks for confirmation");
+        assert!(matches!(
+            prompt.action,
+            ConfirmAction::AbortOperation { .. }
+        ));
+        assert!(
+            prompt.body.contains("branch that was being rebased"),
+            "a rebase abort explains that the original branch comes back: {}",
+            prompt.body
+        );
+    }
+
+    #[gpui::test]
+    fn conflict_dialog_rows_confirm_the_chosen_side(cx: &mut TestAppContext) {
+        let (app, window) =
+            open_test_window(cx, vec![operation_repo("repo-1", OperationKind::Rebase, 0)]);
+        show_workbench(window, &app);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.conflict_dialog = Some(conflict_dialog_with(vec![
+                    ConflictEntry {
+                        path: "both.txt".to_string(),
+                        has_base: true,
+                        has_ours: true,
+                        has_theirs: true,
+                    },
+                    ConflictEntry {
+                        path: "gone.txt".to_string(),
+                        has_base: true,
+                        has_ours: true,
+                        has_theirs: false,
+                    },
+                ]));
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        assert!(window.debug_bounds("conflict-row-both.txt").is_some());
+        assert!(window.debug_bounds("conflict-row-gone.txt").is_some());
+
+        let ours = window
+            .debug_bounds("conflict-ours-both.txt")
+            .expect("the row has an Ours action");
+        window.simulate_click(ours.center(), Modifiers::none());
+        draw(window);
+        let prompt = window
+            .update(|_window, cx| app.read(cx).confirm.clone())
+            .expect("Ours asks for confirmation");
+        assert!(matches!(
+            prompt.action,
+            ConfirmAction::ResolveConflict {
+                side: ConflictSide::Ours,
+                ..
+            }
+        ));
+        assert!(
+            prompt.body.contains("rebase"),
+            "a rebase resolution explains the inverted side names: {}",
+            prompt.body
+        );
+
+        // Escape closes only the confirm: the conflict dialog stays open.
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(window.update(|_window, cx| app.read(cx).confirm.is_none()));
+        assert!(window.update(|_window, cx| app.read(cx).conflict_dialog.is_some()));
+
+        let theirs = window
+            .debug_bounds("conflict-theirs-gone.txt")
+            .expect("the deletion row has a Theirs action");
+        window.simulate_click(theirs.center(), Modifiers::none());
+        draw(window);
+        let prompt = window
+            .update(|_window, cx| app.read(cx).confirm.clone())
+            .expect("Theirs asks for confirmation");
+        assert!(matches!(
+            prompt.action,
+            ConfirmAction::ResolveConflict {
+                side: ConflictSide::Theirs,
+                ..
+            }
+        ));
+        assert!(
+            prompt.body.contains("deleted") && prompt.body.contains("removed"),
+            "taking the deleting side says the file is removed: {}",
+            prompt.body
+        );
+
+        // Escape closes the confirm first, then the dialog itself.
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(window.update(|_window, cx| app.read(cx).confirm.is_none()));
+        assert!(window.update(|_window, cx| app.read(cx).conflict_dialog.is_some()));
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).conflict_dialog.is_none()),
+            "the second Escape closes the conflict dialog"
+        );
+    }
+
+    #[test]
+    fn a_resolved_conflict_leaves_the_other_rows() {
+        let mut dialog = conflict_dialog_with(vec![
+            ConflictEntry {
+                path: "a.txt".to_string(),
+                has_base: true,
+                has_ours: true,
+                has_theirs: true,
+            },
+            ConflictEntry {
+                path: "b.txt".to_string(),
+                has_base: true,
+                has_ours: true,
+                has_theirs: true,
+            },
+        ]);
+
+        assert!(apply_resolved_conflict(
+            Some(&mut dialog),
+            "repo-1",
+            "a.txt"
+        ));
+        assert_eq!(dialog.entries.len(), 1);
+        assert_eq!(dialog.entries[0].path, "b.txt");
+        assert!(
+            !apply_resolved_conflict(Some(&mut dialog), "repo-1", "missing.txt"),
+            "an unknown path changes nothing"
+        );
+        assert!(
+            !apply_resolved_conflict(Some(&mut dialog), "repo-2", "b.txt"),
+            "a result for another repository's dialog is discarded"
+        );
+    }
+
+    #[test]
+    fn a_stale_conflict_load_never_reopens_the_dialog() {
+        let request = LoadRequest {
+            generation: 1,
+            repo_id: "repo-1".to_string(),
+            kind: LoadKind::Conflicts,
+        };
+        let mut dialog = conflict_dialog_with(Vec::new());
+        dialog.request = request.clone();
+        dialog.loading = true;
+
+        assert!(
+            !apply_conflict_result(None, &request, Ok(Vec::new())),
+            "a closed dialog ignores the load it started"
+        );
+
+        let newer = LoadRequest {
+            generation: 2,
+            ..request.clone()
+        };
+        assert!(!apply_conflict_result(
+            Some(&mut dialog),
+            &newer,
+            Ok(Vec::new())
+        ));
+        assert!(
+            dialog.loading,
+            "an older result leaves the newer load waiting"
+        );
+
+        assert!(apply_conflict_result(
+            Some(&mut dialog),
+            &request,
+            Ok(vec![ConflictEntry {
+                path: "f.txt".to_string(),
+                has_base: true,
+                has_ours: true,
+                has_theirs: true,
+            }])
+        ));
+        assert!(!dialog.loading);
+        assert_eq!(dialog.entries.len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_commit_during_a_merge_keeps_the_selection_until_git_accepts(cx: &mut TestAppContext) {
+        let backend = Backend::with_state_path(temp_state_dir("merge_commit")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                let mut repo = operation_repo("repo-1", OperationKind::Merge, 0);
+                // The merge is fully resolved but not committed: one staged file.
+                repo.uncommitted_files = vec![file("resolved.txt", true)];
+                app.repos = vec![repo];
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.selection.insert(
+                    "repo-1".to_string(),
+                    std::collections::HashMap::from([("resolved.txt".to_string(), true)]),
+                );
+                app.composers.switch_to("repo-1");
+                app.composers
+                    .active_mut()
+                    .message
+                    .set("resolved merge".to_string());
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.commit_selected(cx));
+            assert!(
+                app.read(cx).busy_repos.contains_key("repo-1"),
+                "the commit is in flight"
+            );
+        });
+        // Nothing is spent while git has not answered.
+        assert!(window.update(|_window, cx| app.read(cx).selection.contains_key("repo-1")));
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).composer().message.value.clone()),
+            "resolved merge"
+        );
+
+        window.run_until_parked();
+        draw(window);
+        // The backend has no such repository, so the commit fails. A failure
+        // keeps the ticks and the draft for a retry.
+        assert!(
+            window.update(|_window, cx| app.read(cx).selection.contains_key("repo-1")),
+            "a failed commit must not clear the selection"
+        );
+        assert_eq!(
+            window.update(|_window, cx| app
+                .read(cx)
+                .composers
+                .drafts
+                .get("repo-1")
+                .map(|composer| composer.message.value.clone())),
+            Some("resolved merge".to_string()),
+            "a failed commit keeps the draft"
+        );
     }
 
     #[gpui::test]
