@@ -27,6 +27,9 @@ use crate::theme::{
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use crate::views::diff_search::{diff_scroll_offset, find_diff_matches, next_match_index};
 use vantage_core::git::refs::{RebaseOutcome, SquashMergePlan, TagInfo};
+use vantage_core::git::worktrees::{
+    remote_short_name, suggested_worktree_path, WorktreeBranchSource,
+};
 use vantage_core::persist::StateBackup;
 use vantage_core::state::OperationKind;
 
@@ -64,6 +67,7 @@ pub enum RepoOp {
     ForcePush,
     /// Continue/abort of an in-progress merge, rebase, cherry-pick or revert.
     Operation,
+    Worktree,
 }
 
 impl RepoOp {
@@ -91,6 +95,35 @@ impl RepoOp {
             Self::Commit => "Committing…",
             Self::Undo => "Undoing…",
             Self::Checkout => "Checking out…",
+            Self::Worktree => "Updating worktrees…",
+        }
+    }
+}
+
+/// Where the branch of a new worktree comes from, as chosen in the dialog.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorktreeSourceMode {
+    New,
+    Local,
+    Remote,
+}
+
+impl WorktreeSourceMode {
+    pub const ALL: [Self; 3] = [Self::New, Self::Local, Self::Remote];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "New branch",
+            Self::Local => "Local branch",
+            Self::Remote => "Remote branch",
+        }
+    }
+
+    fn branch_placeholder(self) -> &'static str {
+        match self {
+            Self::New => "feature/my-change",
+            Self::Local => "main",
+            Self::Remote => "origin/feature",
         }
     }
 }
@@ -152,6 +185,8 @@ const TOAST_EDGE_MARGIN: f32 = 20.0;
 /// Characters and lines shown in the compact toast before "Details" appears.
 const TOAST_PREVIEW_CHARS: usize = 240;
 const TOAST_PREVIEW_LINES: usize = 3;
+/// Above this many worktrees the Branches tab shows a filter field.
+const WORKTREE_FILTER_THRESHOLD: usize = 6;
 
 /// What a toast is reporting. Errors stay longer, carry a copy action, and can
 /// open a scrollable details dialog when Git's output is long.
@@ -941,6 +976,12 @@ pub enum FieldId {
     TagName,
     /// The tag dialog's message field (create; empty means lightweight).
     TagMessage,
+    /// Branch to check out in a new worktree.
+    WorktreeBranch,
+    /// Target folder of a new worktree.
+    WorktreePath,
+    /// Search inside the Worktrees section of the Branches tab.
+    WorktreeFilter,
 }
 
 impl FieldId {
@@ -959,6 +1000,8 @@ impl FieldId {
                 | Self::NewRepoParent
                 | Self::TagName
                 | Self::TagMessage
+                | Self::WorktreeBranch
+                | Self::WorktreePath
         )
     }
 }
@@ -1099,6 +1142,16 @@ pub struct VantageApp {
     pub branch_prompt: Option<BranchPrompt>,
     /// A tag action waiting for its name/message or confirmation.
     pub tag_prompt: Option<TagPrompt>,
+    /// A worktree-create dialog waiting for its branch source and folder.
+    pub worktree_prompt: Option<WorktreePrompt>,
+    pub worktree_source: WorktreeSourceMode,
+    pub worktree_branch: FieldState,
+    worktree_branch_focus: FocusHandle,
+    pub worktree_path: FieldState,
+    worktree_path_focus: FocusHandle,
+    /// Search inside the Worktrees section, when the list is long enough.
+    pub worktree_filter: FieldState,
+    worktree_filter_focus: FocusHandle,
     /// A destructive action waiting for its confirm.
     pub confirm: Option<ConfirmPrompt>,
     /// Stash list dialog: repository and its entries.
@@ -1345,6 +1398,14 @@ impl VantageApp {
             commit_body_focus: cx.focus_handle(),
             branch_prompt: None,
             tag_prompt: None,
+            worktree_prompt: None,
+            worktree_source: WorktreeSourceMode::New,
+            worktree_branch: FieldState::new(),
+            worktree_branch_focus: cx.focus_handle(),
+            worktree_path: FieldState::new(),
+            worktree_path_focus: cx.focus_handle(),
+            worktree_filter: FieldState::new(),
+            worktree_filter_focus: cx.focus_handle(),
             confirm: None,
             stash_modal: None,
             conflict_dialog: None,
@@ -1882,6 +1943,7 @@ impl VantageApp {
             repo.branches = details.branches.clone();
             repo.recent_commits = details.recent_commits.clone();
             repo.tags = details.tags.clone();
+            repo.worktrees = details.worktrees.clone();
             repo.local_only_commits = details.local_only_commits.clone();
         }
     }
@@ -1894,6 +1956,7 @@ impl VantageApp {
             repo.branches.clear();
             repo.recent_commits.clear();
             repo.tags.clear();
+            repo.worktrees.clear();
         }
     }
 
@@ -4236,6 +4299,31 @@ impl VantageApp {
                     move |backend, id| backend.undo_commit(id),
                 );
             }
+            ConfirmAction::RemoveWorktree {
+                repo_id,
+                path,
+                force,
+            } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                self.run_worktree_remove(&repo, path, force, cx);
+            }
+            ConfirmAction::PruneWorktrees { repo_id } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Worktree,
+                    RepoOpReport::new(
+                        "Pruned missing worktrees".to_string(),
+                        "Could not prune the worktrees".to_string(),
+                    ),
+                    move |backend, id| backend.prune_worktrees(id).map(|_| ()),
+                );
+            }
             ConfirmAction::ForgetRepository { repo_id } => {
                 let Some(backend) = self.backend.clone() else {
                     return;
@@ -5910,6 +5998,301 @@ impl VantageApp {
         );
     }
 
+    // ---- worktrees -------------------------------------------------------
+
+    /// Open the create dialog for `repo_id`, starting on a new branch.
+    pub fn open_worktree_dialog(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.worktree_source = WorktreeSourceMode::New;
+        self.worktree_branch.clear();
+        self.worktree_path.clear();
+        self.worktree_prompt = Some(WorktreePrompt {
+            repo_id: repo_id.to_string(),
+        });
+        cx.notify();
+    }
+
+    /// Switch which kind of branch the dialog creates/checks out.
+    pub fn set_worktree_source(&mut self, mode: WorktreeSourceMode, cx: &mut Context<Self>) {
+        self.worktree_source = mode;
+        self.worktree_branch.clear();
+        self.worktree_path.clear();
+        cx.notify();
+    }
+
+    pub fn cancel_worktree_prompt(&mut self, cx: &mut Context<Self>) {
+        self.worktree_prompt = None;
+        self.worktree_branch.clear();
+        self.worktree_path.clear();
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    /// The folder the dialog will use when its path field is left empty.
+    pub fn worktree_suggestion(&self, repo: &Repository) -> Option<PathBuf> {
+        let branch = self.worktree_branch.value.trim();
+        if branch.is_empty() {
+            return None;
+        }
+        let branch = if self.worktree_source == WorktreeSourceMode::Remote {
+            remote_short_name(branch)
+        } else {
+            branch.to_string()
+        };
+        Some(suggested_worktree_path(
+            &expand_home(&repo.local_path),
+            &branch,
+        ))
+    }
+
+    /// Create the worktree described by the dialog.
+    pub fn submit_worktree_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.worktree_prompt.clone() else {
+            return;
+        };
+        let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned()
+        else {
+            self.worktree_prompt = None;
+            self.show_toast(
+                "The repository for this worktree is no longer in the workspace. Nothing was changed.",
+                cx,
+            );
+            return;
+        };
+
+        let source = match worktree_branch_source(
+            self.worktree_source,
+            &self.worktree_branch.value,
+            &repo.branches,
+        ) {
+            Ok(source) => source,
+            Err(message) => {
+                self.show_toast(message, cx);
+                return;
+            }
+        };
+        let branch = source.branch_name();
+        let typed_path = self.worktree_path.value.trim().to_string();
+        let path = if typed_path.is_empty() {
+            suggested_worktree_path(&expand_home(&repo.local_path), &branch)
+                .to_string_lossy()
+                .to_string()
+        } else {
+            expand_home(&typed_path).to_string_lossy().to_string()
+        };
+
+        self.worktree_prompt = None;
+        self.worktree_branch.clear();
+        self.worktree_path.clear();
+        self.restore_focus = true;
+
+        let shown = path.clone();
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::Worktree,
+            RepoOpReport::new(
+                format!("Created the worktree {branch} at {shown}"),
+                "Could not create the worktree".to_string(),
+            ),
+            move |backend, id| backend.create_worktree(id, &path, &source).map(|_| ()),
+        );
+    }
+
+    /// Ask before removing a worktree. A dirty checkout gets a second, forced
+    /// confirmation instead of being deleted silently.
+    pub fn ask_remove_worktree(&mut self, repo_id: &str, path: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        self.confirm = Some(ConfirmPrompt {
+            title: format!(
+                "Remove the worktree at {}?",
+                crate::path::contract(std::path::Path::new(path))
+            ),
+            body:
+                "The folder is deleted, but the branch it checked out stays in the repository. \
+                   If it has uncommitted changes you will be asked again before anything is forced."
+                    .to_string(),
+            label: "Remove",
+            action: ConfirmAction::RemoveWorktree {
+                repo_id: repo.id,
+                path: path.to_string(),
+                force: false,
+            },
+        });
+        cx.notify();
+    }
+
+    /// Remove one worktree, offering the force confirmation when git (or the
+    /// engine's pre-check) refuses because the checkout is dirty.
+    fn run_worktree_remove(
+        &mut self,
+        repo: &Repository,
+        path: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self
+            .busy_repos
+            .insert(repo.id.clone(), RepoOp::Worktree)
+            .is_some()
+        {
+            return;
+        }
+        cx.notify();
+
+        let id = repo.id.clone();
+        let remove_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let task_id = id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.remove_worktree(&task_id, &remove_path, force) })
+                .await;
+            this.update(cx, |app, cx| {
+                app.busy_repos.remove(&id);
+                match result {
+                    Ok(()) => {
+                        app.invalidate_details(&id);
+                        // A workspace row pointing at the deleted folder would
+                        // only fail every later scan; drop it with the worktree.
+                        if let Some(registered) =
+                            app.registered_repo_at(&path).map(|repo| repo.id.clone())
+                        {
+                            if let Some(backend) = app.backend.clone() {
+                                let _ = backend.forget(&registered);
+                            }
+                            app.repos.retain(|repo| repo.id != registered);
+                            app.composers.forget(&registered);
+                            if app.selected_repo_id.as_deref() == Some(registered.as_str()) {
+                                app.selected_repo_id = None;
+                                app.settings.right_panel_open = false;
+                            }
+                            app.persist(cx);
+                        }
+                        app.show_toast(
+                            format!(
+                                "Removed the worktree at {}",
+                                crate::path::contract(std::path::Path::new(&path))
+                            ),
+                            cx,
+                        );
+                        app.start_scan(cx);
+                    }
+                    Err(error) => {
+                        match (!force)
+                            .then(|| force_remove_worktree_prompt(&error, &id, &path))
+                            .flatten()
+                        {
+                            Some(prompt) => app.confirm = Some(prompt),
+                            None => app.show_error_toast(
+                                format!("Could not remove the worktree: {error}"),
+                                cx,
+                            ),
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The workspace row already pointing at `path`, if any.
+    pub(crate) fn registered_repo_at(&self, path: &str) -> Option<&Repository> {
+        let target = expand_home(path);
+        self.repos
+            .iter()
+            .find(|repo| expand_home(&repo.local_path) == target)
+    }
+
+    /// Bring a worktree into Vantage: switch to its row when it is already in
+    /// the workspace, otherwise register its folder first.
+    pub fn open_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.registered_repo_at(path).cloned() {
+            self.select_repo(repo.id, cx);
+            self.active_section = NavSection::Changes;
+            self.inspector_tab = InspectorTab::Branches;
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        // The new row joins the group the worktree was opened from, so it is
+        // where the user expects it instead of in Ungrouped.
+        let group = self
+            .selected_repo()
+            .map(|repo| repo.workspace.clone())
+            .unwrap_or_else(|| "Ungrouped".to_string());
+        let add_path = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let path_for_add = add_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.add_repo(&path_for_add) })
+                .await;
+            this.update(cx, |app, cx| {
+                match result {
+                    Ok(mut repository) => {
+                        let group = app.ensure_group(&group);
+                        repository.workspace = group.clone();
+                        app.assignments.insert(repository.id.clone(), group);
+                        app.repos.push(repository.clone());
+                        app.persist(cx);
+                        app.select_repo(repository.id.clone(), cx);
+                        app.active_section = NavSection::Changes;
+                        app.inspector_tab = InspectorTab::Branches;
+                        app.show_toast(format!("Opened {}", repository.name), cx);
+                        app.start_scan(cx);
+                    }
+                    Err(error) => {
+                        app.show_error_toast(format!("Could not open the worktree: {error}"), cx)
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Re-read the selected repository's details, including its worktree list.
+    /// External `git worktree` runs do not move HEAD, so the cached details
+    /// would otherwise keep showing the old list.
+    pub fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.selected_repo().cloned() else {
+            return;
+        };
+        self.invalidate_details(&repo.id);
+        self.ensure_details_for(&repo, cx);
+        cx.notify();
+    }
+
+    /// Ask before dropping stale worktree metadata.
+    pub fn ask_prune_worktrees(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        self.confirm = Some(ConfirmPrompt {
+            title: "Prune missing worktrees?".to_string(),
+            body: "Entries whose folders no longer exist are dropped from this repository's \
+                   worktree list. Nothing on disk is deleted."
+                .to_string(),
+            label: "Prune",
+            action: ConfirmAction::PruneWorktrees { repo_id: repo.id },
+        });
+        cx.notify();
+    }
+
     /// The stash list, with restore and drop per entry.
     fn render_stash_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
@@ -6923,8 +7306,6 @@ impl VantageApp {
             .into_any_element()
     }
 
-    /// Small dialog for a tag action: a name and optional message, or a
-    /// delete/force-delete confirmation.
     fn render_tag_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
         let t = theme.repoglance;
@@ -7057,6 +7438,171 @@ impl VantageApp {
                                     ),
                             )
                             .child(confirm),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_worktree_modal(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let Some(prompt) = self.worktree_prompt.clone() else {
+            return div().into_any_element();
+        };
+        if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.worktree_branch_focus);
+        }
+
+        let repo = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned();
+        let repo_label = repo
+            .as_ref()
+            .map(|repo| repo.name.clone())
+            .unwrap_or_else(|| prompt.repo_id.clone());
+        let mode = self.worktree_source;
+
+        let mut body = overlay_content();
+        body = body.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(W_MEDIUM)
+                .text_color(t.muted)
+                .child(format!("Repository: {repo_label}")),
+        );
+
+        let choices =
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .children(WorktreeSourceMode::ALL.map(|choice| {
+                    crate::ui::choice_button(
+                        &theme,
+                        choice.label(),
+                        choice == mode,
+                        format!("worktree-source-{}", choice.label()),
+                    )
+                    .debug_selector(move || format!("worktree-source-{}", choice.label()))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.set_worktree_source(choice, cx);
+                    }))
+                }));
+        body = body
+            .child(crate::ui::field_label(&theme, "Branch source"))
+            .child(choices);
+
+        let branch_label = match mode {
+            WorktreeSourceMode::New => "New branch name",
+            WorktreeSourceMode::Local => "Existing local branch",
+            WorktreeSourceMode::Remote => "Remote-tracking branch",
+        };
+        body = body
+            .child(crate::ui::field_label(&theme, branch_label))
+            .child(self.text_field(
+                FieldId::WorktreeBranch,
+                mode.branch_placeholder(),
+                crate::ui::FieldVariant::Form,
+                window,
+                cx,
+            ));
+
+        // Quick picks for the branches the row already knows about.
+        if mode == WorktreeSourceMode::Local {
+            if let Some(repo) = &repo {
+                if !repo.branches.is_empty() {
+                    let picks = div().flex().flex_wrap().gap(px(6.0)).children(
+                        repo.branches.iter().take(12).map(|branch| {
+                            let name = branch.name.clone();
+                            let selected = self.worktree_branch.value == name;
+                            let pick = name.clone();
+                            crate::ui::choice_button(
+                                &theme,
+                                name.clone(),
+                                selected,
+                                format!("worktree-branch-pick-{name}"),
+                            )
+                            .debug_selector(move || format!("worktree-branch-pick-{name}"))
+                            .on_click(cx.listener(
+                                move |this, _e, _w, cx| {
+                                    this.worktree_branch.set(pick.clone());
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    );
+                    body = body.child(picks);
+                }
+            }
+        }
+
+        body = body
+            .child(crate::ui::field_label(&theme, "Worktree folder"))
+            .child(self.text_field(
+                FieldId::WorktreePath,
+                "Leave empty for the suggested folder",
+                crate::ui::FieldVariant::Form,
+                window,
+                cx,
+            ));
+
+        if let Some(repo) = &repo {
+            if let Some(suggestion) = self.worktree_suggestion(repo) {
+                body = body.child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(t.muted)
+                        .child(format!("Suggested: {}", crate::path::contract(&suggestion))),
+                );
+            }
+        }
+        body = body.child(crate::ui::keyboard_hint(
+            &theme,
+            "Enter confirms · Esc cancels",
+        ));
+
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.cancel_worktree_prompt(cx)),
+            )
+            .child(
+                overlay_card(&theme, 460.0)
+                    .debug_selector(|| "worktree-modal".to_string())
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "New worktree"))
+                    .child(body)
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("worktree-modal-cancel")
+                                    .debug_selector(|| "worktree-modal-cancel".to_string())
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.cancel_worktree_prompt(cx)
+                                    })),
+                            )
+                            .child(
+                                crate::ui::primary_button(&theme, "Create worktree", None)
+                                    .id("worktree-modal-confirm")
+                                    .debug_selector(|| "worktree-modal-confirm".to_string())
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.submit_worktree_prompt(cx)
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
@@ -7204,6 +7750,7 @@ impl VantageApp {
                                 | RepoOp::Stash
                                 | RepoOp::Undo
                                 | RepoOp::Tag
+                                | RepoOp::Worktree
                         ) {
                             app.invalidate_details(&id);
                         }
@@ -7987,6 +8534,7 @@ impl VantageApp {
             || self.confirm.is_some()
             || self.branch_prompt.is_some()
             || self.tag_prompt.is_some()
+            || self.worktree_prompt.is_some()
     }
 
     /// The repository tiles are on screen and can take list navigation.
@@ -8037,6 +8585,9 @@ impl VantageApp {
             FieldId::ChangesFilter,
             FieldId::TagName,
             FieldId::TagMessage,
+            FieldId::WorktreeBranch,
+            FieldId::WorktreePath,
+            FieldId::WorktreeFilter,
         ] {
             if handle == &self.field_focus(id) {
                 return Some(FocusTarget::Field(id));
@@ -8052,6 +8603,17 @@ impl VantageApp {
             FocusTarget::Field(id) => self.field_focus(id),
             FocusTarget::SummaryPill(filter) => self.summary_filter_focus(filter),
         }
+    }
+
+    /// The Worktrees section shows its filter only once the list is long
+    /// enough that scanning it is the slow part.
+    pub(crate) fn worktree_filter_visible(&self) -> bool {
+        self.workbench_open()
+            && !self.workbench_prs_tab
+            && self.inspector_tab == InspectorTab::Branches
+            && self
+                .selected_repo()
+                .is_some_and(|repo| repo.worktrees.len() > WORKTREE_FILTER_THRESHOLD)
     }
 
     /// Whether a target is part of the tree this frame can render.
@@ -8082,6 +8644,8 @@ impl VantageApp {
                     self.tag_prompt.as_ref().map(|prompt| &prompt.kind),
                     Some(TagPromptKind::Create { .. })
                 ),
+                FieldId::WorktreeBranch | FieldId::WorktreePath => self.worktree_prompt.is_some(),
+                FieldId::WorktreeFilter => self.worktree_filter_visible(),
             },
         }
     }
@@ -8221,6 +8785,8 @@ impl VantageApp {
             self.cancel_tag_prompt(cx);
         } else if self.branch_prompt.is_some() {
             self.cancel_branch_prompt(cx);
+        } else if self.worktree_prompt.is_some() {
+            self.cancel_worktree_prompt(cx);
         } else if self.confirm.is_some() {
             self.cancel_confirm(cx);
         } else if self.conflict_dialog.is_some() {
@@ -8278,6 +8844,9 @@ impl VantageApp {
             FieldId::ChangesFilter => &mut self.changes_filter,
             FieldId::TagName => &mut self.tag_name_field,
             FieldId::TagMessage => &mut self.tag_message_field,
+            FieldId::WorktreeBranch => &mut self.worktree_branch,
+            FieldId::WorktreePath => &mut self.worktree_path,
+            FieldId::WorktreeFilter => &mut self.worktree_filter,
         }
     }
 
@@ -8300,6 +8869,9 @@ impl VantageApp {
             FieldId::ChangesFilter => &self.changes_filter,
             FieldId::TagName => &self.tag_name_field,
             FieldId::TagMessage => &self.tag_message_field,
+            FieldId::WorktreeBranch => &self.worktree_branch,
+            FieldId::WorktreePath => &self.worktree_path,
+            FieldId::WorktreeFilter => &self.worktree_filter,
         }
     }
 
@@ -8322,6 +8894,9 @@ impl VantageApp {
             FieldId::ChangesFilter => self.changes_filter_focus.clone(),
             FieldId::TagName => self.tag_name_focus.clone(),
             FieldId::TagMessage => self.tag_message_focus.clone(),
+            FieldId::WorktreeBranch => self.worktree_branch_focus.clone(),
+            FieldId::WorktreePath => self.worktree_path_focus.clone(),
+            FieldId::WorktreeFilter => self.worktree_filter_focus.clone(),
         }
     }
 
@@ -8409,6 +8984,15 @@ impl VantageApp {
             cx.notify();
             return;
         }
+        if id == FieldId::WorktreeFilter {
+            self.worktree_filter.clear();
+            cx.notify();
+            return;
+        }
+        if matches!(id, FieldId::WorktreeBranch | FieldId::WorktreePath) {
+            self.cancel_worktree_prompt(cx);
+            return;
+        }
         if id == FieldId::BranchName {
             self.branch_prompt = None;
             self.branch_field.clear();
@@ -8465,9 +9049,13 @@ impl VantageApp {
             FieldId::NewRepoName => self.submit_new_repo(cx),
             FieldId::NewRepoParent => self.submit_new_repo(cx),
             FieldId::TagName | FieldId::TagMessage => self.submit_tag_prompt(cx),
+            FieldId::WorktreeBranch | FieldId::WorktreePath => self.submit_worktree_prompt(cx),
             // The search fields have no submit action of their own; Enter is
             // handled by the field wrapper (diff search) or ignored.
-            FieldId::RepoSearch | FieldId::DiffSearch | FieldId::ChangesFilter => {}
+            FieldId::RepoSearch
+            | FieldId::DiffSearch
+            | FieldId::ChangesFilter
+            | FieldId::WorktreeFilter => {}
         }
     }
 
@@ -8739,6 +9327,10 @@ impl Render for VantageApp {
         }
         if self.tag_prompt.is_some() {
             let modal = self.render_tag_modal(window, cx);
+            root = root.child(deferred(modal));
+        }
+        if self.worktree_prompt.is_some() {
+            let modal = self.render_worktree_modal(window, cx);
             root = root.child(deferred(modal));
         }
         if self.is_add_modal_open {
@@ -9041,6 +9633,16 @@ pub enum ConfirmAction {
     AbortOperation {
         repo_id: String,
     },
+    /// Remove a worktree folder. `force` discards uncommitted files.
+    RemoveWorktree {
+        repo_id: String,
+        path: String,
+        force: bool,
+    },
+    /// Drop metadata for worktrees whose folders are gone.
+    PruneWorktrees {
+        repo_id: String,
+    },
 }
 
 /// A commit opened in the detail view: its files, and which one is on screen.
@@ -9250,6 +9852,92 @@ fn validate_tag_prompt(kind: &TagPromptKind, tags: &[TagInfo], name: &str) -> Re
             }
         }
     }
+}
+
+/// The worktree-create dialog, fixed to the repository it was opened from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreePrompt {
+    pub repo_id: String,
+}
+
+/// Validate the dialog's branch field and turn it into an engine request.
+///
+/// This only catches what can be checked from the loaded row; git still has the
+/// final say when the worktree is created (a branch checked out elsewhere, a
+/// remote ref that moved, …).
+fn worktree_branch_source(
+    mode: WorktreeSourceMode,
+    branch: &str,
+    local_branches: &[crate::model::BranchInfo],
+) -> Result<WorktreeBranchSource, String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err("Type a branch name first.".to_string());
+    }
+    match mode {
+        WorktreeSourceMode::New => {
+            vantage_core::state::validate_branch_name(branch)?;
+            Ok(WorktreeBranchSource::NewBranch {
+                name: branch.to_string(),
+                start_point: None,
+            })
+        }
+        WorktreeSourceMode::Local => {
+            if !local_branches.iter().any(|known| known.name == branch) {
+                return Err(format!(
+                    "No local branch named '{branch}'. Pick one from the Branches tab, or use New branch."
+                ));
+            }
+            Ok(WorktreeBranchSource::ExistingBranch {
+                name: branch.to_string(),
+            })
+        }
+        WorktreeSourceMode::Remote => {
+            if !branch.contains('/') {
+                return Err(
+                    "Type the remote-tracking branch as git names it, e.g. origin/feature."
+                        .to_string(),
+                );
+            }
+            Ok(WorktreeBranchSource::RemoteBranch {
+                remote_ref: branch.to_string(),
+                local_name: None,
+            })
+        }
+    }
+}
+
+/// Whether a backend failure is the engine's typed "worktree is dirty"
+/// refusal, which the UI answers with a force confirmation.
+fn is_dirty_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<vantage_core::AppError>()
+        .is_some_and(|error| error.code == "Dirty")
+}
+
+/// The forced-removal confirmation for a dirty worktree, or `None` when the
+/// failure is something else (a locked checkout, a vanished folder, …).
+fn force_remove_worktree_prompt(
+    error: &anyhow::Error,
+    repo_id: &str,
+    path: &str,
+) -> Option<ConfirmPrompt> {
+    if !is_dirty_error(error) {
+        return None;
+    }
+    Some(ConfirmPrompt {
+        title: "Remove a worktree with uncommitted changes?".to_string(),
+        body: format!(
+            "{error}\n\nThe folder and every uncommitted file in it are deleted. \
+             This cannot be undone."
+        ),
+        label: "Force remove",
+        action: ConfirmAction::RemoveWorktree {
+            repo_id: repo_id.to_string(),
+            path: path.to_string(),
+            force: true,
+        },
+    })
 }
 
 /// A right-click menu, anchored at the pointer.
@@ -10179,6 +10867,7 @@ mod tests {
             branches: Vec::new(),
             recent_commits: Vec::new(),
             tags: Vec::new(),
+            worktrees: Vec::new(),
             local_only_commits: std::collections::HashSet::new(),
         }
     }
@@ -10272,6 +10961,7 @@ mod tests {
             branches: Vec::new(),
             recent_commits: Vec::new(),
             tags: Vec::new(),
+            worktrees: Vec::new(),
             local_only_commits: std::collections::HashSet::new(),
         }
     }
@@ -12561,6 +13251,209 @@ mod tests {
                 .map(|composer| composer.message.value.clone())),
             Some("resolved merge".to_string()),
             "a failed commit keeps the draft"
+        );
+    }
+
+    fn worktree(
+        index: usize,
+        path: &str,
+        main: bool,
+        missing: bool,
+    ) -> vantage_core::git::worktrees::WorktreeInfo {
+        vantage_core::git::worktrees::WorktreeInfo {
+            path: path.to_string(),
+            head: Some(format!("{index}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+            branch: if main {
+                Some("main".to_string())
+            } else {
+                Some(format!("feature-{index}"))
+            },
+            is_main: main,
+            is_bare: false,
+            is_detached: false,
+            is_locked: false,
+            lock_reason: None,
+            prunable: missing,
+            prunable_reason: missing
+                .then(|| "gitdir file points to non-existent location".to_string()),
+            missing,
+        }
+    }
+
+    #[gpui::test]
+    fn worktree_dialog_opens_on_the_branch_field(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| app.open_worktree_dialog("repo-1", cx));
+        });
+        draw(window);
+
+        assert!(window.update(|_window, cx| app.read(cx).worktree_prompt.is_some()));
+        let branch = window.update(|_window, cx| app.read(cx).field_focus(FieldId::WorktreeBranch));
+        assert!(
+            focused(window, &branch),
+            "the branch field takes focus when the dialog opens"
+        );
+        assert!(window.debug_bounds("worktree-modal").is_some());
+
+        // Switching the source clears what was typed for the previous mode.
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.worktree_branch.set("typed-for-new".to_string());
+                app.set_worktree_source(WorktreeSourceMode::Local, cx);
+            });
+        });
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).worktree_branch.value.clone()),
+            ""
+        );
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).worktree_source),
+            WorktreeSourceMode::Local
+        );
+    }
+
+    #[gpui::test]
+    fn branches_tab_lists_worktrees_and_warns_about_a_missing_folder(cx: &mut TestAppContext) {
+        let mut repo = list_repo("repo-1", "alpha", 0);
+        repo.worktrees = vec![
+            worktree(0, "/tmp/alpha", true, false),
+            worktree(1, "/tmp/alpha-feature", false, false),
+            worktree(2, "/tmp/alpha-gone", false, true),
+        ];
+        let (app, window) = open_test_window(cx, vec![repo]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Branches;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        assert!(window.debug_bounds("worktrees-section").is_some());
+        assert!(window.debug_bounds("worktree-row-0").is_some());
+        assert!(window.debug_bounds("worktree-row-1").is_some());
+        assert!(window.debug_bounds("worktree-row-2").is_some());
+        assert!(
+            window.debug_bounds("worktree-missing-2").is_some(),
+            "a checkout whose folder is gone must be called out"
+        );
+        assert!(
+            window.debug_bounds("worktree-remove-0").is_none(),
+            "the main worktree is never removable"
+        );
+        assert!(
+            window.debug_bounds("worktree-remove-1").is_some(),
+            "a linked worktree offers Remove"
+        );
+        assert!(
+            window.debug_bounds("worktree-remove-2").is_none(),
+            "a missing folder is pruned, not removed"
+        );
+        assert!(
+            window.debug_bounds("prune-worktrees").is_some(),
+            "a stale entry offers Prune"
+        );
+
+        // A short list shows no filter field.
+        assert!(!window.update(|_window, cx| app.read(cx).worktree_filter_visible()));
+        assert!(window.debug_bounds("worktree-filter").is_none());
+    }
+
+    #[gpui::test]
+    fn worktree_filter_narrows_a_long_list(cx: &mut TestAppContext) {
+        let mut repo = list_repo("repo-1", "alpha", 0);
+        repo.worktrees = (0..8)
+            .map(|index| worktree(index, &format!("/tmp/alpha-{index}"), index == 0, false))
+            .collect();
+        let (app, window) = open_test_window(cx, vec![repo]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                app.inspector_tab = InspectorTab::Branches;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        assert!(window.update(|_window, cx| app.read(cx).worktree_filter_visible()));
+        let filter = window
+            .debug_bounds("worktree-filter")
+            .expect("a long list shows the filter field");
+        window.simulate_click(filter.center(), Modifiers::none());
+        window.simulate_keystrokes("f e a t u r e - 3");
+        draw(window);
+
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).worktree_filter.value.clone()),
+            "feature-3",
+            "typing in the filter field reaches its state"
+        );
+        // The narrowing itself is covered by `filter_worktrees`'s unit test:
+        // this harness keeps debug bounds from earlier frames, so asserting
+        // that a row disappeared would not prove anything.
+    }
+
+    #[test]
+    fn worktree_branch_source_validates_each_mode() {
+        let local = vec![crate::model::BranchInfo {
+            name: "main".to_string(),
+            is_current: true,
+            is_default: true,
+            upstream: None,
+            ahead: None,
+            behind: None,
+            last_commit_time: String::new(),
+        }];
+
+        assert_eq!(
+            worktree_branch_source(WorktreeSourceMode::New, " ", &local).unwrap_err(),
+            "Type a branch name first."
+        );
+        assert!(
+            worktree_branch_source(WorktreeSourceMode::New, "bad branch", &local).is_err(),
+            "git's branch rules are checked before the dialog submits"
+        );
+        assert!(matches!(
+            worktree_branch_source(WorktreeSourceMode::New, "feat", &local).unwrap(),
+            WorktreeBranchSource::NewBranch { .. }
+        ));
+
+        assert!(worktree_branch_source(WorktreeSourceMode::Local, "nope", &local).is_err());
+        assert!(matches!(
+            worktree_branch_source(WorktreeSourceMode::Local, "main", &local).unwrap(),
+            WorktreeBranchSource::ExistingBranch { .. }
+        ));
+
+        assert!(worktree_branch_source(WorktreeSourceMode::Remote, "origin", &local).is_err());
+        assert!(matches!(
+            worktree_branch_source(WorktreeSourceMode::Remote, "origin/feat", &local).unwrap(),
+            WorktreeBranchSource::RemoteBranch { .. }
+        ));
+    }
+
+    #[test]
+    fn only_the_engines_dirty_refusal_offers_force_removal() {
+        let dirty: anyhow::Error = vantage_core::AppError::dirty("uncommitted changes").into();
+        assert!(is_dirty_error(&dirty));
+
+        let prompt = force_remove_worktree_prompt(&dirty, "repo-1", "/tmp/wt")
+            .expect("a dirty checkout reopens the confirmation as forced");
+        assert_eq!(prompt.label, "Force remove");
+        assert!(matches!(
+            prompt.action,
+            ConfirmAction::RemoveWorktree { force: true, .. }
+        ));
+
+        let other: anyhow::Error = vantage_core::AppError::other("not a worktree").into();
+        assert!(!is_dirty_error(&other));
+        assert!(
+            force_remove_worktree_prompt(&other, "repo-1", "/tmp/wt").is_none(),
+            "only a dirty refusal gets a force offer"
         );
     }
 

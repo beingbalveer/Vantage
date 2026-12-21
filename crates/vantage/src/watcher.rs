@@ -285,7 +285,9 @@ fn is_git_metadata_path(git_dir: &Path, path: &Path) -> bool {
         return false;
     };
     let first = first.to_string_lossy();
-    if first == "refs" {
+    // `refs/` moves branches and tags; `worktrees/` gains or loses entries when
+    // a linked checkout is created, removed or pruned.
+    if first == "refs" || first == "worktrees" {
         return true;
     }
     if GIT_METADATA_DIRS.contains(&first.as_ref()) {
@@ -446,6 +448,8 @@ mod tests {
             "/repo/.git/refs",
             "/repo/.git/refs/heads/main",
             "/repo/.git/refs/remotes/origin/main",
+            "/repo/.git/worktrees/feature/HEAD",
+            "/repo/.git/worktrees",
         ] {
             assert!(
                 is_git_metadata_path(git_dir, Path::new(path)),

@@ -278,6 +278,9 @@ pub struct Repository {
     pub recent_commits: Vec<CommitEntry>,
     /// Every local tag of the selected repository. Loaded with its details.
     pub tags: Vec<TagInfo>,
+    /// Worktrees sharing this repository, primary checkout first. Loaded with
+    /// the selected repository's details, not during the overview scan.
+    pub worktrees: Vec<vantage_core::git::worktrees::WorktreeInfo>,
     /// Full SHAs of commits reachable from HEAD that the upstream does not
     /// have — or, when the branch tracks nothing, that no remote has.
     ///
@@ -427,6 +430,7 @@ mod tests {
             branches: Vec::new(),
             recent_commits: Vec::new(),
             tags: Vec::new(),
+            worktrees: Vec::new(),
             local_only_commits: HashSet::new(),
         }
     }
