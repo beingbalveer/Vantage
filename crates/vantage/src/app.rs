@@ -2504,6 +2504,7 @@ impl VantageApp {
 
     fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         self.update_state = UpdateState::Checking;
+        self.update_dialog_open = false;
         if manual {
             self.show_toast("Checking for updates…", cx);
         } else {
@@ -2539,6 +2540,7 @@ impl VantageApp {
                 self.update_state = UpdateState::UpToDate {
                     latest_version: latest.version.to_string(),
                 };
+                self.update_dialog_open = false;
                 if manual {
                     self.show_toast(
                         format!(
@@ -2558,6 +2560,7 @@ impl VantageApp {
             }
             Err(error) => {
                 self.update_state = UpdateState::Failed(error.clone());
+                self.update_dialog_open = false;
                 if manual {
                     self.show_error_toast(format!("Could not check for updates: {error}"), cx);
                 }
@@ -8513,6 +8516,61 @@ mod tests {
             "expected an up-to-date toast: {toast}"
         );
         assert!(cx.read(|cx| app.read(cx).settings.last_update_check.is_some()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn a_follow_up_check_clears_a_stale_open_update_dialog(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("update_stale_dialog");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        let available = UpdateOutcome::Available {
+            current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+            release: sample_release("9.9.9"),
+        };
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(Ok(available), true, cx)
+            });
+        });
+        assert!(cx.read(|cx| app.read(cx).update_dialog_open));
+
+        let current = UpdateOutcome::UpToDate {
+            current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+            latest: sample_release("0.0.1"),
+        };
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(Ok(current), true, cx)
+            });
+        });
+        assert!(
+            !cx.read(|cx| app.read(cx).update_dialog_open),
+            "a newer result must not leave an invisible modal blocking the app"
+        );
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(
+                    Ok(UpdateOutcome::Available {
+                        current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+                        release: sample_release("9.9.9"),
+                    }),
+                    true,
+                    cx,
+                )
+            });
+        });
+        assert!(cx.read(|cx| app.read(cx).update_dialog_open));
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(Err("offline".to_string()), true, cx)
+            });
+        });
+        assert!(!cx.read(|cx| app.read(cx).update_dialog_open));
 
         std::fs::remove_dir_all(&dir).ok();
     }

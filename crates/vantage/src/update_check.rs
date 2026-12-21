@@ -40,7 +40,15 @@ impl SemVer {
             .strip_prefix('v')
             .or_else(|| trimmed.strip_prefix('V'))
             .unwrap_or(trimmed);
-        let without_build = trimmed.split_once('+').map_or(trimmed, |(left, _)| left);
+        let without_build = match trimmed.split_once('+') {
+            Some((left, build)) => {
+                if !build.split('.').all(valid_identifier) {
+                    return None;
+                }
+                left
+            }
+            None => trimmed,
+        };
         let (core, pre) = without_build
             .split_once('-')
             .map_or((without_build, None), |(core, pre)| (core, Some(pre)));
@@ -60,11 +68,14 @@ impl SemVer {
                 }
                 pre.split('.')
                     .map(|identifier| {
-                        let valid = !identifier.is_empty()
-                            && identifier
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '-');
-                        valid.then(|| identifier.to_string())
+                        if !valid_identifier(identifier) {
+                            return None;
+                        }
+                        let numeric = identifier.chars().all(|c| c.is_ascii_digit());
+                        if numeric && identifier.len() > 1 && identifier.starts_with('0') {
+                            return None;
+                        }
+                        Some(identifier.to_string())
                     })
                     .collect::<Option<Vec<_>>>()?
             }
@@ -84,8 +95,18 @@ impl SemVer {
     }
 }
 
+fn valid_identifier(identifier: &str) -> bool {
+    !identifier.is_empty()
+        && identifier
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 fn parse_number(part: &str) -> Option<u64> {
-    if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+    if part.is_empty()
+        || !part.chars().all(|c| c.is_ascii_digit())
+        || (part.len() > 1 && part.starts_with('0'))
+    {
         return None;
     }
     part.parse().ok()
@@ -377,11 +398,30 @@ mod tests {
         assert!(parse("1.0.0") > parse("0.99.99"));
         assert_eq!(parse("v1.2.3"), parse("1.2.3"));
         assert_eq!(parse("1.2.3+build.9"), parse("1.2.3"));
+        assert_eq!(parse("1.2.3-rc.1+build.9"), parse("1.2.3-rc.1"));
+        assert_eq!(parse("1.2.3+001"), parse("1.2.3"));
     }
 
     #[test]
     fn semver_rejects_malformed_versions() {
-        for invalid in ["", "v", "1", "1.2", "1.2.3.4", "1.2.x", "1..2", "1.2.3-"] {
+        for invalid in [
+            "",
+            "v",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "1.2.x",
+            "1..2",
+            "01.2.3",
+            "1.02.3",
+            "1.2.3-",
+            "1.2.3-01",
+            "1.2.3-alpha.01",
+            "1.2.3+",
+            "1.2.3+bad!",
+            "1.2.3+a..b",
+            "1.2.3+a+b",
+        ] {
             assert!(
                 SemVer::parse(invalid).is_none(),
                 "{invalid:?} must not parse as semver"
