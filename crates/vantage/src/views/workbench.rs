@@ -16,17 +16,17 @@ use gpui::{
 
 use crate::app::{DetailsState, FieldId, InspectorTab, RepoOp, TagPromptKind, VantageApp};
 use crate::model::{
-    file_status_code, BranchInfo, ChangedFile, CommitEntry, DiffContext, FileChangeStatus,
-    NavSection, PreviewKind, PreviewLine, Repository,
+    file_status_code, BranchInfo, ChangedFile, CommitEntry, DiffContext, DiffView,
+    FileChangeStatus, NavSection, PreviewKind, PreviewLine, Repository,
 };
 use crate::theme::{
     alpha, scaled_px, RepoglanceTokens, StatusPair, TextArea, Theme, REPOGLANCE_FONT_MONO,
     REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{icon, label_tooltip, spinner, FieldVariant, IconSize, Txt};
-use crate::views::diff_search::{
-    file_matches_filter, find_diff_matches, highlight_runs, DiffMatch, Highlight,
-};
+use crate::views::diff_search::{file_matches_filter, DiffMatch, Highlight};
+use crate::views::diff_syntax::{highlighted_runs, Language, TokenKind};
+use crate::views::diff_view::{expand_tabs, split_rows, SplitRow};
 use crate::views::inspector::is_image_path;
 
 // ---- design tokens -------------------------------------------------------
@@ -1700,6 +1700,34 @@ impl VantageApp {
         let theme = self.theme;
         let t = theme.repoglance;
         let options = self.diff_options();
+        let current_view = self.settings.diff_view;
+
+        let view_chips = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                diff_chip(
+                    t,
+                    "diff-view-unified",
+                    "Unified",
+                    current_view == DiffView::Unified,
+                )
+                .tooltip(label_tooltip(theme, "One-column unified diff"))
+                .on_click(
+                    cx.listener(|this, _e, _w, cx| this.set_diff_view(DiffView::Unified, cx)),
+                ),
+            )
+            .child(
+                diff_chip(
+                    t,
+                    "diff-view-split",
+                    "Split",
+                    current_view == DiffView::Split,
+                )
+                .tooltip(label_tooltip(theme, "Side-by-side split diff"))
+                .on_click(cx.listener(|this, _e, _w, cx| this.set_diff_view(DiffView::Split, cx))),
+            );
 
         let whitespace = diff_chip(
             t,
@@ -1734,6 +1762,14 @@ impl VantageApp {
             .bg(t.toolbar)
             .border_b_1()
             .border_color(t.border_default)
+            .child(view_chips)
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .bg(t.border_subtle),
+            )
             .child(whitespace)
             .child(
                 div()
@@ -1910,7 +1946,11 @@ impl VantageApp {
 
     /// Matches of the current query in `lines`, plus the active one.
     fn diff_search_marks(&self, lines: &[PreviewLine]) -> (Vec<DiffMatch>, Option<DiffMatch>) {
-        let matches = find_diff_matches(lines, &self.diff_search.value);
+        let matches = crate::views::diff_search::find_diff_matches_expanded(
+            lines,
+            &self.diff_search.value,
+            self.settings.diff_tab_width,
+        );
         let active = matches.get(self.diff_search_current).copied();
         (matches, active)
     }
@@ -1981,7 +2021,8 @@ impl VantageApp {
             }
             let (matches, active) = self.diff_search_marks(&preview.lines);
             let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
-            let mut body = self.render_diff_lines(&preview.lines, &matches, active, selection, cx);
+            let mut body =
+                self.render_diff_lines(&preview.lines, &matches, active, selection, &file.path, cx);
             if preview.truncated {
                 body = body.child(preview_truncated_notice(&theme));
             }
@@ -2025,7 +2066,14 @@ impl VantageApp {
 
         let (matches, active) = self.diff_search_marks(&file.diff_preview);
         let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
-        let mut body = self.render_diff_lines(&file.diff_preview, &matches, active, selection, cx);
+        let mut body = self.render_diff_lines(
+            &file.diff_preview,
+            &matches,
+            active,
+            selection,
+            &file.path,
+            cx,
+        );
         if file.preview_truncated {
             body = body.child(preview_truncated_notice(&theme));
         }
@@ -2185,43 +2233,86 @@ impl VantageApp {
         tools.into_any_element()
     }
 
-    /// The unified diff body: hunk headers and lines, with changed lines
-    /// selectable for partial operations.
+    /// The diff body: unified rows or side-by-side split pairs, with search
+    /// hits, syntax colours, tab expansion and partial-line selection.
     fn render_diff_lines(
         &self,
         lines: &[PreviewLine],
         matches: &[DiffMatch],
         active: Option<DiffMatch>,
         selection: Option<&crate::partial::LineSelection>,
+        path: &str,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = self.theme;
         let t = theme.repoglance;
+        let view = self.settings.diff_view;
+        let tab_width = self.settings.diff_tab_width;
+        let language = Language::from_path(path);
         let mut body = div()
             .flex()
             .flex_col()
             .w_full()
             .min_w(px(0.0))
             .fg(t.text_primary)
-            .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(22.0), TextArea::Code);
-        for (index, line) in lines.iter().enumerate() {
-            let line_matches: Vec<DiffMatch> = matches
-                .iter()
-                .filter(|found| found.line == index)
-                .copied()
-                .collect();
-            body = body.child(self.render_diff_line(
-                index,
-                line,
-                &line_matches,
-                active,
-                selection,
-                cx,
-            ));
+            .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(22.0), TextArea::Code)
+            .debug_selector(move || {
+                match view {
+                    DiffView::Unified => "diff-body-unified",
+                    DiffView::Split => "diff-body-split",
+                }
+                .to_string()
+            });
+        match view {
+            DiffView::Unified => {
+                for (index, line) in lines.iter().enumerate() {
+                    let line_matches: Vec<DiffMatch> = matches
+                        .iter()
+                        .filter(|found| found.line == index)
+                        .copied()
+                        .collect();
+                    body = body.child(self.render_diff_line(
+                        index,
+                        line,
+                        &line_matches,
+                        active,
+                        selection,
+                        language,
+                        tab_width,
+                        cx,
+                    ));
+                }
+            }
+            DiffView::Split => {
+                for row in split_rows(lines) {
+                    body = match row {
+                        SplitRow::Hunk(index) => {
+                            body.child(self.render_diff_hunk_row(index, &lines[index].text, cx))
+                        }
+                        SplitRow::Context(index) => body.child(self.render_split_context_row(
+                            &lines[index],
+                            index,
+                            matches,
+                            active,
+                            selection,
+                            language,
+                            tab_width,
+                            cx,
+                        )),
+                        SplitRow::Change { left, right } => {
+                            body.child(self.render_split_change_row(
+                                lines, left, right, matches, active, selection, language,
+                                tab_width, cx,
+                            ))
+                        }
+                    };
+                }
+            }
         }
         body
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_diff_line(
         &self,
         index: usize,
@@ -2229,49 +2320,15 @@ impl VantageApp {
         matches: &[DiffMatch],
         active: Option<DiffMatch>,
         selection: Option<&crate::partial::LineSelection>,
+        language: Language,
+        tab_width: u32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
         let t = theme.repoglance;
 
         if line.kind == PreviewKind::Hunk {
-            let (head, context) = split_hunk(&line.text);
-            return div()
-                .id(SharedString::from(format!("workbench-diff-hunk-{index}")))
-                .debug_selector(move || format!("workbench-diff-hunk-{index}"))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .w_full()
-                .h(px(32.0))
-                .px(px(14.0))
-                .bg(alpha(t.accent_primary, 0.10))
-                .border_b_1()
-                .border_color(t.border_subtle)
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .hover(move |s| s.bg(alpha(t.accent_primary, 0.18)))
-                .tooltip(label_tooltip(theme, "Select this hunk's changed lines"))
-                .on_click(cx.listener(move |this, _e, _w, cx| this.click_diff_hunk(index, cx)))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
-                        .medium()
-                        .fg(t.accent_primary)
-                        .child(head),
-                )
-                .when_some(context, |d, context| {
-                    d.child(
-                        div()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
-                            .fg(t.text_secondary)
-                            .child(context),
-                    )
-                })
-                .into_any_element();
+            return self.render_diff_hunk_row(index, &line.text, cx);
         }
 
         let (background, foreground, sign) = match line.kind {
@@ -2327,7 +2384,271 @@ impl VantageApp {
                     .min_w(px(0.0))
                     .pr(px(28.0))
                     .fg(t.text_primary)
-                    .child(highlighted_text(&theme, &line.text, matches, active)),
+                    .child(highlighted_text(
+                        &theme, &line.text, matches, active, language, tab_width,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_diff_hunk_row(&self, index: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let (head, context) = split_hunk(text);
+        div()
+            .id(SharedString::from(format!("workbench-diff-hunk-{index}")))
+            .debug_selector(move || format!("workbench-diff-hunk-{index}"))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .w_full()
+            .h(px(32.0))
+            .px(px(14.0))
+            .bg(alpha(t.accent_primary, 0.10))
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |s| s.bg(alpha(t.accent_primary, 0.18)))
+            .tooltip(label_tooltip(theme, "Select this hunk's changed lines"))
+            .on_click(cx.listener(move |this, _e, _w, cx| this.click_diff_hunk(index, cx)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
+                    .medium()
+                    .fg(t.accent_primary)
+                    .child(head),
+            )
+            .when_some(context, |d, context| {
+                d.child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
+                        .fg(t.text_secondary)
+                        .child(context),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_context_row(
+        &self,
+        line: &PreviewLine,
+        index: usize,
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        language: Language,
+        tab_width: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let row_height = f32::from(scaled_px(22.0, TextArea::Code));
+        let line_matches: Vec<DiffMatch> = matches
+            .iter()
+            .filter(|found| found.line == index)
+            .copied()
+            .collect();
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row_height))
+            .whitespace_nowrap()
+            .child(self.render_split_cell(
+                Some((line, index)),
+                true,
+                &line_matches,
+                active,
+                selection,
+                language,
+                tab_width,
+                row_height,
+                cx,
+            ))
+            .child(split_divider(t, row_height))
+            .child(self.render_split_cell(
+                Some((line, index)),
+                false,
+                &line_matches,
+                active,
+                selection,
+                language,
+                tab_width,
+                row_height,
+                cx,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_change_row(
+        &self,
+        lines: &[PreviewLine],
+        left: Option<usize>,
+        right: Option<usize>,
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        language: Language,
+        tab_width: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let row_height = f32::from(scaled_px(22.0, TextArea::Code));
+        let left_line = left.map(|index| (&lines[index], index));
+        let right_line = right.map(|index| (&lines[index], index));
+        let left_matches: Vec<DiffMatch> = left
+            .map(|index| {
+                matches
+                    .iter()
+                    .filter(|found| found.line == index)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let right_matches: Vec<DiffMatch> = right
+            .map(|index| {
+                matches
+                    .iter()
+                    .filter(|found| found.line == index)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row_height))
+            .whitespace_nowrap()
+            .child(self.render_split_cell(
+                left_line,
+                true,
+                &left_matches,
+                active,
+                selection,
+                language,
+                tab_width,
+                row_height,
+                cx,
+            ))
+            .child(split_divider(t, row_height))
+            .child(self.render_split_cell(
+                right_line,
+                false,
+                &right_matches,
+                active,
+                selection,
+                language,
+                tab_width,
+                row_height,
+                cx,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_cell(
+        &self,
+        line: Option<(&PreviewLine, usize)>,
+        left: bool,
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        language: Language,
+        tab_width: u32,
+        row_height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let (background, foreground, sign, tint) = match line {
+            Some((line, _)) => match line.kind {
+                PreviewKind::Added => (
+                    Some(t.diff_add_bg),
+                    t.diff_add_fg,
+                    "+",
+                    Some(alpha(t.diff_add_fg, 0.10)),
+                ),
+                PreviewKind::Removed => (
+                    Some(t.diff_del_bg),
+                    t.diff_del_fg,
+                    "−",
+                    Some(alpha(t.diff_del_fg, 0.10)),
+                ),
+                _ => (None, t.text_secondary, "", None),
+            },
+            None => (Some(t.surface_subtle), t.text_secondary, "", None),
+        };
+        let gutter = match line {
+            Some((line, _)) if left => line.old_line,
+            Some((line, _)) => line.new_line,
+            None => None,
+        };
+        let content: AnyElement = match line {
+            Some((line, _)) => {
+                highlighted_text(&theme, &line.text, matches, active, language, tab_width)
+            }
+            None => div().into_any_element(),
+        };
+        let selectable = line.is_some_and(|(line, _)| crate::partial::is_selectable(line));
+        let line_index = line.map(|(_, index)| index);
+        let selected = selectable
+            && line_index
+                .is_some_and(|index| selection.is_some_and(|selection| selection.contains(index)));
+
+        let mut cell = div()
+            .id(SharedString::from(format!(
+                "workbench-diff-split-{}-{line_index:?}",
+                if left { "left" } else { "right" }
+            )))
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(row_height))
+            .whitespace_nowrap()
+            .when_some(background, |d, background| d.bg(background))
+            .when(selected, move |d| {
+                d.bg(alpha(t.accent_primary, 0.24))
+                    .border_l_2()
+                    .border_color(t.accent_primary)
+            })
+            .when(selectable && !selected, move |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(alpha(t.accent_primary, 0.10)))
+            });
+        if selectable {
+            if let Some(index) = line_index {
+                cell = cell.on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                    this.click_diff_line(index, event.modifiers(), cx)
+                }));
+            }
+        }
+        cell.child(diff_gutter(&theme, gutter, row_height, tint))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(SIGN_WIDTH))
+                    .h(px(row_height))
+                    .flex_shrink_0()
+                    .font_weight(W_SEMIBOLD)
+                    .fg(foreground)
+                    .child(sign),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .pr(px(12.0))
+                    .fg(t.text_primary)
+                    .child(content),
             )
             .into_any_element()
     }
@@ -3862,37 +4183,58 @@ fn preview_truncated_notice(theme: &Theme) -> Div {
         .child("Preview stops here — open the file for the rest.")
 }
 
-/// One diff line's text, with search hits painted as run backgrounds.
+fn split_divider(t: RepoglanceTokens, row_height: f32) -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(row_height))
+        .flex_shrink_0()
+        .bg(t.border_subtle)
+}
+
+/// One diff line's text: syntax-coloured runs with search hits layered as
+/// run backgrounds, and tabs expanded to the configured width.
 fn highlighted_text(
     theme: &Theme,
     text: &str,
     matches: &[DiffMatch],
     active: Option<DiffMatch>,
+    language: Language,
+    tab_width: u32,
 ) -> AnyElement {
-    if matches.is_empty() {
-        return div().child(text.to_string()).into_any_element();
+    let expanded = expand_tabs(text, tab_width);
+    if expanded.is_empty() {
+        return div().into_any_element();
     }
 
     let t = theme.repoglance;
     let font = crate::text::font(REPOGLANCE_FONT_MONO, FontWeight::NORMAL);
-    let runs: Vec<TextRun> = highlight_runs(text, matches, active)
+    let runs: Vec<TextRun> = highlighted_runs(&expanded, language, matches, active)
         .into_iter()
-        .map(|(range, kind)| TextRun {
-            len: range.len(),
+        .map(|run| TextRun {
+            len: run.range.len(),
             font: font.clone(),
-            color: t.text_primary.into(),
-            background_color: match kind {
-                Highlight::Plain => None,
-                Highlight::Match => Some(alpha(t.accent_primary, 0.22).into()),
-                Highlight::ActiveMatch => Some(alpha(t.accent_primary, 0.45).into()),
+            color: token_color(t, run.token).into(),
+            background_color: match run.highlight {
+                Some(Highlight::Match) => Some(alpha(t.accent_primary, 0.22).into()),
+                Some(Highlight::ActiveMatch) => Some(alpha(t.accent_primary, 0.45).into()),
+                Some(Highlight::Plain) | None => None,
             },
             underline: None,
             strikethrough: None,
         })
         .collect();
-    StyledText::new(text.to_string())
-        .with_runs(runs)
-        .into_any_element()
+    StyledText::new(expanded).with_runs(runs).into_any_element()
+}
+
+fn token_color(t: RepoglanceTokens, token: TokenKind) -> Rgba {
+    match token {
+        TokenKind::Plain => t.text_primary,
+        TokenKind::Keyword => t.syntax_keyword,
+        TokenKind::String => t.syntax_string,
+        TokenKind::Number => t.syntax_number,
+        TokenKind::Comment => t.syntax_comment,
+        TokenKind::Type => t.syntax_type,
+    }
 }
 
 fn diff_gutter(theme: &Theme, number: Option<u32>, row_height: f32, tint: Option<Rgba>) -> Div {

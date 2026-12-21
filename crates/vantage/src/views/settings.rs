@@ -569,6 +569,20 @@ impl VantageApp {
             );
         }
 
+        let current_tab_width = self.settings.diff_tab_width;
+        let mut tab_choices = div().flex().flex_wrap().gap(px(8.0));
+        for width in [2u32, 4, 8] {
+            tab_choices = tab_choices.child(
+                crate::ui::choice_button(
+                    &theme,
+                    format!("{width} spaces"),
+                    current_tab_width == width,
+                    format!("settings-tab-{width}"),
+                )
+                .on_click(cx.listener(move |this, _e, _w, cx| this.set_diff_tab_width(width, cx))),
+            );
+        }
+
         vec![
             setting_row(
                 &theme,
@@ -617,6 +631,13 @@ impl VantageApp {
                 "Code & diff",
                 "Monospaced patches, diffs and file previews.",
                 code_sizes,
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
+                "Diff tabs",
+                "Spaces each tab expands to in the diff viewer.",
+                tab_choices,
             )
             .into_any_element(),
             setting_row(

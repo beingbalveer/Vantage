@@ -32,6 +32,7 @@ impl DiffMatch {
 /// lowercasing preserves the length of the string. Hunk headers are skipped:
 /// they are metadata, not file content the user is searching through. An empty
 /// query finds nothing.
+#[cfg(test)]
 pub fn find_diff_matches(lines: &[PreviewLine], query: &str) -> Vec<DiffMatch> {
     let query = query.to_ascii_lowercase();
     if query.is_empty() {
@@ -44,6 +45,38 @@ pub fn find_diff_matches(lines: &[PreviewLine], query: &str) -> Vec<DiffMatch> {
             continue;
         }
         let haystack = preview.text.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(offset) = haystack[from..].find(&query) {
+            let start = from + offset;
+            let end = start + query.len();
+            matches.push(DiffMatch { line, start, end });
+            from = end;
+        }
+    }
+    matches
+}
+
+/// Search matches over the tab-expanded text the diff canvas paints.
+///
+/// Tabs expand to spaces before rendering, so searching the raw preview would
+/// report offsets that no longer line up with the painted glyphs.
+pub fn find_diff_matches_expanded(
+    lines: &[PreviewLine],
+    query: &str,
+    tab_width: u32,
+) -> Vec<DiffMatch> {
+    let query = query.to_ascii_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    for (line, preview) in lines.iter().enumerate() {
+        if preview.kind == PreviewKind::Hunk {
+            continue;
+        }
+        let expanded = crate::views::diff_view::expand_tabs(&preview.text, tab_width);
+        let haystack = expanded.to_ascii_lowercase();
         let mut from = 0;
         while let Some(offset) = haystack[from..].find(&query) {
             let start = from + offset;

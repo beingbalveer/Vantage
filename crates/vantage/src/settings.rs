@@ -11,7 +11,7 @@ use vantage_core::git::refs::{DirtyAction, PullStrategy};
 use vantage_core::persist::PersistedState;
 use vantage_core::state::{validate_branch_name, Theme as LegacyTheme, WindowBounds};
 
-use crate::model::{DiffContext, NavSection};
+use crate::model::{DiffContext, DiffView, NavSection};
 
 const SETTINGS_VERSION: u32 = 3;
 const EXTRA_KEY: &str = "vantage";
@@ -284,6 +284,24 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// Same tolerant fallback for an unknown `diffView` value.
+fn diff_view_or_default<'de, D>(deserializer: D) -> Result<DiffView, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Same tolerant fallback for a malformed `diffTabWidth` value.
+fn diff_tab_width_or_default<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or(4))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
@@ -351,6 +369,12 @@ pub struct UiSettings {
     /// Repositories that push automatically after a successful commit, by id.
     /// Empty by default: auto-push is opt-in per repository.
     pub auto_push_repos: std::collections::BTreeSet<String>,
+    /// Diff viewer: unified column or side-by-side split pairs.
+    #[serde(default, deserialize_with = "diff_view_or_default")]
+    pub diff_view: DiffView,
+    /// Diff viewer: spaces per tab stop. One of 2, 4 or 8.
+    #[serde(default, deserialize_with = "diff_tab_width_or_default")]
+    pub diff_tab_width: u32,
 }
 
 impl Default for UiSettings {
@@ -389,6 +413,8 @@ impl Default for UiSettings {
             diff_ignore_whitespace: false,
             diff_context: DiffContext::Standard,
             auto_push_repos: std::collections::BTreeSet::new(),
+            diff_view: DiffView::Unified,
+            diff_tab_width: 4,
         }
     }
 }
@@ -478,6 +504,9 @@ impl UiSettings {
         );
         self.auto_push_repos
             .retain(|repo_id| !repo_id.trim().is_empty());
+        if !matches!(self.diff_tab_width, 2 | 4 | 8) {
+            self.diff_tab_width = 4;
+        }
         self.version = SETTINGS_VERSION;
         self
     }
@@ -561,6 +590,8 @@ mod tests {
         assert!(!settings.diff_ignore_whitespace);
         assert_eq!(settings.diff_context, DiffContext::Standard);
         assert!(settings.auto_push_repos.is_empty());
+        assert_eq!(settings.diff_view, DiffView::Unified);
+        assert_eq!(settings.diff_tab_width, 4);
     }
 
     #[test]
@@ -709,6 +740,8 @@ mod tests {
             code_font_size: 14.0,
             diff_ignore_whitespace: true,
             diff_context: DiffContext::WholeFile,
+            diff_view: DiffView::Split,
+            diff_tab_width: 8,
             ..UiSettings::default()
         };
         let value = serde_json::to_value(&settings).unwrap();
@@ -755,6 +788,73 @@ mod tests {
         assert_eq!(loaded.code_font_size, 14.0);
         assert!(loaded.diff_ignore_whitespace);
         assert_eq!(loaded.diff_context, DiffContext::WholeFile);
+        assert_eq!(loaded.diff_view, DiffView::Split);
+        assert_eq!(loaded.diff_tab_width, 8);
+    }
+
+    #[test]
+    fn diff_view_and_tab_width_round_trip_through_json() {
+        let settings = UiSettings {
+            diff_view: DiffView::Split,
+            diff_tab_width: 2,
+            ..UiSettings::default()
+        };
+        let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["diffView"], serde_json::json!("split"));
+        assert_eq!(value["diffTabWidth"], serde_json::json!(2));
+        let loaded = serde_json::from_value::<UiSettings>(value)
+            .unwrap()
+            .sanitized();
+        assert_eq!(loaded.diff_view, DiffView::Split);
+        assert_eq!(loaded.diff_tab_width, 2);
+    }
+
+    #[test]
+    fn unsupported_tab_widths_fall_back_and_valid_ones_are_kept() {
+        for width in [2u32, 4, 8] {
+            let settings = UiSettings {
+                diff_tab_width: width,
+                ..UiSettings::default()
+            }
+            .sanitized();
+            assert_eq!(settings.diff_tab_width, width);
+        }
+        for width in [0u32, 1, 3, 5, 6, 7, 9, 16, u32::MAX] {
+            let settings = UiSettings {
+                diff_tab_width: width,
+                ..UiSettings::default()
+            }
+            .sanitized();
+            assert_eq!(settings.diff_tab_width, 4, "width {width} must clamp");
+        }
+    }
+
+    #[test]
+    fn an_unknown_diff_view_falls_back_without_discarding_other_settings() {
+        let settings = UiSettings::from_state(&state_with_vantage(serde_json::json!({
+            "settings": {
+                "theme": "light",
+                "diffView": "inlay",
+                "diffTabWidth": 8
+            }
+        })));
+        assert_eq!(settings.theme, ThemeChoice::Light);
+        assert_eq!(settings.diff_view, DiffView::Unified);
+        assert_eq!(settings.diff_tab_width, 8);
+    }
+
+    #[test]
+    fn a_malformed_tab_width_falls_back_without_discarding_other_settings() {
+        let settings = UiSettings::from_state(&state_with_vantage(serde_json::json!({
+            "settings": {
+                "theme": "light",
+                "diffView": "split",
+                "diffTabWidth": "wide"
+            }
+        })));
+        assert_eq!(settings.theme, ThemeChoice::Light);
+        assert_eq!(settings.diff_view, DiffView::Split);
+        assert_eq!(settings.diff_tab_width, 4);
     }
 
     #[test]

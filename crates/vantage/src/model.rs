@@ -171,6 +171,15 @@ impl DiffContext {
     }
 }
 
+/// Whether the diff canvas shows one column or side-by-side pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffView {
+    #[default]
+    Unified,
+    Split,
+}
+
 /// How one file's patch is read: whitespace handling and context size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiffOptions {

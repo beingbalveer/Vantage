@@ -15,7 +15,7 @@ use gpui::{
 use crate::backend::details::RepoDetails;
 use crate::backend::{Backend, BranchDeleteOutcome, ConflictEntry, ConflictSide, TagDeleteOutcome};
 use crate::model::{
-    ChangedFile, DiffContext, DiffOptions, FileChangeStatus, NavSection, PreviewLine,
+    ChangedFile, DiffContext, DiffOptions, DiffView, FileChangeStatus, NavSection, PreviewLine,
     RepoSyncState, Repository,
 };
 use crate::settings::{
@@ -27,7 +27,8 @@ use crate::theme::{
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use crate::update_check::{UpdateOutcome, UpdateState};
-use crate::views::diff_search::{diff_scroll_offset, find_diff_matches, next_match_index};
+use crate::views::diff_search::{diff_scroll_offset, next_match_index};
+use crate::views::diff_view::split_scroll_offset;
 use vantage_core::git::identity::{GitIdentity, IdentityScope};
 use vantage_core::git::ops::PartialAction;
 use vantage_core::git::patch::SelectedLine;
@@ -2393,6 +2394,29 @@ impl VantageApp {
         cx.notify();
     }
 
+    /// Switch between one-column and side-by-side diff rendering.
+    pub fn set_diff_view(&mut self, view: DiffView, cx: &mut Context<Self>) {
+        if self.settings.diff_view == view {
+            return;
+        }
+        self.settings.diff_view = view;
+        self.diff_search_current = 0;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    /// Choose how many spaces each tab expands to in the diff viewer.
+    pub fn set_diff_tab_width(&mut self, width: u32, cx: &mut Context<Self>) {
+        let width = if matches!(width, 2 | 4 | 8) { width } else { 4 };
+        if self.settings.diff_tab_width == width {
+            return;
+        }
+        self.settings.diff_tab_width = width;
+        self.diff_search_current = 0;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
     /// ⌘F: put the caret in the in-diff search without disturbing its text.
     pub fn focus_diff_search(&mut self, cx: &mut Context<Self>) {
         if self.has_modal_open() || !self.diff_search_visible() {
@@ -2416,7 +2440,13 @@ impl VantageApp {
     /// Every occurrence of the current query in the visible patch.
     pub fn diff_matches(&self) -> Vec<crate::views::diff_search::DiffMatch> {
         self.visible_diff_lines()
-            .map(|lines| find_diff_matches(lines, &self.diff_search.value))
+            .map(|lines| {
+                crate::views::diff_search::find_diff_matches_expanded(
+                    lines,
+                    &self.diff_search.value,
+                    self.settings.diff_tab_width,
+                )
+            })
             .unwrap_or_default()
     }
 
@@ -2437,9 +2467,13 @@ impl VantageApp {
         let viewport = f32::from(self.diff_scroll.bounds().size.height);
         let viewport = if viewport > 0.0 { viewport } else { 600.0 };
         let row_height = f32::from(crate::theme::scaled_px(22.0, crate::theme::TextArea::Code));
-        let offset = self
-            .visible_diff_lines()
-            .map(|lines| diff_scroll_offset(lines, matches[next].line, row_height, viewport));
+        let view = self.settings.diff_view;
+        let offset = self.visible_diff_lines().map(|lines| match view {
+            DiffView::Unified => {
+                diff_scroll_offset(lines, matches[next].line, row_height, viewport)
+            }
+            DiffView::Split => split_scroll_offset(lines, matches[next].line, row_height, viewport),
+        });
         if let Some(offset) = offset {
             self.diff_scroll.set_offset(point(px(0.0), px(-offset)));
         }
@@ -15324,6 +15358,45 @@ mod tests {
         window.simulate_click(whitespace.center(), Modifiers::none());
         draw(window);
         assert!(!window.update(|_window, cx| app.read(cx).settings.diff_ignore_whitespace));
+    }
+
+    #[gpui::test]
+    fn diff_view_toggles_between_unified_and_split(cx: &mut TestAppContext) {
+        let (app, window) = open_preview_workbench(cx, &["fn one() {}", "let x = 1;"]);
+
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).settings.diff_view),
+            DiffView::Unified
+        );
+        assert!(
+            window.debug_bounds("diff-body-unified").is_some(),
+            "the default canvas is unified"
+        );
+
+        let split = window
+            .debug_bounds("diff-view-split")
+            .expect("the split chip is part of the diff controls");
+        window.simulate_click(split.center(), Modifiers::none());
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).settings.diff_view),
+            DiffView::Split,
+            "the chip flips the persisted setting"
+        );
+        assert!(
+            window.debug_bounds("diff-body-split").is_some(),
+            "the canvas renders side-by-side rows"
+        );
+
+        let unified = window
+            .debug_bounds("diff-view-unified")
+            .expect("the unified chip is part of the diff controls");
+        window.simulate_click(unified.center(), Modifiers::none());
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).settings.diff_view),
+            DiffView::Unified
+        );
     }
 
     #[gpui::test]
