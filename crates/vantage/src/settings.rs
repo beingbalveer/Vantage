@@ -202,6 +202,15 @@ pub struct UiSettings {
     /// Command used by Open in Editor. Empty means automatic detection from
     /// `VISUAL`, `EDITOR`, or a common editor on `PATH`.
     pub editor_command: String,
+    /// Skip pre-commit/commit-msg hooks for every commit (`--no-verify`).
+    /// Off by default; the composer shows a warning while it is on.
+    pub skip_commit_hooks: bool,
+    /// Load exported variables from the user's login shell once and pass them
+    /// to Git processes so hooks find tools installed by shell profile setup.
+    pub load_shell_env: bool,
+    /// Shell used to read the login environment. Empty means `$SHELL` / the
+    /// platform default.
+    pub shell_path: String,
     pub remember_window: bool,
     pub window_bounds: Option<WindowBounds>,
     /// Repository detail pane visibility and width as a fraction of the
@@ -230,6 +239,9 @@ impl Default for UiSettings {
             pull_strategy: PullStrategy::FastForward,
             default_branch: "main".to_string(),
             editor_command: String::new(),
+            skip_commit_hooks: false,
+            load_shell_env: false,
+            shell_path: String::new(),
             remember_window: true,
             window_bounds: None,
             right_panel_open: false,
@@ -285,6 +297,7 @@ impl UiSettings {
             self.default_branch = "main".to_string();
         }
         self.editor_command = self.editor_command.trim().to_string();
+        self.shell_path = self.shell_path.trim().to_string();
         if let Some(ref bounds) = self.window_bounds {
             let sane = bounds.width >= 1040
                 && bounds.height >= 640
@@ -375,6 +388,9 @@ mod tests {
         assert!(!settings.fetch_on_launch);
         assert_eq!(settings.pull_strategy, PullStrategy::FastForward);
         assert!(settings.editor_command.is_empty());
+        assert!(!settings.skip_commit_hooks);
+        assert!(!settings.load_shell_env);
+        assert!(settings.shell_path.is_empty());
         assert!(settings.remember_window);
         assert!(!settings.right_panel_open);
         assert_eq!(settings.right_panel_fraction, 0.67);
@@ -485,6 +501,9 @@ mod tests {
             fetch_on_launch: true,
             default_branch: "trunk".to_string(),
             editor_command: "code --wait".to_string(),
+            skip_commit_hooks: true,
+            load_shell_env: true,
+            shell_path: "  /bin/zsh  ".to_string(),
             remember_window: false,
             pull_strategy: PullStrategy::Rebase,
             interface_font_size: 16.0,
@@ -514,6 +533,9 @@ mod tests {
         assert!(loaded.fetch_on_launch);
         assert_eq!(loaded.default_branch, "trunk");
         assert_eq!(loaded.editor_command, "code --wait");
+        assert!(loaded.skip_commit_hooks);
+        assert!(loaded.load_shell_env);
+        assert_eq!(loaded.shell_path, "/bin/zsh", "shell path must be trimmed");
         assert!(!loaded.remember_window);
         assert_eq!(loaded.pull_strategy, PullStrategy::Rebase);
         assert_eq!(loaded.interface_font_size, 16.0);

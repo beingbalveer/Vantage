@@ -24,9 +24,9 @@ use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
 use vantage_core::git::ops;
 pub use vantage_core::git::refs::BranchDeleteOutcome;
 use vantage_core::git::refs::{
-    checkout_branch, create_branch, delete_branch, has_upstream, is_commit_on_remote,
-    list_branches, merge_into_current, rename_branch, sync_fetch, sync_pull, sync_push,
-    PullStrategy,
+    checkout_branch, checkout_target, create_branch, delete_branch, has_upstream,
+    is_commit_on_remote, list_branches, merge_into_current, rename_branch, sync_fetch, sync_pull,
+    sync_push, PullStrategy,
 };
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
 use vantage_core::git::status::query_repo_overview;
@@ -86,6 +86,10 @@ pub struct Backend {
     /// The startup load warning, kept until the UI can show it. Later loads
     /// only fill it when it is still empty, so a startup notice is not lost.
     state_warning: Mutex<Option<String>>,
+    /// Shell key the current hook environment overlay was loaded for.
+    /// `None` means no overlay is loaded; `Some(key)` caches a loaded or
+    /// failed attempt so every settings save does not re-run the shell.
+    hook_env_key: Mutex<Option<String>>,
 }
 
 /// What a batch add produced: the rows that joined the workspace and the paths
@@ -107,6 +111,7 @@ impl Backend {
             runner: GitRunner::new(),
             persistence,
             state_warning: Mutex::new(None),
+            hook_env_key: Mutex::new(None),
         };
 
         let (_, warning) = backend.load_state();
@@ -115,6 +120,8 @@ impl Backend {
                 *slot = Some(warning);
             }
         }
+        let settings = backend.ui_settings();
+        backend.sync_hook_env(&settings);
         backend.migrate_legacy_groups();
         Ok(backend)
     }
@@ -329,12 +336,59 @@ impl Backend {
     /// by the background writer instead of rewriting the whole state file on
     /// every event. Call [`Backend::flush_state`] before quitting.
     pub fn set_ui_settings(&self, settings: &UiSettings) -> Result<()> {
+        self.sync_hook_env(settings);
         let settings = settings.clone();
         repos::update_state_debounced(move |state| {
             sets_ui_settings_in(state, &settings)
                 .map_err(|error| vantage_core::AppError::other(error.to_string()))
         })
         .context("save Vantage settings")
+    }
+
+    /// Load or clear the login-shell environment overlay according to the
+    /// current preferences. Loading happens at most once per shell choice;
+    /// failure falls back to Git's inherited environment.
+    fn sync_hook_env(&self, settings: &UiSettings) {
+        if !settings.load_shell_env {
+            let mut key = self
+                .hook_env_key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if key.take().is_some() {
+                self.runner.set_hook_env(Vec::new());
+            }
+            return;
+        }
+        let shell = vantage_core::shell_env::resolve_shell(Some(&settings.shell_path));
+        {
+            let key = self
+                .hook_env_key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if key.as_deref() == Some(shell.as_str()) {
+                return;
+            }
+        }
+        match vantage_core::shell_env::load_login_shell_env(
+            &shell,
+            std::time::Duration::from_secs(3),
+        ) {
+            Ok(vars) => self.runner.set_hook_env(vars),
+            Err(error) => {
+                eprintln!("vantage: could not load the shell environment from '{shell}': {error}");
+                self.runner.set_hook_env(Vec::new());
+            }
+        }
+        let mut key = self
+            .hook_env_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *key = Some(shell);
+    }
+
+    /// The login-shell overlay currently applied to Git children.
+    pub fn hook_env(&self) -> Vec<(String, String)> {
+        self.runner.hook_env()
     }
 
     /// Wait for queued preference writes to reach disk.
@@ -378,6 +432,34 @@ impl Backend {
         let path = self.known_path(repo_id)?;
         self.runtime
             .block_on(checkout_branch(&self.runner, &path, branch))?;
+        Ok(())
+    }
+
+    /// Check out `branch`, optionally stashing a dirty working tree first.
+    ///
+    /// `dirty_action` follows the engine: `Some("stash")` parks changes (with
+    /// `include_untracked` respected) and then switches; `Some("bring")`
+    /// re-applies them on the new branch. `None` is a plain checkout, so a
+    /// dirty-tree refusal comes back as a typed `Dirty` error.
+    pub fn checkout_with_dirty_action(
+        &self,
+        repo_id: &str,
+        branch: &str,
+        dirty_action: Option<&str>,
+        stash_message: Option<&str>,
+        include_untracked: bool,
+    ) -> Result<()> {
+        let path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(checkout_target(
+                &self.runner,
+                &path,
+                branch,
+                dirty_action,
+                stash_message,
+                include_untracked,
+            ))
+            .map(|_| ())?;
         Ok(())
     }
 
@@ -697,6 +779,7 @@ impl Backend {
         paths: &[String],
         summary: &str,
         body: Option<&str>,
+        no_verify: bool,
     ) -> Result<String> {
         let repo_path = self.known_path(repo_id)?;
         let summary = summary.to_string();
@@ -704,7 +787,16 @@ impl Backend {
         let paths = paths.to_vec();
         let amended = self.runtime.block_on(async {
             ops::stage_paths(&self.runner, &repo_path, &paths).await?;
-            ops::amend_commit(&self.runner, &repo_path, &paths, &summary, body.as_deref()).await
+            ops::amend_commit_with_options(
+                &self.runner,
+                &repo_path,
+                &paths,
+                &summary,
+                body.as_deref(),
+                None,
+                no_verify,
+            )
+            .await
         })?;
         Ok(amended.short)
     }
@@ -722,13 +814,24 @@ impl Backend {
 
     /// Put the working tree aside under a message.
     pub fn stash_all(&self, repo_id: &str, message: Option<&str>) -> Result<()> {
+        self.stash_workspace(repo_id, message, true)
+    }
+
+    /// Stash uncommitted changes, optionally including untracked files.
+    /// Nothing to stash is not an error.
+    pub fn stash_workspace(
+        &self,
+        repo_id: &str,
+        message: Option<&str>,
+        include_untracked: bool,
+    ) -> Result<()> {
         let repo_path = self.known_path(repo_id)?;
         let message = message.map(str::to_string);
         self.runtime.block_on(stash_push(
             &self.runner,
             &repo_path,
             message.as_deref(),
-            true,
+            include_untracked,
         ))?;
         Ok(())
     }
@@ -822,6 +925,7 @@ impl Backend {
         paths: &[String],
         summary: &str,
         body: Option<&str>,
+        no_verify: bool,
     ) -> Result<String> {
         let repo_path = self.known_path(repo_id)?;
         let summary = summary.to_string();
@@ -833,13 +937,15 @@ impl Backend {
             // flight when the commit starts; without this the engine would see
             // that path as unselected and silently leave it behind.
             ops::stage_paths(&self.runner, &repo_path, &paths).await?;
-            ops::commit(
+            ops::commit_with_options(
                 &self.runner,
                 &repo_path,
                 &paths,
                 &summary,
                 body.as_deref(),
                 &[],
+                None,
+                no_verify,
             )
             .await
         })?;
@@ -1516,5 +1622,32 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_env_overlay_loads_once_and_clears_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::with_state_path(dir.path().join("state.json")).unwrap();
+        assert!(backend.hook_env().is_empty(), "off by default");
+
+        let mut settings = UiSettings {
+            load_shell_env: true,
+            shell_path: "/bin/sh".to_string(),
+            ..UiSettings::default()
+        };
+        backend.sync_hook_env(&settings);
+        let loaded = backend.hook_env();
+        assert!(
+            loaded.iter().any(|(key, _)| key == "PATH"),
+            "expected PATH from /bin/sh, got {loaded:?}"
+        );
+
+        settings.load_shell_env = false;
+        backend.sync_hook_env(&settings);
+        assert!(
+            backend.hook_env().is_empty(),
+            "disabling must clear the overlay"
+        );
     }
 }

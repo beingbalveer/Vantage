@@ -2,7 +2,7 @@ use crate::error::AppError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -85,6 +85,9 @@ pub struct GitRunner {
     /// Git processes spawned successfully. Used by the performance tests to
     /// prove what an overview scan does and does not pay for.
     commands: Arc<AtomicU64>,
+    /// Exported variables loaded from the user's login shell, passed to every
+    /// Git child process so hooks see the same tools the terminal does.
+    hook_env: Arc<RwLock<Vec<(String, String)>>>,
 }
 
 impl Default for GitRunner {
@@ -100,7 +103,29 @@ impl GitRunner {
             semaphore: Arc::new(Semaphore::new(8)),
             repo_locks: Arc::new(Mutex::new(HashMap::new())),
             commands: Arc::new(AtomicU64::new(0)),
+            hook_env: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// Replace the login-shell environment overlay applied to Git children.
+    ///
+    /// An empty overlay restores plain inherited behaviour. Each value is set
+    /// on the child so hooks (and Git itself) find tools configured by the
+    /// user's shell profile.
+    pub fn set_hook_env(&self, vars: Vec<(String, String)>) {
+        let mut slot = self
+            .hook_env
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = vars;
+    }
+
+    /// Current login-shell environment overlay.
+    pub fn hook_env(&self) -> Vec<(String, String)> {
+        self.hook_env
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Number of Git processes this runner has successfully spawned.
@@ -166,6 +191,11 @@ impl GitRunner {
 
         if !is_write {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+
+        // Login-shell overlay first so explicit operation overrides win.
+        for (k, v) in self.hook_env() {
+            cmd.env(k, v);
         }
 
         for (k, v) in extra_envs {

@@ -148,6 +148,30 @@ pub async fn checkout_target(
     }
 }
 
+/// Git's refusals that mean "the working tree is in the way", not a broken
+/// repository. Used to type checkout, merge and pull failures as [`AppError::dirty`]
+/// so the UI can offer the stash-and-continue prompt.
+fn is_dirty_failure(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    [
+        "local changes",
+        "would be overwritten",
+        "untracked working tree files",
+        "untracked files",
+        "please commit your changes or stash them",
+        "commit your changes or stash them",
+        "you have unstaged changes",
+        "you have uncommitted changes",
+        "your index contains uncommitted changes",
+        "working tree has uncommitted changes",
+        "cannot pull with rebase",
+        "cannot merge with rebase",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+        && !text.contains("no local changes")
+}
+
 async fn checkout_locked(
     runner: &GitRunner,
     repo_path: &Path,
@@ -158,8 +182,8 @@ async fn checkout_locked(
         .await?;
     if !out.success() {
         let stderr = out.stderr.clone();
-        let message = stderr.trim().to_string();
-        if message.contains("local changes") || message.contains("would be overwritten") {
+        let message = crate::error::strip_ansi(&stderr).trim().to_string();
+        if is_dirty_failure(&message) {
             return Err(AppError::dirty(message).with_stderr(stderr));
         }
         return Err(AppError::other(message).with_stderr(stderr));
@@ -191,10 +215,14 @@ pub async fn merge_into_current(
         return Ok(MergeOutcome { conflicted: false });
     }
     let stderr = out.stderr.clone();
+    let message = crate::error::strip_ansi(&stderr).trim().to_string();
+    if is_dirty_failure(&message) {
+        return Err(AppError::dirty(message).with_stderr(stderr));
+    }
     if stderr.contains("CONFLICT") || stderr.contains("Automatic merge failed") {
         return Ok(MergeOutcome { conflicted: true });
     }
-    Err(AppError::other(stderr))
+    Err(AppError::other(message).with_stderr(stderr))
 }
 
 pub async fn sync_fetch(runner: &GitRunner, repo_path: &Path) -> Result<(), AppError> {
@@ -280,7 +308,12 @@ pub async fn sync_pull(
         .await?;
     if !out.success() {
         let stderr = out.stderr.clone();
-        let message = stderr.trim();
+        let cleaned = crate::error::strip_ansi(&stderr);
+        let message = cleaned.trim();
+        // A dirty tree blocks every pull strategy before any fetch/merge.
+        if is_dirty_failure(message) {
+            return Err(AppError::dirty(message.to_string()).with_stderr(stderr));
+        }
         // git's wording for the two cases the user can act on. Anything else
         // (auth, network, missing upstream) is passed through untouched.
         if strategy == PullStrategy::FastForward
@@ -1289,5 +1322,138 @@ mod tests {
             "the error must tell the user how to recover: {}",
             error.message
         );
+    }
+
+    #[test]
+    fn dirty_failure_recognises_git_refusals_but_not_clean_messages() {
+        assert!(is_dirty_failure(
+            "error: Your local changes to the following files would be overwritten by merge"
+        ));
+        assert!(is_dirty_failure(
+            "error: cannot pull with rebase: You have unstaged changes."
+        ));
+        assert!(is_dirty_failure(
+            "error: untracked working tree files would be overwritten by checkout"
+        ));
+        assert!(!is_dirty_failure("No local changes to save"));
+        assert!(!is_dirty_failure("fatal: not a git repository"));
+    }
+
+    #[tokio::test]
+    async fn checkout_dirty_tree_is_typed_and_can_stash_and_switch() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let default = runner
+            .run_read(&repo.path, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        repo.commit(&runner, "a.txt", "base\n", "base").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "feature"], 10)
+            .await
+            .unwrap();
+        repo.commit(&runner, "a.txt", "feature content\n", "feature")
+            .await;
+        runner
+            .run_write(&repo.path, &["checkout", &default], 10)
+            .await
+            .unwrap();
+        fs::write(repo.path.join("a.txt"), "dirty local edit\n").unwrap();
+        fs::write(repo.path.join("untracked.txt"), "new file\n").unwrap();
+
+        let error = checkout_target(&runner, &repo.path, "feature", None, None, false)
+            .await
+            .expect_err("a conflicting dirty edit must block checkout");
+        assert_eq!(error.code, "Dirty", "message: {}", error.message);
+        assert!(error.output().unwrap_or_default().contains("a.txt"));
+
+        // Stashing tracked changes only keeps the untracked file in place.
+        checkout_target(
+            &runner,
+            &repo.path,
+            "feature",
+            Some("stash"),
+            Some("before switch"),
+            false,
+        )
+        .await
+        .expect("stash-and-checkout should succeed");
+        let branch = runner
+            .run_read(&repo.path, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(branch, "feature");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "feature content\n"
+        );
+        assert!(
+            repo.path.join("untracked.txt").exists(),
+            "untracked file must stay when include_untracked is false"
+        );
+        let stashes = crate::git::stash::list_stashes(&runner, &repo.path)
+            .await
+            .unwrap();
+        assert_eq!(stashes.len(), 1);
+
+        // Switch back cleanly and include untracked files on the next stash.
+        checkout_target(&runner, &repo.path, &default, None, None, false)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["branch", "with-untracked"], 10)
+            .await
+            .unwrap();
+        let include = checkout_target(
+            &runner,
+            &repo.path,
+            "with-untracked",
+            Some("stash"),
+            Some("with untracked"),
+            true,
+        )
+        .await
+        .expect("stash including untracked should switch");
+        assert!(include.stash.is_some());
+        assert!(
+            !repo.path.join("untracked.txt").exists(),
+            "include_untracked must park untracked files"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_dirty_tree_is_a_typed_dirty_error() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        repo.commit(&runner, "a.txt", "base\n", "base").await;
+        let default = runner
+            .run_read(&repo.path, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "feature"], 10)
+            .await
+            .unwrap();
+        repo.commit(&runner, "a.txt", "feature change\n", "feature")
+            .await;
+        runner
+            .run_write(&repo.path, &["checkout", &default], 10)
+            .await
+            .unwrap();
+        fs::write(repo.path.join("a.txt"), "uncommitted local edit\n").unwrap();
+
+        let error = merge_into_current(&runner, &repo.path, "feature")
+            .await
+            .expect_err("dirty tree should block merge");
+        assert_eq!(error.code, "Dirty", "message: {}", error.message);
     }
 }

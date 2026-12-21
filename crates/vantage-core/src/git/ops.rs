@@ -166,6 +166,59 @@ async fn latest_head_summary(
     read_commit_summary(runner, repo_path, "HEAD").await
 }
 
+/// Directory Git resolves hooks from for this repository.
+async fn hooks_dir(runner: &GitRunner, repo_path: &Path) -> PathBuf {
+    if let Ok(out) = runner
+        .run_read(repo_path, &["config", "--get", "core.hooksPath"])
+        .await
+    {
+        if out.success() {
+            let configured = out.stdout_string().trim().to_string();
+            if !configured.is_empty() {
+                let path = PathBuf::from(configured);
+                return if path.is_absolute() {
+                    path
+                } else {
+                    repo_path.join(path)
+                };
+            }
+        }
+    }
+    get_real_git_dir(runner, repo_path)
+        .await
+        .unwrap_or_else(|_| repo_path.join(".git"))
+        .join("hooks")
+}
+
+/// Whether any hook that can reject a commit is installed.
+async fn has_commit_hooks(runner: &GitRunner, repo_path: &Path) -> bool {
+    let dir = hooks_dir(runner, repo_path).await;
+    ["pre-commit", "prepare-commit-msg", "commit-msg"]
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
+/// Turn a failed `git commit` invocation into an [`AppError`].
+///
+/// When hooks are installed (and were not bypassed), the failure is reported as
+/// a hook failure with the stripped hook output, so the UI can title it "Hook
+/// failed" and offer an explicit `--no-verify` retry. Anything else keeps
+/// Git's output as both message and stderr.
+async fn commit_failure(
+    runner: &GitRunner,
+    repo_path: &Path,
+    stderr: String,
+    no_verify: bool,
+) -> AppError {
+    let cleaned = crate::error::strip_ansi(&stderr);
+    let trimmed = cleaned.trim().to_string();
+    let nothing_to_commit = trimmed.to_ascii_lowercase().contains("nothing to commit");
+    if !no_verify && !nothing_to_commit && has_commit_hooks(runner, repo_path).await {
+        return AppError::hook_failed(stderr);
+    }
+    AppError::other(trimmed).with_stderr(cleaned)
+}
+
 /// Details the commit composer needs before offering "Amend last commit":
 /// what HEAD is, whether it is already on a remote, whether it has a parent,
 /// and whether a merge/rebase is currently in progress.
@@ -246,6 +299,7 @@ async fn commit_using_temp_index(
     body: Option<&str>,
     trailer_block: Option<&str>,
     author_args: &[String],
+    no_verify: bool,
 ) -> Result<CommitSummary, AppError> {
     let temp_index = git_dir.join(format!("vantage-index-{}", uuid::Uuid::new_v4().simple()));
     let temp_index_str = temp_index.to_string_lossy().to_string();
@@ -336,6 +390,9 @@ async fn commit_using_temp_index(
 
     let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
     commit_args.extend_from_slice(&["commit", "-m", summary]);
+    if no_verify {
+        commit_args.push("--no-verify");
+    }
     let body_str;
     if let Some(b) = body {
         if !b.trim().is_empty() {
@@ -363,7 +420,7 @@ async fn commit_using_temp_index(
     let _ = fs::remove_file(&temp_index);
     let out = out?;
     if !out.success() {
-        return Err(AppError::other(out.stderr));
+        return Err(commit_failure(runner, repo_path, out.stderr, no_verify).await);
     }
 
     // Make the real index agree with the new HEAD for paths that came from the
@@ -431,6 +488,7 @@ async fn commit_root_using_temp_index(
     body: Option<&str>,
     trailer_block: Option<&str>,
     author_args: &[String],
+    no_verify: bool,
 ) -> Result<(), AppError> {
     let temp_index_str = temp_index.to_string_lossy().to_string();
     let selected: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
@@ -520,6 +578,9 @@ async fn commit_root_using_temp_index(
     // `git commit` runs the configured hooks and signing for the root commit.
     let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
     commit_args.extend_from_slice(&["commit", "-m", summary]);
+    if no_verify {
+        commit_args.push("--no-verify");
+    }
     let body_str;
     if let Some(b) = body {
         if !b.trim().is_empty() {
@@ -545,7 +606,7 @@ async fn commit_root_using_temp_index(
         )
         .await?;
     if !out.success() {
-        return Err(AppError::other(out.stderr));
+        return Err(commit_failure(runner, repo_path, out.stderr, no_verify).await);
     }
 
     Ok(())
@@ -572,6 +633,28 @@ pub async fn commit_with_author(
     body: Option<&str>,
     co_authors: &[String],
     author: Option<&CommitAuthor>,
+) -> Result<CommitSummary, AppError> {
+    commit_with_options(
+        runner, repo_path, paths, summary, body, co_authors, author, false,
+    )
+    .await
+}
+
+/// Commit with every option, including an explicit hook bypass.
+///
+/// `no_verify = true` adds `--no-verify` to `git commit` (skips pre-commit and
+/// commit-msg hooks; signing still runs). The caller must have obtained an
+/// explicit user confirmation before enabling it.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_with_options(
+    runner: &GitRunner,
+    repo_path: &Path,
+    paths: &[String],
+    summary: &str,
+    body: Option<&str>,
+    co_authors: &[String],
+    author: Option<&CommitAuthor>,
+    no_verify: bool,
 ) -> Result<CommitSummary, AppError> {
     if summary.trim().is_empty() {
         return Err(AppError::other("Commit summary cannot be empty"));
@@ -719,6 +802,7 @@ pub async fn commit_with_author(
                 body,
                 trailer_block.as_deref(),
                 &author_args,
+                no_verify,
             )
             .await;
         }
@@ -738,6 +822,9 @@ pub async fn commit_with_author(
         // Commit using --only -- <paths_to_commit> with literal pathspecs
         let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
         commit_args.extend_from_slice(&["commit", "-m", summary]);
+        if no_verify {
+            commit_args.push("--no-verify");
+        }
         let body_str;
         if let Some(b) = body {
             if !b.trim().is_empty() {
@@ -772,7 +859,7 @@ pub async fn commit_with_author(
                     }
                     let _ = runner.run_write_literal(repo_path, &reset_args, 20).await;
                 }
-                return Err(AppError::other(out.stderr));
+                return Err(commit_failure(runner, repo_path, out.stderr, no_verify).await);
             }
             Err(e) => {
                 if !untracked_in_paths.is_empty() {
@@ -802,6 +889,7 @@ pub async fn commit_with_author(
             body,
             trailer_block.as_deref(),
             &author_args,
+            no_verify,
         )
         .await;
         remove_temp_index(&temp_index);
@@ -866,6 +954,19 @@ pub async fn amend_commit_with_author(
     summary: &str,
     body: Option<&str>,
     author: Option<&CommitAuthor>,
+) -> Result<CommitSummary, AppError> {
+    amend_commit_with_options(runner, repo_path, paths, summary, body, author, false).await
+}
+
+/// Amend with every option, including an explicit hook bypass.
+pub async fn amend_commit_with_options(
+    runner: &GitRunner,
+    repo_path: &Path,
+    paths: &[String],
+    summary: &str,
+    body: Option<&str>,
+    author: Option<&CommitAuthor>,
+    no_verify: bool,
 ) -> Result<CommitSummary, AppError> {
     if summary.trim().is_empty() {
         return Err(AppError::other("Commit summary cannot be empty"));
@@ -990,6 +1091,9 @@ pub async fn amend_commit_with_author(
 
     let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
     commit_args.extend_from_slice(&["commit", "--amend", "-m", summary]);
+    if no_verify {
+        commit_args.push("--no-verify");
+    }
     if let Some(spec) = &amend_author {
         commit_args.push("--author");
         commit_args.push(spec);
@@ -1024,7 +1128,7 @@ pub async fn amend_commit_with_author(
                 }
                 let _ = runner.run_write_literal(repo_path, &reset_args, 20).await;
             }
-            return Err(AppError::other(out.stderr));
+            return Err(commit_failure(runner, repo_path, out.stderr, no_verify).await);
         }
         Err(e) => {
             if !untracked_in_paths.is_empty() {
@@ -4738,6 +4842,167 @@ mod tests {
             err.message.contains("no merge") || err.message.contains("No merge"),
             "message: {}",
             err.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failing_hook_reports_hook_error_and_no_verify_bypasses_once() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        write_hook(
+            &repo.path,
+            "pre-commit",
+            "echo ran >> \"$PWD/hook-runs.txt\"\n\
+             printf '\\033[31mblocked by pre-commit\\033[0m\\n' >&2\n\
+             exit 1",
+        );
+        fs::write(repo.path.join("chosen.txt"), "public content\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "chosen.txt"], 10)
+            .await
+            .unwrap();
+
+        let error = commit(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "blocked commit",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("the failing hook must reject the commit");
+        assert!(
+            error.is_hook_failure(),
+            "expected HookFailed, got {}: {}",
+            error.code,
+            error.message
+        );
+        let output = error.output().unwrap_or_default();
+        assert!(output.contains("blocked by pre-commit"), "output: {output}");
+        assert!(
+            !output.contains('\u{1b}'),
+            "hook output must be stripped of ANSI escapes: {output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path.join("hook-runs.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Explicit bypass: succeeds and does not run pre-commit again.
+        let summary = commit_with_options(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "blocked commit",
+            None,
+            &[],
+            None,
+            true,
+        )
+        .await
+        .expect("--no-verify must commit despite the failing hook");
+        assert_eq!(summary.subject, "blocked commit");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("hook-runs.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "the bypassed hook must not have run a second time"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_amend_failing_hook_reports_hook_error_and_supports_bypass() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let file = repo.path.join("file.txt");
+        fs::write(&file, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "initial"], 10)
+            .await
+            .unwrap();
+        let before = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        write_hook(
+            &repo.path,
+            "commit-msg",
+            "echo 'rejected by commit-msg' >&2\nexit 1",
+        );
+        let error =
+            amend_commit_with_options(&runner, &repo.path, &[], "new subject", None, None, false)
+                .await
+                .expect_err("the failing commit-msg hook must reject the amend");
+        assert!(error.is_hook_failure(), "code: {}", error.code);
+        assert!(error
+            .output()
+            .unwrap_or_default()
+            .contains("rejected by commit-msg"));
+        let after_failure = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(before, after_failure, "a rejected amend must not move HEAD");
+
+        let amended =
+            amend_commit_with_options(&runner, &repo.path, &[], "new subject", None, None, true)
+                .await
+                .expect("--no-verify must allow the amend");
+        assert_eq!(amended.subject, "new subject");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_login_shell_env_overlay_reaches_pre_commit_hook() {
+        let runner = GitRunner::new();
+        runner.set_hook_env(vec![(
+            "VANTAGE_HOOK_GREETING".to_string(),
+            "hello-from-shell".to_string(),
+        )]);
+        let repo = TempTestRepo::new(&runner).await;
+        write_hook(
+            &repo.path,
+            "pre-commit",
+            "printf '%s' \"$VANTAGE_HOOK_GREETING\" > \"$PWD/hook-env.txt\"",
+        );
+        fs::write(repo.path.join("chosen.txt"), "content\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "chosen.txt"], 10)
+            .await
+            .unwrap();
+
+        commit(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "commit sees overlay",
+            None,
+            &[],
+        )
+        .await
+        .expect("commit should succeed");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("hook-env.txt")).unwrap(),
+            "hello-from-shell"
         );
     }
 }
