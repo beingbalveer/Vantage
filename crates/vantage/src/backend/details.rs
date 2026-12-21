@@ -838,7 +838,9 @@ pub fn compare_branches(
 ///
 /// A two-dot tree diff from the parent of `oldest` to `newest` shows exactly
 /// what applying that range introduced. A root commit has no parent, so the
-/// comparison starts from Git's well-known empty tree.
+/// comparison starts from Git's well-known empty tree. An unknown `oldest`
+/// commit is an error: only a commit that really has no parent starts from the
+/// empty tree, so a bad revision cannot masquerade as a whole-tree change.
 pub fn commit_range_files(
     rt: &tokio::runtime::Runtime,
     runner: &GitRunner,
@@ -847,17 +849,24 @@ pub fn commit_range_files(
     newest: &str,
 ) -> Result<Vec<crate::model::CommitFile>, AppError> {
     const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    let parent_rev = format!("{oldest}^");
-    let parent = rt.block_on(async {
+    let parents_out = rt.block_on(async {
         runner
-            .run_read(path, &["rev-parse", "--verify", &parent_rev])
+            .run_read(path, &["rev-list", "--parents", "-n", "1", oldest])
             .await
-    });
-    let base = match parent {
-        Ok(out) if out.success() && !out.stdout_string().trim().is_empty() => {
-            out.stdout_string().trim().to_string()
-        }
-        _ => EMPTY_TREE.to_string(),
+    })?;
+    if !parents_out.success() {
+        return Err(failed_read("rev-list", &parents_out));
+    }
+    let parents = parents_out.stdout_string();
+    let mut fields = parents.split_whitespace();
+    if fields.next().is_none() {
+        return Err(AppError::other(format!(
+            "Could not resolve commit '{oldest}'."
+        )));
+    }
+    let base = match fields.next() {
+        Some(parent) => parent.to_string(),
+        None => EMPTY_TREE.to_string(),
     };
     diff_files_for_args(rt, runner, path, &[&base, newest])
 }
@@ -1716,6 +1725,13 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
         let single = commit_range_files(&rt, &runner, &dir, &c3, &c3).unwrap();
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].path, "a.txt");
+
+        // An unknown oldest commit is an error, not an empty-tree diff of the
+        // whole snapshot.
+        let missing = "0000000000000000000000000000000000000000";
+        let err = commit_range_files(&rt, &runner, &dir, missing, &c3)
+            .expect_err("an unknown commit must not read as a root range");
+        assert!(!err.message.trim().is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }

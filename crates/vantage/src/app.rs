@@ -3931,9 +3931,28 @@ impl VantageApp {
                     )
                 }
             })
-            .on_success(|app, _outcome| {
-                app.commit_selection = None;
-                app.commit_view = None;
+            .on_success({
+                let repo_id = repo.id.clone();
+                move |app, _outcome| {
+                    // A rescan or switch may have moved the view to another
+                    // repository while this cherry-pick ran; only clear what
+                    // belongs to the repository that changed.
+                    if app
+                        .commit_selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.repo_id == repo_id)
+                    {
+                        app.commit_selection = None;
+                    }
+                    if app
+                        .commit_view
+                        .as_ref()
+                        .is_some_and(|view| view.repo_id == repo_id)
+                    {
+                        app.commit_view = None;
+                        app.commit_wide = false;
+                    }
+                }
             }),
             move |backend, id| backend.cherry_pick(id, &shas, target),
         );
