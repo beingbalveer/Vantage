@@ -329,7 +329,6 @@ impl VantageApp {
         let changes = repo.uncommitted_files.len();
         let ahead = repo.ahead_count.max(0);
         let behind = repo.behind_count.max(0);
-        let clean = changes == 0 && ahead == 0 && behind == 0;
 
         let mut row = div()
             .id(gpui::SharedString::from(format!("workspace-{}", repo.id)))
@@ -402,19 +401,6 @@ impl VantageApp {
                             .fg(theme.status_red)
                             .child(icon("file-diff", IconSize::Xxs, theme.status_red))
                             .child(format!("{changes} chg"))
-                            .into_any_element()
-                    } else if clean {
-                        // The check carries the state without relying on the
-                        // green colour alone.
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .flex_shrink_0()
-                            .text_size(px(9.0))
-                            .fg(theme.text_meta)
-                            .child(icon("circle-check-big", IconSize::Xxs, theme.status_green))
-                            .child("clean")
                             .into_any_element()
                     } else {
                         div().into_any_element()

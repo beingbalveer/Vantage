@@ -10,7 +10,7 @@
 //! - Body: the group filter row (backed by real repository state), a live
 //!   summary with a batch pull action, and the responsive tile grid.
 //! - Tile: identity + branch, a sync strip with real pull/push actions, real
-//!   signal chips (changes, clean, stashes), a detail line and the action
+//!   signal chips (changes, stashes), a detail line and the action
 //!   footer. Clicking a tile opens the full-screen workbench; the footer's
 //!   panel icon opens the repository drawer, whose shell (scrim + card) is
 //!   painted by this view around `render_repo_drawer`.
@@ -762,6 +762,7 @@ impl VantageApp {
             blur_radius: px(0.0),
             spread_radius: px(2.0),
         };
+        let signal_row = self.render_signal_row(theme, repo, cx);
 
         div()
             .debug_selector({
@@ -799,7 +800,7 @@ impl VantageApp {
             )
             .child(header_row)
             .child(self.render_sync_strip(theme, repo, op, cx))
-            .child(self.render_signal_row(theme, repo, cx))
+            .when_some(signal_row, |tile, row| tile.child(row))
             .child(self.render_detail_row(theme, repo))
             .child(self.render_tile_footer(theme, repo, op, cx))
     }
@@ -977,16 +978,28 @@ impl VantageApp {
             .child(actions)
     }
 
-    fn render_signal_row(&self, theme: Theme, repo: &Repository, cx: &mut Context<Self>) -> Div {
+    fn render_signal_row(
+        &self,
+        theme: Theme,
+        repo: &Repository,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let files = repo.uncommitted_files.len();
+        if files == 0 && repo.stash_count == 0 {
+            return None;
+        }
         let g = theme.repoglance;
         let mut row = div()
+            .debug_selector({
+                let id = format!("repo-tile-signals-{}", repo.id);
+                move || id.clone()
+            })
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .min_h(px(SIGNAL_CHIP_HEIGHT));
 
-        let files = repo.uncommitted_files.len();
         if files > 0 {
             let repo_id = repo.id.clone();
             row = row.child(
@@ -1013,24 +1026,6 @@ impl VantageApp {
                     .child(glyph("file-text", 14.0, g.dirty.fg))
                     .child(files.to_string()),
             );
-        } else {
-            row = row.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(SIGNAL_CHIP_HEIGHT))
-                    .pl(px(7.0))
-                    .pr(px(9.0))
-                    .rounded(px(7.0))
-                    .bg(g.clean.bg)
-                    .fg(g.clean.fg)
-                    .font_family(REPOGLANCE_FONT_SANS)
-                    .text_size(px(12.5))
-                    .font_weight(W_SEMIBOLD)
-                    .child(glyph("check", 14.0, g.clean.fg))
-                    .child("Clean"),
-            );
         }
 
         if repo.stash_count > 0 {
@@ -1053,7 +1048,7 @@ impl VantageApp {
             );
         }
 
-        row
+        Some(row)
     }
 
     fn render_detail_row(&self, theme: Theme, repo: &Repository) -> Div {
@@ -1996,6 +1991,36 @@ mod tests {
         assert!(
             grid.origin.y + grid.size.height <= scroll.origin.y + scroll.size.height + px(0.5),
             "the grid fits inside the window instead of scrolling"
+        );
+    }
+
+    #[gpui::test]
+    fn clean_tiles_have_no_clean_signal_chip(cx: &mut gpui::TestAppContext) {
+        use crate::root::RootView;
+
+        let app = cx.new(VantageApp::new);
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        window.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        let mut dirty = repo("dirty", "/work/dirty");
+        dirty.uncommitted_files = vec![file("a.rs", FileChangeStatus::Modified)];
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![repo("clean", "/work/clean"), dirty];
+                app.selected_repo_id = None;
+                cx.notify();
+            });
+        });
+        window.update(|window, cx| {
+            window.draw(cx).clear();
+        });
+
+        assert!(
+            window.debug_bounds("repo-tile-signals-clean").is_none(),
+            "a clean tile should not render a signal row with a Clean chip"
+        );
+        assert!(
+            window.debug_bounds("repo-tile-signals-dirty").is_some(),
+            "a dirty tile keeps its changes chip"
         );
     }
 
