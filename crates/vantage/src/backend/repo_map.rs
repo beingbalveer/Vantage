@@ -13,6 +13,7 @@ use vantage_core::state::{RepoEntry, RepoStatus};
 use vantage_core::GitRunner;
 
 use crate::model::{RepoSyncState, Repository};
+use vantage_core::git::lfs;
 
 use super::{details, now_seconds, relative_time_label};
 
@@ -66,6 +67,9 @@ pub fn map_repo(
         uncommitted_files,
         branches: Vec::new(),
         recent_commits: Vec::new(),
+        uses_lfs: lfs::repo_uses_lfs_attributes(path),
+        lfs: None,
+        submodules: Vec::new(),
         local_only_commits: std::collections::HashSet::new(),
     }
 }

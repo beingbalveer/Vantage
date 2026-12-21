@@ -21,6 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use tokio::runtime::Runtime;
 use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
+use vantage_core::git::config::{self, GitConfig};
+use vantage_core::git::lfs::{self, LfsInfo};
 use vantage_core::git::ops;
 pub use vantage_core::git::refs::BranchDeleteOutcome;
 use vantage_core::git::refs::{
@@ -30,6 +32,7 @@ use vantage_core::git::refs::{
 };
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
 use vantage_core::git::status::query_repo_overview;
+use vantage_core::git::submodule;
 use vantage_core::persist::{PersistedState, StateBackup, StatePersistence};
 use vantage_core::{repos, CancelToken, GitRunner, RepoEntry};
 
@@ -80,6 +83,8 @@ pub struct Backend {
     /// Private engine runtime: every `block_on` in this module runs on it.
     runtime: Runtime,
     runner: GitRunner,
+    /// System proxy detected at startup (Git config, then environment).
+    detected_proxy: Option<String>,
     /// Test-only persistence override. Production goes through the
     /// process-wide handle in [`vantage_core::repos`].
     persistence: Option<StatePersistence>,
@@ -102,9 +107,11 @@ impl Backend {
 
     fn with_persistence(persistence: Option<StatePersistence>) -> Result<Self> {
         let runtime = Runtime::new().context("start the git worker runtime")?;
-        let backend = Self {
+        let runner = GitRunner::new();
+        let mut backend = Self {
             runtime,
-            runner: GitRunner::new(),
+            runner,
+            detected_proxy: None,
             persistence,
             state_warning: Mutex::new(None),
         };
@@ -116,6 +123,13 @@ impl Backend {
             }
         }
         backend.migrate_legacy_groups();
+        let settings = UiSettings::from_state(&backend.state());
+        if settings.git_proxy.trim().is_empty() {
+            backend.detected_proxy = backend
+                .runtime
+                .block_on(config::detect_system_proxy(&backend.runner, None));
+        }
+        backend.apply_git_settings(&settings);
         Ok(backend)
     }
 
@@ -258,6 +272,7 @@ impl Backend {
     pub fn fetch(&self, repo_id: &str) -> Result<()> {
         let path = self.known_path(repo_id)?;
         self.runtime.block_on(sync_fetch(&self.runner, &path))?;
+        self.maybe_update_submodules(&path)?;
         Ok(())
     }
 
@@ -267,6 +282,7 @@ impl Backend {
         let path = self.known_path(repo_id)?;
         self.runtime
             .block_on(sync_pull(&self.runner, &path, None, strategy))?;
+        self.maybe_update_submodules(&path)?;
         Ok(())
     }
 
@@ -330,11 +346,53 @@ impl Backend {
     /// every event. Call [`Backend::flush_state`] before quitting.
     pub fn set_ui_settings(&self, settings: &UiSettings) -> Result<()> {
         let settings = settings.clone();
+        self.apply_git_settings(&settings);
         repos::update_state_debounced(move |state| {
             sets_ui_settings_in(state, &settings)
                 .map_err(|error| vantage_core::AppError::other(error.to_string()))
         })
         .context("save Vantage settings")
+    }
+
+    /// Push proxy/credential settings into the shared Git runner.
+    fn apply_git_settings(&self, settings: &UiSettings) {
+        self.runner
+            .configure_git(build_git_config(settings, self.detected_proxy.clone()));
+    }
+
+    /// Run `git submodule update --init --recursive` after sync when enabled.
+    fn maybe_update_submodules(&self, repo_path: &Path) -> Result<()> {
+        if !self.ui_settings().update_submodules_on_sync {
+            return Ok(());
+        }
+        if !submodule::has_submodules(repo_path) {
+            return Ok(());
+        }
+        self.runtime
+            .block_on(submodule::update_submodules(&self.runner, repo_path))?;
+        Ok(())
+    }
+
+    /// LFS availability, usage and initialization for one repository.
+    pub fn lfs_status(&self, repo_id: &str) -> Result<LfsInfo> {
+        let path = self.known_path(repo_id)?;
+        Ok(self.runtime.block_on(lfs::lfs_status(&self.runner, &path)))
+    }
+
+    /// `git lfs install --local` followed by `git lfs pull`.
+    pub fn initialize_lfs(&self, repo_id: &str) -> Result<()> {
+        let path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(lfs::initialize(&self.runner, &path))?;
+        Ok(())
+    }
+
+    /// `git submodule update --init --recursive` on demand.
+    pub fn update_submodules(&self, repo_id: &str) -> Result<()> {
+        let path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(submodule::update_submodules(&self.runner, &path))?;
+        Ok(())
     }
 
     /// Wait for queued preference writes to reach disk.
@@ -487,7 +545,7 @@ impl Backend {
         name: Option<&str>,
         cancel: &CancelToken,
         on_progress: impl Fn(String) + Send + Sync + 'static,
-    ) -> Result<()> {
+    ) -> Result<Repository> {
         let sink = vantage_core::Sink::new(move |event, payload| {
             if event != CLONE_PROGRESS_EVENT {
                 return;
@@ -508,8 +566,8 @@ impl Backend {
                 None,
                 Some(cancel),
             ))?;
-        self.add_repo(&path)?;
-        Ok(())
+        let repository = self.add_repo(&path)?;
+        Ok(repository)
     }
 
     /// Add one repository-relative path to `.gitignore`.
@@ -1101,6 +1159,20 @@ fn sets_groups_in(
     state.extra.remove(LEGACY_EXTRA_KEY);
 }
 
+/// Build the Git overrides persisted in settings. An explicit proxy wins over
+/// the detected system proxy; the credential helper is only set when enabled.
+fn build_git_config(settings: &UiSettings, detected_proxy: Option<String>) -> GitConfig {
+    let proxy = config::sanitize_proxy(&settings.git_proxy)
+        .or_else(|| detected_proxy.as_deref().and_then(config::sanitize_proxy));
+    let credential_helper = settings
+        .use_git_credential_manager
+        .then(|| "manager".to_string());
+    GitConfig {
+        proxy,
+        credential_helper,
+    }
+}
+
 /// Store the v2 preferences inside the shared `vantage` object, preserving
 /// groups, assignments and any future keys.
 fn sets_ui_settings_in(state: &mut PersistedState, settings: &UiSettings) -> Result<()> {
@@ -1496,6 +1568,49 @@ mod tests {
             "the startup warning is delivered once"
         );
         assert_eq!(backend.state_backups().len(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_overrides_follow_proxy_and_credential_settings() {
+        let settings = UiSettings {
+            git_proxy: " http://proxy.local:8080 ".to_string(),
+            use_git_credential_manager: true,
+            ..UiSettings::default()
+        };
+        let config = build_git_config(&settings, Some("http://system:1".to_string()));
+        assert_eq!(config.proxy.as_deref(), Some("http://proxy.local:8080"));
+        assert_eq!(config.credential_helper.as_deref(), Some("manager"));
+
+        let defaults = UiSettings::default();
+        let config = build_git_config(&defaults, Some("http://system:1".to_string()));
+        assert_eq!(
+            config.proxy.as_deref(),
+            Some("http://system:1"),
+            "an empty setting falls back to the detected system proxy"
+        );
+        assert_eq!(config.credential_helper, None);
+        assert!(
+            !defaults.update_submodules_on_sync,
+            "submodule updates on sync stay opt-in"
+        );
+    }
+
+    #[test]
+    fn saving_git_settings_reconfigures_the_runner() {
+        let dir = temp_state_dir("git_config_runner");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let settings = UiSettings {
+            git_proxy: "http://proxy.local:9999".to_string(),
+            use_git_credential_manager: true,
+            ..UiSettings::default()
+        };
+        backend.set_ui_settings(&settings).unwrap();
+
+        let config = backend.runner.git_config();
+        assert_eq!(config.proxy.as_deref(), Some("http://proxy.local:9999"));
+        assert_eq!(config.credential_helper.as_deref(), Some("manager"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
