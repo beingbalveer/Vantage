@@ -27,7 +27,7 @@ What it configures:
   * Rulesets `protect-main` and `protect-staging`: block deletion and
     force-pushes, require PRs, require checks `Check & Test (ubuntu-latest)`,
     `Check & Test (macos-15)`, `Package app (macos-15)`, and `pr-title`.
-    Admins and GitHub Actions can bypass.
+    Repository admins can bypass.
   * Labels used by release-please and the PR workflow.
 EOF
 }
@@ -149,6 +149,11 @@ workflow_permissions_payload() {
 JSON
 }
 
+# GitHub rejects the built-in GitHub Actions integration as a ruleset bypass
+# actor on user-owned repositories ("Actor GitHub Actions integration must be
+# part of the ruleset source or owner organization"). Only the repository admin
+# role can bypass; release.yml uses RELEASE_PLEASE_TOKEN (an admin-owned PAT)
+# when it pushes the cask commit to protected main.
 ruleset_payload() {
   local name="$1" ref="$2"
   cat <<JSON
@@ -160,11 +165,6 @@ ruleset_payload() {
     {
       "actor_id": 5,
       "actor_type": "RepositoryRole",
-      "bypass_mode": "always"
-    },
-    {
-      "actor_id": 15368,
-      "actor_type": "Integration",
       "bypass_mode": "always"
     }
   ],
