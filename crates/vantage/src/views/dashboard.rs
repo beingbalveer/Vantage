@@ -1399,7 +1399,7 @@ fn overview_row_height(window_height: f32, visible_count: usize, cols: u16) -> O
         return None;
     }
     let cols = usize::from(cols);
-    let rows = (visible_count + cols - 1) / cols;
+    let rows = visible_count.div_ceil(cols);
     let row_height = (window_height
         - HEADER_MIN_HEIGHT
         - HEADER_BORDER
@@ -1768,6 +1768,7 @@ mod tests {
             behind_count: 0,
             has_upstream: true,
             is_detached: false,
+            operation: None,
             last_activity_label: "2m ago".to_string(),
             last_activity_minutes: 2,
             uncommitted_files: Vec::new(),

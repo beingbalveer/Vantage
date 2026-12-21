@@ -213,6 +213,9 @@ pub struct Repository {
     /// HEAD is not on a branch (`git checkout <sha>`), so there is no branch
     /// name to push or publish.
     pub is_detached: bool,
+    /// An in-progress merge/rebase/cherry-pick/revert, if any. Drives the
+    /// operation banner and its Continue/Abort controls.
+    pub operation: Option<vantage_core::state::OperationKind>,
     pub last_activity_label: String,
     pub last_activity_minutes: i64,
     pub uncommitted_files: Vec<ChangedFile>,
@@ -314,6 +317,7 @@ mod tests {
             behind_count: 0,
             has_upstream,
             is_detached: false,
+            operation: None,
             last_activity_label: "just now".to_string(),
             last_activity_minutes: 0,
             uncommitted_files: Vec::new(),

@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::backend::details::RepoDetails;
-use crate::backend::{Backend, BranchDeleteOutcome};
+use crate::backend::{Backend, BranchDeleteOutcome, CherryPickOutcome, CherryPickTarget};
 use crate::model::{
     ChangedFile, FileChangeStatus, NavSection, PreviewLine, RepoSyncState, Repository,
 };
@@ -25,6 +25,7 @@ use crate::theme::{
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use vantage_core::persist::StateBackup;
+use vantage_core::state::OperationKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -50,6 +51,9 @@ pub enum RepoOp {
     Stash,
     Revert,
     Merge,
+    CherryPick,
+    Continue,
+    Abort,
 }
 
 impl RepoOp {
@@ -64,6 +68,9 @@ impl RepoOp {
             Self::Stash => "Stashing…",
             Self::Revert => "Reverting…",
             Self::Merge => "Merging…",
+            Self::CherryPick => "Cherry-picking…",
+            Self::Continue => "Continuing…",
+            Self::Abort => "Aborting…",
             Self::Pull => "Pulling…",
             Self::Push => "Pushing…",
             Self::Commit => "Committing…",
@@ -75,6 +82,8 @@ impl RepoOp {
 /// Side effect to run on the UI thread once an operation succeeds, with the
 /// value the operation produced (a commit's short SHA, or `()` for the rest).
 type SuccessHook<T> = Box<dyn FnOnce(&mut VantageApp, T)>;
+/// Derives the success toast from the value an operation returned.
+type SuccessMessage<T> = Box<dyn FnOnce(&T) -> String>;
 
 /// The git call a branch prompt runs once the user submits a name.
 type BranchAction = Box<dyn FnOnce(&Backend, &str) -> anyhow::Result<()> + Send>;
@@ -86,6 +95,7 @@ type BranchAction = Box<dyn FnOnce(&Backend, &str) -> anyhow::Result<()> + Send>
 pub struct RepoOpReport<T = ()> {
     ok_message: String,
     fail_message: String,
+    success_message: Option<SuccessMessage<T>>,
     on_success: Option<SuccessHook<T>>,
 }
 
@@ -94,8 +104,15 @@ impl<T> RepoOpReport<T> {
         Self {
             ok_message,
             fail_message,
+            success_message: None,
             on_success: None,
         }
+    }
+
+    /// Derive the success toast from the value the operation returned.
+    pub fn success_message(mut self, message: impl FnOnce(&T) -> String + 'static) -> Self {
+        self.success_message = Some(Box::new(message));
+        self
     }
 
     /// Run `hook` on the UI thread when the operation returns successfully.
@@ -525,6 +542,43 @@ fn overlay_notice(background: gpui::Rgba, border: gpui::Rgba, text: gpui::Rgba) 
         .whitespace_normal()
 }
 
+/// A selectable row in a chooser dialog (branch/target pickers).
+fn overlay_option_row(
+    theme: &Theme,
+    id: gpui::SharedString,
+    label: String,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let t = theme.repoglance;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .w_full()
+        .min_h(px(34.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(OVERLAY_BOX_RADIUS))
+        .border_1()
+        .border_color(if selected { t.accent_primary } else { t.line })
+        .bg(if selected { t.surface_subtle } else { t.tile })
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .font_weight(W_MEDIUM)
+        .text_color(t.text)
+        .hover(move |s| s.bg(t.hover))
+        .child(label)
+        .when(selected, |d| {
+            d.child(crate::ui::icon(
+                "check",
+                crate::ui::IconSize::Xs,
+                t.accent_primary,
+            ))
+        })
+}
+
 /// Tinted status disc with its semantic glyph.
 fn overlay_status_disc(
     theme: &Theme,
@@ -886,6 +940,7 @@ pub enum FieldId {
     CommitMessage,
     CommitBody,
     BranchName,
+    CherryBranch,
     CloneUrl,
     CloneParent,
     NewRepoName,
@@ -904,6 +959,7 @@ impl FieldId {
                 | Self::ModalCustomGroup
                 | Self::SettingsBranch
                 | Self::BranchName
+                | Self::CherryBranch
                 | Self::CloneUrl
                 | Self::CloneParent
                 | Self::NewRepoName
@@ -1051,6 +1107,8 @@ pub struct VantageApp {
     clone_parent_focus: FocusHandle,
     /// The commit opened in the Commits tab, if any.
     pub commit_view: Option<CommitView>,
+    /// Ticked commits in the Commits list, shared by workbench and inspector.
+    pub commit_selection: Option<CommitSelection>,
     /// The pane borrows width from the list while a commit diff is open.
     pub commit_wide: bool,
     /// `(pointer x, starting width)` while the sidebar divider is dragged.
@@ -1059,6 +1117,10 @@ pub struct VantageApp {
     /// Name typed for the pending create/rename.
     pub branch_field: FieldState,
     branch_focus: FocusHandle,
+    /// Cherry-pick target dialog and its new-branch name field.
+    pub cherry_prompt: Option<CherryPickPrompt>,
+    pub cherry_field: FieldState,
+    cherry_focus: FocusHandle,
     /// The commit created from this session, while it is still the branch tip.
     pub last_commit: Option<LastCommit>,
     /// Paths the user ticked in the detail pane, per repository, until a commit
@@ -1272,10 +1334,14 @@ impl VantageApp {
             clone_url_focus: cx.focus_handle(),
             clone_parent_focus: cx.focus_handle(),
             commit_view: None,
+            commit_selection: None,
             commit_wide: false,
             sidebar_drag_start: None,
             branch_field: FieldState::new(),
             branch_focus: cx.focus_handle(),
+            cherry_prompt: None,
+            cherry_field: FieldState::new(),
+            cherry_focus: cx.focus_handle(),
             selection: std::collections::HashMap::new(),
             avatars: std::collections::HashMap::new(),
             avatars_pending: HashSet::new(),
@@ -2091,6 +2157,7 @@ impl VantageApp {
             self.expanded_file = None;
             self.context_menu = None;
             self.group_menu_open = false;
+            self.commit_selection = None;
         }
         // Load this repository's own draft before the pane renders. Amend mode
         // is dropped for the repository we are leaving.
@@ -3400,6 +3467,9 @@ impl VantageApp {
                     self.close_file_menu(cx);
                 }
             }
+            ContextAction::CherryPickCommit { repo_id, sha } => {
+                self.open_cherry_pick_for_commit(repo_id, sha, cx);
+            }
             ContextAction::RevertCommit { repo_id, sha } => {
                 self.revert_commit(repo_id, sha, cx);
             }
@@ -3513,6 +3583,398 @@ impl VantageApp {
         if let Some(view) = self.commit_view.as_mut() {
             view.selected = index;
         }
+        cx.notify();
+    }
+
+    /// Whether `sha` (short or full) is part of the current selection.
+    pub fn commit_is_selected(&self, repo: &Repository, sha: &str) -> bool {
+        let Some(selection) = self.commit_selection.as_ref() else {
+            return false;
+        };
+        let full = repo
+            .recent_commits
+            .iter()
+            .find(|commit| commit.full_sha == sha || commit.sha == sha)
+            .map(|commit| commit.full_sha.as_str())
+            .unwrap_or(sha);
+        selection.contains(&repo.id, full)
+    }
+
+    /// The selected commits in the order Git must replay them: oldest first.
+    pub fn selected_commit_shas(&self, repo: &Repository) -> Vec<String> {
+        let Some(selection) = self.commit_selection.as_ref() else {
+            return Vec::new();
+        };
+        if selection.repo_id != repo.id || selection.selected.is_empty() {
+            return Vec::new();
+        }
+        repo.recent_commits
+            .iter()
+            .rev()
+            .filter(|commit| selection.selected.contains(&commit.full_sha))
+            .map(|commit| commit.full_sha.clone())
+            .collect()
+    }
+
+    pub fn selected_commit_count(&self, repo: &Repository) -> usize {
+        self.selected_commit_shas(repo).len()
+    }
+
+    /// Plain click selects one commit; Shift-click selects the contiguous range
+    /// from the anchor to the clicked row.
+    pub fn select_commit(
+        &mut self,
+        repo: &Repository,
+        sha: &str,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = repo
+            .recent_commits
+            .iter()
+            .position(|commit| commit.full_sha == sha || commit.sha == sha)
+        else {
+            return;
+        };
+        let clicked = repo.recent_commits[index].full_sha.clone();
+        if extend {
+            let anchor = self
+                .commit_selection
+                .as_ref()
+                .filter(|selection| selection.repo_id == repo.id)
+                .and_then(|selection| selection.anchor.as_deref())
+                .and_then(|anchor| {
+                    repo.recent_commits
+                        .iter()
+                        .find(|commit| commit.full_sha == anchor)
+                })
+                .map(|commit| commit.full_sha.clone())
+                .unwrap_or_else(|| clicked.clone());
+            let anchor_index = repo
+                .recent_commits
+                .iter()
+                .position(|commit| commit.full_sha == anchor)
+                .unwrap_or(index);
+            let (start, end) = if anchor_index <= index {
+                (anchor_index, index)
+            } else {
+                (index, anchor_index)
+            };
+            let selected = repo.recent_commits[start..=end]
+                .iter()
+                .map(|commit| commit.full_sha.clone())
+                .collect();
+            self.commit_selection = Some(CommitSelection {
+                repo_id: repo.id.clone(),
+                anchor: Some(anchor),
+                selected,
+            });
+        } else {
+            let mut selected = HashSet::new();
+            selected.insert(clicked.clone());
+            self.commit_selection = Some(CommitSelection {
+                repo_id: repo.id.clone(),
+                anchor: Some(clicked),
+                selected,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Tick or untick one commit from its checkbox.
+    pub fn toggle_commit_selected(&mut self, repo: &Repository, sha: &str, cx: &mut Context<Self>) {
+        let Some(commit) = repo
+            .recent_commits
+            .iter()
+            .find(|commit| commit.full_sha == sha || commit.sha == sha)
+        else {
+            return;
+        };
+        let full_sha = commit.full_sha.clone();
+        let selection = self
+            .commit_selection
+            .get_or_insert_with(|| CommitSelection {
+                repo_id: repo.id.clone(),
+                anchor: None,
+                selected: HashSet::new(),
+            });
+        if selection.repo_id != repo.id {
+            *selection = CommitSelection {
+                repo_id: repo.id.clone(),
+                anchor: None,
+                selected: HashSet::new(),
+            };
+        }
+        if selection.selected.remove(&full_sha) {
+            if selection.anchor.as_deref() == Some(full_sha.as_str()) {
+                selection.anchor = repo
+                    .recent_commits
+                    .iter()
+                    .find(|commit| selection.selected.contains(&commit.full_sha))
+                    .map(|commit| commit.full_sha.clone());
+            }
+        } else {
+            selection.selected.insert(full_sha.clone());
+            selection.anchor = Some(full_sha);
+        }
+        if selection.selected.is_empty() {
+            self.commit_selection = None;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_commit_selection(&mut self, cx: &mut Context<Self>) {
+        if self.commit_selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Open the combined diff for the selected commits (oldest..newest). A
+    /// single selection opens that commit's usual detail view.
+    pub fn open_commit_range_view(&mut self, repo: &Repository, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let shas = self.selected_commit_shas(repo);
+        let Some(oldest) = shas.first().cloned() else {
+            return;
+        };
+        let newest = shas.last().cloned().unwrap_or_else(|| oldest.clone());
+        let count = shas.len();
+        if count == 1 {
+            if let Some(commit) = repo
+                .recent_commits
+                .iter()
+                .find(|commit| commit.full_sha == oldest)
+            {
+                self.open_commit_view(repo, commit, cx);
+                return;
+            }
+        }
+        let request = self.begin_load(
+            repo.id.clone(),
+            LoadKind::Range {
+                oldest: oldest.clone(),
+                newest: newest.clone(),
+            },
+        );
+        self.commit_view = Some(CommitView::range(
+            request.clone(),
+            repo,
+            &oldest,
+            &newest,
+            count,
+        ));
+        self.inspector_tab = InspectorTab::Commits;
+
+        let Some(backend) = self.backend.clone() else {
+            apply_commit_result(
+                self.commit_view.as_mut(),
+                &request,
+                Err("vantage-core engine unavailable".to_string()),
+            );
+            cx.notify();
+            return;
+        };
+        let repo_id = repo.id.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { backend.commit_range(&repo_id, &oldest, &newest) })
+                .await;
+            let files = files.map_err(|error| format!("{error:#}"));
+            this.update(cx, |app, cx| {
+                if apply_commit_result(app.commit_view.as_mut(), &request, files) {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open the cherry-pick dialog for the commits selected in the Commits list.
+    pub fn open_cherry_pick_for_selection(&mut self, repo: &Repository, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let shas = self.selected_commit_shas(repo);
+        if shas.is_empty() {
+            self.show_toast("Select one or more commits first", cx);
+            return;
+        }
+        self.start_cherry_pick_prompt(repo, shas, cx);
+    }
+
+    /// Right-click on a commit: if it belongs to the active selection, act on
+    /// the whole selection; otherwise act on just that commit.
+    pub fn open_cherry_pick_for_commit(
+        &mut self,
+        repo_id: &str,
+        sha: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let Some(commit) = repo
+            .recent_commits
+            .iter()
+            .find(|commit| commit.full_sha == sha || commit.sha == sha)
+            .cloned()
+        else {
+            self.show_toast("That commit is no longer in the list", cx);
+            return;
+        };
+        let shas = if self
+            .commit_selection
+            .as_ref()
+            .is_some_and(|selection| selection.contains(&repo.id, &commit.full_sha))
+        {
+            let selected = self.selected_commit_shas(&repo);
+            if selected.is_empty() {
+                vec![commit.full_sha]
+            } else {
+                selected
+            }
+        } else {
+            vec![commit.full_sha]
+        };
+        self.start_cherry_pick_prompt(&repo, shas, cx);
+    }
+
+    pub fn start_cherry_pick_prompt(
+        &mut self,
+        repo: &Repository,
+        shas: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if shas.is_empty() {
+            return;
+        }
+        self.cherry_field.clear();
+        self.cherry_prompt = Some(CherryPickPrompt {
+            repo_id: repo.id.clone(),
+            shas,
+            target: CherryPickTargetChoice::CurrentBranch,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_cherry_prompt(&mut self, cx: &mut Context<Self>) {
+        self.cherry_prompt = None;
+        self.cherry_field.clear();
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    pub fn set_cherry_target(&mut self, target: CherryPickTargetChoice, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.cherry_prompt.as_mut() {
+            prompt.target = target;
+            cx.notify();
+        }
+    }
+
+    /// Confirm the cherry-pick dialog and run it off the UI thread.
+    pub fn submit_cherry_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.cherry_prompt.clone() else {
+            return;
+        };
+        let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned()
+        else {
+            self.cherry_prompt = None;
+            self.cherry_field.clear();
+            self.show_toast(
+                "The repository for this cherry-pick is no longer in the workspace. Nothing was changed.",
+                cx,
+            );
+            return;
+        };
+        let target = match &prompt.target {
+            CherryPickTargetChoice::CurrentBranch => CherryPickTarget::Current,
+            CherryPickTargetChoice::Branch(name) => CherryPickTarget::Branch(name.clone()),
+            CherryPickTargetChoice::NewBranch => {
+                let name = self.cherry_field.value.trim().to_string();
+                if name.is_empty() {
+                    self.show_toast("Type a branch name first", cx);
+                    return;
+                }
+                CherryPickTarget::NewBranch(name)
+            }
+        };
+        let shas = prompt.shas.clone();
+        let count = shas.len();
+        self.cherry_prompt = None;
+        self.cherry_field.clear();
+        self.restore_focus = true;
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::CherryPick,
+            RepoOpReport::new(
+                format!("Cherry-picked {count} commit(s)"),
+                "Could not cherry-pick".to_string(),
+            )
+            .success_message(|outcome: &CherryPickOutcome| {
+                if outcome.conflicted {
+                    format!(
+                        "Cherry-pick stopped on conflicts in {}. Resolve them, then Continue or Abort.",
+                        outcome.branch
+                    )
+                } else {
+                    format!(
+                        "Cherry-picked {} commit(s) onto {}",
+                        outcome.total, outcome.branch
+                    )
+                }
+            })
+            .on_success(|app, _outcome| {
+                app.commit_selection = None;
+                app.commit_view = None;
+            }),
+            move |backend, id| backend.cherry_pick(id, &shas, target),
+        );
+    }
+
+    /// Continue an in-progress merge/rebase/cherry-pick/revert.
+    pub fn continue_repo_operation(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::Continue,
+            RepoOpReport::new(
+                "Continued the operation".to_string(),
+                "Could not continue the operation".to_string(),
+            ),
+            |backend, id| backend.continue_operation(id),
+        );
+    }
+
+    /// Ask before aborting an in-progress merge/rebase/cherry-pick/revert.
+    pub fn ask_abort_repo_operation(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let label = repo
+            .operation
+            .map(|operation| operation.label())
+            .unwrap_or("operation");
+        self.confirm = Some(ConfirmPrompt {
+            title: format!("Abort the {label} in {}?", repo.current_branch),
+            body: "The in-progress operation is rolled back to the state before it started. \
+                   Changes or commits it already applied are reverted."
+                .to_string(),
+            label: "Abort",
+            action: ConfirmAction::AbortOperation {
+                repo_id: repo_id.to_string(),
+            },
+        });
         cx.notify();
     }
 
@@ -3691,6 +4153,21 @@ impl VantageApp {
                         format!("Could not reset to {sha}"),
                     ),
                     move |backend, id| backend.reset_to(id, &sha),
+                );
+            }
+            ConfirmAction::AbortOperation { repo_id } => {
+                let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                    return;
+                };
+                self.run_repo_op(
+                    &repo,
+                    cx,
+                    RepoOp::Abort,
+                    RepoOpReport::new(
+                        "Aborted the operation".to_string(),
+                        "Could not abort the operation".to_string(),
+                    ),
+                    |backend, id| backend.abort_operation(id),
                 );
             }
             ConfirmAction::ForgetRepository { repo_id } => {
@@ -5049,6 +5526,180 @@ impl VantageApp {
             )
     }
 
+    /// Confirmation and target picker for cherry-picking the selected commits.
+    fn render_cherry_prompt(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let Some(prompt) = self.cherry_prompt.clone() else {
+            return div();
+        };
+        let new_branch = prompt.target == CherryPickTargetChoice::NewBranch;
+        if new_branch {
+            if !self.cherry_focus.is_focused(window) {
+                window.focus(&self.cherry_focus);
+            }
+        } else if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.modal_focus);
+        }
+
+        let repo = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned();
+        let repo_label = repo
+            .as_ref()
+            .map(|repo| repo.name.clone())
+            .unwrap_or_else(|| prompt.repo_id.clone());
+        let current_branch = repo
+            .as_ref()
+            .map(|repo| repo.current_branch.clone())
+            .unwrap_or_default();
+        let is_detached = repo.as_ref().is_some_and(|repo| repo.is_detached);
+        let other_branches: Vec<String> = repo
+            .as_ref()
+            .map(|repo| {
+                repo.branches
+                    .iter()
+                    .filter(|branch| !branch.is_current && !branch.name.starts_with("remotes/"))
+                    .map(|branch| branch.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let count = prompt.shas.len();
+        let commits_label = if count == 1 {
+            format!(
+                "1 commit ({})",
+                prompt
+                    .shas
+                    .first()
+                    .map(|sha| sha.chars().take(7).collect::<String>())
+                    .unwrap_or_default()
+            )
+        } else {
+            format!("{count} commits")
+        };
+        let title = format!("Cherry-pick {commits_label}");
+
+        let mut body = overlay_content();
+        body = body.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(W_MEDIUM)
+                .text_color(t.muted)
+                .child(format!("Repository: {repo_label}")),
+        );
+        body = body.child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(W_SEMIBOLD)
+                .text_color(t.text)
+                .child("Cherry-pick onto:"),
+        );
+        if is_detached {
+            body = body.child(
+                overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
+                    .child("HEAD is detached. Check out a branch before cherry-picking."),
+            );
+        }
+        let current_selected = prompt.target == CherryPickTargetChoice::CurrentBranch;
+        body = body.child(
+            overlay_option_row(
+                &theme,
+                gpui::SharedString::from("cherry-target-current"),
+                format!("Current branch ({current_branch})"),
+                current_selected,
+            )
+            .on_click(cx.listener(|this, _e, _w, cx| {
+                this.set_cherry_target(CherryPickTargetChoice::CurrentBranch, cx);
+            })),
+        );
+        for branch in other_branches {
+            let selected = prompt.target == CherryPickTargetChoice::Branch(branch.clone());
+            let target = CherryPickTargetChoice::Branch(branch.clone());
+            body = body.child(
+                overlay_option_row(
+                    &theme,
+                    gpui::SharedString::from(format!("cherry-target-branch-{branch}")),
+                    branch.clone(),
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.set_cherry_target(target.clone(), cx);
+                })),
+            );
+        }
+        body = body.child(
+            overlay_option_row(
+                &theme,
+                gpui::SharedString::from("cherry-target-new"),
+                "New branch…".to_string(),
+                new_branch,
+            )
+            .on_click(cx.listener(|this, _e, _w, cx| {
+                this.set_cherry_target(CherryPickTargetChoice::NewBranch, cx);
+            })),
+        );
+        if new_branch {
+            body = body
+                .child(crate::ui::field_label(&theme, "New branch name"))
+                .child(self.text_field(
+                    FieldId::CherryBranch,
+                    "New branch name",
+                    crate::ui::FieldVariant::Form,
+                    window,
+                    cx,
+                ))
+                .child(crate::ui::keyboard_hint(
+                    &theme,
+                    "Enter confirms · Esc cancels",
+                ));
+        }
+        body = body.child(
+            overlay_notice(t.surface_subtle, alpha(t.border_default, 1.0), t.muted).child(
+                "Needs a clean working tree. If a commit conflicts, Git pauses and the operation \
+                 banner lets you Continue after resolving or Abort to roll back.",
+            ),
+        );
+
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.cancel_cherry_prompt(cx)),
+            )
+            .child(
+                overlay_card(&theme, 460.0)
+                    .debug_selector(|| "cherry-card".to_string())
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, title))
+                    .child(body)
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Cancel", None)
+                                    .id("cherry-cancel")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.cancel_cherry_prompt(cx)
+                                    })),
+                            )
+                            .child(
+                                crate::ui::primary_button(&theme, "Cherry-pick", None)
+                                    .id("cherry-confirm")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.submit_cherry_prompt(cx)
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     /// Small dialog for a branch action: a name to type, or a delete to confirm.
     fn render_branch_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
@@ -5312,13 +5963,20 @@ impl VantageApp {
                                 | RepoOp::Revert
                                 | RepoOp::Stash
                                 | RepoOp::Undo
+                                | RepoOp::CherryPick
+                                | RepoOp::Continue
+                                | RepoOp::Abort
                         ) {
                             app.invalidate_details(&id);
                         }
+                        let ok_message = match report.success_message {
+                            Some(message) => message(&value),
+                            None => report.ok_message,
+                        };
                         if let Some(on_success) = report.on_success {
                             on_success(app, value);
                         }
-                        app.show_toast(report.ok_message, cx);
+                        app.show_toast(ok_message, cx);
                     }
                     Err(error) => {
                         app.show_error_toast(format!("{}: {error}", report.fail_message), cx)
@@ -6089,6 +6747,7 @@ impl VantageApp {
             || self.stash_modal.is_some()
             || self.confirm.is_some()
             || self.branch_prompt.is_some()
+            || self.cherry_prompt.is_some()
     }
 
     /// The repository tiles are on screen and can take list navigation.
@@ -6130,6 +6789,7 @@ impl VantageApp {
             FieldId::CommitMessage,
             FieldId::CommitBody,
             FieldId::BranchName,
+            FieldId::CherryBranch,
             FieldId::CloneUrl,
             FieldId::CloneParent,
             FieldId::NewRepoName,
@@ -6167,6 +6827,10 @@ impl VantageApp {
                     self.branch_prompt.as_ref().map(|prompt| &prompt.kind),
                     Some(BranchPromptKind::Create { .. } | BranchPromptKind::Rename { .. })
                 ),
+                FieldId::CherryBranch => self
+                    .cherry_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.target == CherryPickTargetChoice::NewBranch),
                 FieldId::CloneUrl | FieldId::CloneParent => self.is_clone_modal_open,
                 FieldId::NewRepoName | FieldId::NewRepoParent => self.is_new_repo_modal_open,
                 FieldId::RepoSearch => self.repo_list_visible(),
@@ -6307,6 +6971,8 @@ impl VantageApp {
             self.close_add_modal(cx);
         } else if self.branch_prompt.is_some() {
             self.cancel_branch_prompt(cx);
+        } else if self.cherry_prompt.is_some() {
+            self.cancel_cherry_prompt(cx);
         } else if self.confirm.is_some() {
             self.cancel_confirm(cx);
         } else if self.is_clone_modal_open {
@@ -6353,6 +7019,7 @@ impl VantageApp {
             FieldId::CommitBody => &mut self.composers.active_mut().body,
             FieldId::SettingsEditor => &mut self.settings_editor_field,
             FieldId::BranchName => &mut self.branch_field,
+            FieldId::CherryBranch => &mut self.cherry_field,
             FieldId::CloneUrl => &mut self.clone_url,
             FieldId::CloneParent => &mut self.clone_parent,
             FieldId::NewRepoName => &mut self.new_repo_name,
@@ -6371,6 +7038,7 @@ impl VantageApp {
             FieldId::CommitBody => &self.composers.active().body,
             FieldId::SettingsEditor => &self.settings_editor_field,
             FieldId::BranchName => &self.branch_field,
+            FieldId::CherryBranch => &self.cherry_field,
             FieldId::CloneUrl => &self.clone_url,
             FieldId::CloneParent => &self.clone_parent,
             FieldId::NewRepoName => &self.new_repo_name,
@@ -6389,6 +7057,7 @@ impl VantageApp {
             FieldId::CommitMessage => self.commit_focus.clone(),
             FieldId::CommitBody => self.commit_body_focus.clone(),
             FieldId::BranchName => self.branch_focus.clone(),
+            FieldId::CherryBranch => self.cherry_focus.clone(),
             FieldId::CloneUrl => self.clone_url_focus.clone(),
             FieldId::CloneParent => self.clone_parent_focus.clone(),
             FieldId::NewRepoName => self.new_repo_name_focus.clone(),
@@ -6452,6 +7121,10 @@ impl VantageApp {
             cx.notify();
             return;
         }
+        if id == FieldId::CherryBranch {
+            self.cancel_cherry_prompt(cx);
+            return;
+        }
         if id == FieldId::CommitMessage && self.composer().amending {
             self.cancel_amend(cx);
             return;
@@ -6492,6 +7165,7 @@ impl VantageApp {
             FieldId::SettingsEditor => self.commit_settings_editor(cx),
             FieldId::CommitMessage => self.commit_selected(cx),
             FieldId::BranchName => self.submit_branch_prompt(cx),
+            FieldId::CherryBranch => self.submit_cherry_prompt(cx),
             FieldId::CommitBody => self.commit_selected(cx),
             FieldId::CloneUrl => self.submit_clone(cx),
             FieldId::CloneParent => self.submit_clone(cx),
@@ -6551,6 +7225,180 @@ impl VantageApp {
             }));
 
         row
+    }
+
+    /// Banner for an in-progress merge/rebase/cherry-pick/revert, with the
+    /// Continue and Abort actions. Shared by the workbench and the inspector.
+    pub fn render_operation_banner(
+        &self,
+        repo: &Repository,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let operation = repo.operation?;
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let busy = self.repo_op(&repo.id).is_some();
+        let conflicted = repo
+            .uncommitted_files
+            .iter()
+            .filter(|file| matches!(file.status, FileChangeStatus::Conflicted))
+            .count();
+        let title = match operation {
+            OperationKind::Merge => "Merge in progress",
+            OperationKind::Rebase => "Rebase in progress",
+            OperationKind::CherryPick => "Cherry-pick in progress",
+            OperationKind::Revert => "Revert in progress",
+        };
+        let detail = if conflicted > 0 {
+            let noun = if conflicted == 1 { "file" } else { "files" };
+            format!(
+                "{conflicted} conflicted {noun}. Resolve them in your editor, stage the resolution, then Continue or Abort."
+            )
+        } else {
+            format!(
+                "The {} is still in progress. Continue when it is ready, or Abort to roll it back.",
+                operation.label()
+            )
+        };
+        let repo_continue = repo.id.clone();
+        let repo_abort = repo.id.clone();
+        let mut continue_button = crate::ui::secondary_button(&theme, "Continue", None)
+            .id("operation-continue")
+            .debug_selector(|| "operation-continue".to_string())
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                this.continue_repo_operation(&repo_continue, cx);
+            }));
+        let mut abort_button = crate::ui::secondary_button(&theme, "Abort", None)
+            .id("operation-abort")
+            .debug_selector(|| "operation-abort".to_string())
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                this.ask_abort_repo_operation(&repo_abort, cx);
+            }));
+        if busy {
+            continue_button = continue_button.opacity(0.6);
+            abort_button = abort_button.opacity(0.6);
+        }
+        Some(
+            div()
+                .debug_selector(|| "operation-banner".to_string())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .w_full()
+                .px(px(16.0))
+                .py(px(10.0))
+                .bg(t.diverged.bg)
+                .border_b_1()
+                .border_color(alpha(t.diverged.fg, 0.35))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(crate::ui::icon(
+                            "alert-triangle",
+                            crate::ui::IconSize::Sm,
+                            t.diverged.fg,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(W_SEMIBOLD)
+                                        .text_color(t.diverged.fg)
+                                        .child(title),
+                                )
+                                .child(div().text_size(px(12.0)).text_color(t.text2).child(detail)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(continue_button)
+                        .child(abort_button),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Actions for the current commit selection: combined diff, cherry-pick
+    /// and clear. Rendered by the workbench and the inspector Commits lists.
+    pub fn render_commit_selection_bar(
+        &self,
+        repo: &Repository,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let count = self.selected_commit_count(repo);
+        if count == 0 {
+            return None;
+        }
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let noun = if count == 1 { "commit" } else { "commits" };
+        let repo_view = repo.clone();
+        let repo_pick = repo.clone();
+        Some(
+            div()
+                .debug_selector(|| "commit-selection-bar".to_string())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(alpha(t.accent_primary, 0.35))
+                .bg(t.surface_subtle)
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(W_SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child(format!("{count} {noun} selected")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(
+                            crate::ui::secondary_button(&theme, "View changes", None)
+                                .id("commit-selection-view")
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.open_commit_range_view(&repo_view, cx);
+                                })),
+                        )
+                        .child(
+                            crate::ui::secondary_button(&theme, "Cherry-pick…", None)
+                                .id("commit-selection-cherry")
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.open_cherry_pick_for_selection(&repo_pick, cx);
+                                })),
+                        )
+                        .child(
+                            crate::ui::secondary_button(&theme, "Clear", None)
+                                .id("commit-selection-clear")
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.clear_commit_selection(cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -6764,6 +7612,10 @@ impl Render for VantageApp {
             let modal = self.render_branch_modal(window, cx);
             root = root.child(deferred(modal));
         }
+        if self.cherry_prompt.is_some() {
+            let modal = self.render_cherry_prompt(window, cx);
+            root = root.child(deferred(modal));
+        }
         if self.is_add_modal_open {
             root = root.child(self.render_add_repo_modal(window, cx));
         }
@@ -6795,6 +7647,7 @@ pub struct LoadRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadKind {
     Commit { sha: String },
+    Range { oldest: String, newest: String },
     Compare { base: String, other: String },
     Stashes,
 }
@@ -6883,6 +7736,40 @@ fn apply_stash_result(
     true
 }
 
+/// A set of commits ticked in the Commits list, pinned to one repository.
+///
+/// Selection is by full SHA so a background rescan cannot make a row point at
+/// a different commit. `anchor` is the row a Shift-click extends from.
+#[derive(Clone, Debug, Default)]
+pub struct CommitSelection {
+    pub repo_id: String,
+    pub anchor: Option<String>,
+    pub selected: HashSet<String>,
+}
+
+impl CommitSelection {
+    fn contains(&self, repo_id: &str, full_sha: &str) -> bool {
+        self.repo_id == repo_id && self.selected.contains(full_sha)
+    }
+}
+
+/// Where the cherry-pick dialog will land the selected commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CherryPickTargetChoice {
+    CurrentBranch,
+    Branch(String),
+    NewBranch,
+}
+
+/// Confirmation and target picker for cherry-picking one commit or a range.
+#[derive(Clone, Debug)]
+pub struct CherryPickPrompt {
+    pub repo_id: String,
+    /// Oldest first, the order Git must replay them in.
+    pub shas: Vec<String>,
+    pub target: CherryPickTargetChoice,
+}
+
 /// A destructive action waiting for confirmation.
 #[derive(Clone, Debug)]
 pub struct ConfirmPrompt {
@@ -6899,6 +7786,7 @@ pub enum ConfirmAction {
     MergeBranch { repo_id: String, target: String },
     UpdateFromDefault { repo_id: String },
     ResetToCommit { repo_id: String, sha: String },
+    AbortOperation { repo_id: String },
 }
 
 /// A commit opened in the detail view: its files, and which one is on screen.
@@ -6915,6 +7803,8 @@ pub struct CommitView {
     pub loading: bool,
     /// True when this is a branch comparison rather than one commit.
     pub comparing: bool,
+    /// True when this is a combined diff for a selected commit range.
+    pub range: bool,
     /// The load this view is waiting on; a result for any other request is
     /// discarded.
     pub request: LoadRequest,
@@ -6935,6 +7825,62 @@ impl CommitView {
             selected: 0,
             loading: true,
             comparing: false,
+            range: false,
+            request,
+            error: None,
+        }
+    }
+
+    fn range(
+        request: LoadRequest,
+        repo: &Repository,
+        oldest: &str,
+        newest: &str,
+        count: usize,
+    ) -> Self {
+        let oldest_entry = repo
+            .recent_commits
+            .iter()
+            .find(|commit| commit.full_sha == oldest);
+        let newest_entry = repo
+            .recent_commits
+            .iter()
+            .find(|commit| commit.full_sha == newest);
+        let (subject, sha) = if count == 1 {
+            match oldest_entry {
+                Some(commit) => (commit.message.clone(), commit.sha.clone()),
+                None => (format!("Changes in {oldest}"), oldest.to_string()),
+            }
+        } else {
+            let oldest_sha = oldest_entry
+                .map(|commit| commit.sha.clone())
+                .unwrap_or_else(|| oldest.chars().take(7).collect());
+            let newest_sha = newest_entry
+                .map(|commit| commit.sha.clone())
+                .unwrap_or_else(|| newest.chars().take(7).collect());
+            let oldest_subject = oldest_entry
+                .map(|commit| commit.message.clone())
+                .unwrap_or_else(|| oldest_sha.clone());
+            let newest_subject = newest_entry
+                .map(|commit| commit.message.clone())
+                .unwrap_or_else(|| newest_sha.clone());
+            (
+                format!("{count} commits · {newest_subject} … {oldest_subject}"),
+                format!("{oldest_sha}..{newest_sha}"),
+            )
+        };
+        Self {
+            repo_id: repo.id.clone(),
+            sha,
+            subject,
+            author: String::new(),
+            author_email: String::new(),
+            time: String::new(),
+            files: Vec::new(),
+            selected: 0,
+            loading: true,
+            comparing: false,
+            range: true,
             request,
             error: None,
         }
@@ -6952,6 +7898,7 @@ impl CommitView {
             selected: 0,
             loading: true,
             comparing: true,
+            range: false,
             request,
             error: None,
         }
@@ -7235,6 +8182,10 @@ impl ContextMenu {
                 // Only the tip commit can be rewritten, and only while it is
                 // still local.
                 let mut actions = vec![
+                    ContextAction::CherryPickCommit {
+                        repo_id: repo_id.clone(),
+                        sha: short.clone(),
+                    },
                     ContextAction::RevertCommit {
                         repo_id: repo_id.clone(),
                         sha: short.clone(),
@@ -7342,6 +8293,10 @@ pub enum ContextAction {
         subject: String,
         body: String,
     },
+    CherryPickCommit {
+        repo_id: String,
+        sha: String,
+    },
     RevertCommit {
         repo_id: String,
         sha: String,
@@ -7376,6 +8331,7 @@ impl ContextAction {
             Self::RenameCurrentBranch { .. } => "Rename current branch",
             Self::DeleteBranch { .. } => "Delete branch",
             Self::AmendCommit { .. } => "Amend commit",
+            Self::CherryPickCommit { .. } => "Cherry-pick…",
             Self::RevertCommit { .. } => "Revert commit",
             Self::ResetBranchHere { .. } => "Reset branch here",
         }
@@ -7415,6 +8371,7 @@ impl ContextAction {
             | Self::RenameCurrentBranch { repo_id, .. }
             | Self::DeleteBranch { repo_id, .. }
             | Self::AmendCommit { repo_id, .. }
+            | Self::CherryPickCommit { repo_id, .. }
             | Self::RevertCommit { repo_id, .. }
             | Self::ResetBranchHere { repo_id, .. } => repo_id,
         }
@@ -7791,6 +8748,7 @@ mod tests {
             behind_count: 0,
             has_upstream: true,
             is_detached: false,
+            operation: None,
             last_activity_label: "just now".to_string(),
             last_activity_minutes: 0,
             uncommitted_files: files,
@@ -8483,6 +9441,133 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    fn commit_selection_supports_single_shift_click_checkbox_and_clear(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let repo = repo_with_commits(&["ccc", "bbb", "aaa"]);
+                app.repos = vec![repo.clone()];
+
+                app.select_commit(&repo, "ccc", false, cx);
+                assert_eq!(app.selected_commit_shas(&repo), vec!["ccc"]);
+
+                app.select_commit(&repo, "aaa", true, cx);
+                assert_eq!(
+                    app.selected_commit_shas(&repo),
+                    vec!["aaa", "bbb", "ccc"],
+                    "the selection is ordered oldest first for replay and diffing"
+                );
+
+                app.toggle_commit_selected(&repo, "bbb", cx);
+                assert_eq!(app.selected_commit_shas(&repo), vec!["aaa", "ccc"]);
+
+                app.clear_commit_selection(cx);
+                assert!(app.commit_selection.is_none());
+                assert!(app.selected_commit_shas(&repo).is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn cherry_pick_prompt_uses_selection_oldest_first_and_stays_open_on_empty_new_branch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+
+        let app = cx.new(VantageApp::new);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let repo = repo_with_commits(&["ccc", "bbb", "aaa"]);
+                app.repos = vec![repo.clone()];
+                app.selected_repo_id = Some("repo-1".to_string());
+
+                app.select_commit(&repo, "ccc", false, cx);
+                app.select_commit(&repo, "bbb", true, cx);
+                app.open_cherry_pick_for_commit("repo-1", "bbb", cx);
+                let prompt = app
+                    .cherry_prompt
+                    .clone()
+                    .expect("the commit menu opens the dialog");
+                assert_eq!(
+                    prompt.shas,
+                    vec!["bbb", "ccc"],
+                    "the selected range is passed oldest first"
+                );
+
+                app.set_cherry_target(CherryPickTargetChoice::NewBranch, cx);
+                app.selected_repo_id = Some("repo-2".to_string());
+                app.submit_cherry_prompt(cx);
+                assert!(
+                    app.cherry_prompt.is_some(),
+                    "an empty new-branch name keeps the dialog open"
+                );
+                assert!(
+                    app.toast
+                        .as_ref()
+                        .is_some_and(|toast| toast.message.contains("branch name")),
+                    "the user is told to type a name"
+                );
+
+                // Clicking a commit outside the selection acts on just it.
+                app.cancel_cherry_prompt(cx);
+                app.open_cherry_pick_for_commit("repo-1", "aaa", cx);
+                assert_eq!(app.cherry_prompt.as_ref().unwrap().shas, vec!["aaa"]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn operation_banner_offers_continue_and_abort_confirm(cx: &mut gpui::TestAppContext) {
+        let mut repo = repo_with_commits(&["aaa1111"]);
+        repo.operation = Some(OperationKind::CherryPick);
+        repo.uncommitted_files = vec![ChangedFile {
+            path: "conflict.txt".to_string(),
+            status: FileChangeStatus::Conflicted,
+            additions: 0,
+            deletions: 0,
+            staged: false,
+            orig_path: None,
+            diff_preview: Vec::new(),
+            preview_truncated: false,
+        }];
+        let (app, window) = open_test_window(cx, vec![repo]);
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                cx.notify();
+            });
+        });
+        draw(window);
+
+        assert!(
+            window.debug_bounds("operation-banner").is_some(),
+            "the in-progress banner is visible in the workbench"
+        );
+        assert!(window.debug_bounds("operation-continue").is_some());
+        let abort = window
+            .debug_bounds("operation-abort")
+            .expect("abort control is drawn");
+        window.simulate_click(abort.center(), Modifiers::none());
+        draw(window);
+
+        let action = window.update(|_window, cx| {
+            app.read(cx)
+                .confirm
+                .as_ref()
+                .map(|prompt| prompt.action.clone())
+        });
+        assert!(
+            matches!(action, Some(ConfirmAction::AbortOperation { .. })),
+            "Abort asks for confirmation before rolling back"
+        );
     }
 
     #[test]
@@ -9857,6 +10942,7 @@ mod tests {
         assert_eq!(
             styled_labels(&tip),
             vec![
+                ("Cherry-pick…", false),
                 ("Revert commit", false),
                 ("Reset branch here", true),
                 ("Amend commit", false),
@@ -9865,6 +10951,10 @@ mod tests {
         assert_eq!(
             action_rows(&tip),
             vec![
+                ContextAction::CherryPickCommit {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234".to_string(),
+                },
                 ContextAction::RevertCommit {
                     repo_id: "repo-1".to_string(),
                     sha: "abc1234".to_string(),
@@ -9885,6 +10975,10 @@ mod tests {
         assert_eq!(
             action_rows(&older),
             vec![
+                ContextAction::CherryPickCommit {
+                    repo_id: "repo-1".to_string(),
+                    sha: "abc1234".to_string(),
+                },
                 ContextAction::RevertCommit {
                     repo_id: "repo-1".to_string(),
                     sha: "abc1234".to_string(),

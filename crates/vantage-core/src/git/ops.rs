@@ -1914,6 +1914,194 @@ pub async fn revert_range(
     Ok(reverted)
 }
 
+/// Where a cherry-pick lands. The commits themselves are applied in the order
+/// they are passed; callers selecting a history range pass the oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CherryPickTarget {
+    /// Apply onto the branch that is already checked out.
+    Current,
+    /// Check out an existing local branch, then apply onto it.
+    Branch(String),
+    /// Create a branch at the current HEAD, check it out, then apply onto it.
+    NewBranch(String),
+}
+
+/// What a cherry-pick did. A conflict is a normal outcome, not an error: Git
+/// leaves the operation in progress so the UI can offer Continue or Abort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CherryPickOutcome {
+    /// The branch the commits were applied onto.
+    pub branch: String,
+    /// How many commits were requested.
+    pub total: usize,
+    /// Git stopped on conflicts and left a cherry-pick in progress.
+    pub conflicted: bool,
+}
+
+/// Cherry-pick one commit or a sequence of commits onto a branch.
+///
+/// Runs under the repository lock and refuses a dirty tree, a detached HEAD,
+/// or another merge/rebase/cherry-pick/revert already in progress. On conflict
+/// the operation is deliberately left in progress (not aborted) so the
+/// existing Continue/Abort flow can finish or back it out.
+pub async fn cherry_pick(
+    runner: &GitRunner,
+    repo_path: &Path,
+    shas: &[String],
+    target: CherryPickTarget,
+) -> Result<CherryPickOutcome, AppError> {
+    let shas: Vec<String> = shas
+        .iter()
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty())
+        .collect();
+    if shas.is_empty() {
+        return Err(AppError::other(
+            "Select at least one commit to cherry-pick.",
+        ));
+    }
+
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    let git_dir = get_real_git_dir(runner, repo_path).await?;
+    if let Some(op) = operation_in_progress(&git_dir) {
+        return Err(AppError::conflict(format!(
+            "A {} is already in progress. Finish or abort it before cherry-picking.",
+            op
+        )));
+    }
+
+    let status_out = runner
+        .run_read(
+            repo_path,
+            &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+        )
+        .await?;
+    if !status_out.success() {
+        return Err(AppError::other(status_out.stderr));
+    }
+    if !status_out.stdout.is_empty() {
+        return Err(AppError::dirty(
+            "Working tree is dirty. Commit or discard your changes first before cherry-picking.",
+        ));
+    }
+
+    let branch_out = runner
+        .run_read(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await?;
+    if !branch_out.success() {
+        return Err(AppError::other(branch_out.stderr));
+    }
+    let current = branch_out.stdout_string().trim().to_string();
+    if current.is_empty() || current == "HEAD" {
+        return Err(AppError::other(
+            "HEAD is detached. Check out a branch before cherry-picking.",
+        ));
+    }
+
+    let branch = match target {
+        CherryPickTarget::Current => current,
+        CherryPickTarget::Branch(name) => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err(AppError::new(
+                    "Validation",
+                    "Choose a branch to cherry-pick onto.",
+                ));
+            }
+            let exists = runner
+                .run_read(
+                    repo_path,
+                    &[
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{name}"),
+                    ],
+                )
+                .await?;
+            if !exists.success() {
+                return Err(AppError::not_found(format!(
+                    "Branch '{name}' no longer exists."
+                )));
+            }
+            if name != current {
+                let switch = runner
+                    .run_write(repo_path, &["checkout", &name], 20)
+                    .await?;
+                if !switch.success() {
+                    return Err(AppError::other(switch.stderr));
+                }
+            }
+            name
+        }
+        CherryPickTarget::NewBranch(name) => {
+            let name = name.trim().to_string();
+            crate::git::refs::validate_branch_name(runner, repo_path, &name).await?;
+            let exists = runner
+                .run_read(
+                    repo_path,
+                    &[
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{name}"),
+                    ],
+                )
+                .await?;
+            if exists.success() {
+                return Err(AppError::new(
+                    "Validation",
+                    format!("A branch named '{name}' already exists."),
+                ));
+            }
+            let create = runner
+                .run_write(repo_path, &["checkout", "-b", &name], 20)
+                .await?;
+            if !create.success() {
+                return Err(AppError::other(create.stderr));
+            }
+            name
+        }
+    };
+
+    let mut args: Vec<&str> = vec!["cherry-pick", "--no-edit"];
+    args.extend(shas.iter().map(String::as_str));
+    let out = runner
+        .run_env(
+            Some(repo_path),
+            &args,
+            60,
+            true,
+            &[("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")],
+        )
+        .await?;
+
+    if !out.success() {
+        let operation = detect_operation(&git_dir);
+        let conflicted = operation == Some(OperationKind::CherryPick)
+            || !unmerged_paths(runner, repo_path)
+                .await
+                .unwrap_or_default()
+                .is_empty();
+        if conflicted {
+            return Ok(CherryPickOutcome {
+                branch,
+                total: shas.len(),
+                conflicted: true,
+            });
+        }
+        return Err(AppError::other(out.stderr.trim().to_string()).with_stderr(out.stderr));
+    }
+
+    Ok(CherryPickOutcome {
+        branch,
+        total: shas.len(),
+        conflicted: false,
+    })
+}
+
 pub async fn check_pushed(
     runner: &GitRunner,
     repo_path: &Path,
@@ -4739,5 +4927,232 @@ mod tests {
             "message: {}",
             err.message
         );
+    }
+    async fn git_ok(runner: &GitRunner, repo_path: &Path, args: &[&str]) -> String {
+        let out = runner.run_write(repo_path, args, 30).await.unwrap();
+        assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+        out.stdout_string()
+    }
+
+    async fn seed_cherry_pick_repo(
+        runner: &GitRunner,
+        repo: &TempTestRepo,
+    ) -> (String, String, String) {
+        fs::write(repo.path.join("base.txt"), "base\n").unwrap();
+        git_ok(runner, &repo.path, &["add", "base.txt"]).await;
+        git_ok(runner, &repo.path, &["commit", "-m", "base"]).await;
+
+        git_ok(runner, &repo.path, &["checkout", "-b", "topic"]).await;
+        fs::write(repo.path.join("one.txt"), "one\n").unwrap();
+        git_ok(runner, &repo.path, &["add", "one.txt"]).await;
+        git_ok(runner, &repo.path, &["commit", "-m", "c1"]).await;
+        let c1 = git_ok(runner, &repo.path, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        fs::write(repo.path.join("two.txt"), "two\n").unwrap();
+        git_ok(runner, &repo.path, &["add", "two.txt"]).await;
+        git_ok(runner, &repo.path, &["commit", "-m", "c2"]).await;
+        let c2 = git_ok(runner, &repo.path, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        git_ok(runner, &repo.path, &["checkout", "main"]).await;
+        let base = git_ok(runner, &repo.path, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        (base, c1, c2)
+    }
+
+    #[tokio::test]
+    async fn test_cherry_pick_single_range_and_targets() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let (base, c1, c2) = seed_cherry_pick_repo(&runner, &repo).await;
+
+        // Single commit onto the current branch.
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c2),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect("single cherry-pick should succeed");
+        assert_eq!(outcome.branch, "main");
+        assert_eq!(outcome.total, 1);
+        assert!(!outcome.conflicted);
+        assert!(repo.path.join("two.txt").exists());
+        assert!(!repo.path.join("one.txt").exists());
+        let subject = git_ok(&runner, &repo.path, &["log", "-1", "--format=%s"]).await;
+        assert_eq!(subject.trim(), "c2");
+
+        // A range is applied oldest first, so the newest selected commit is on top.
+        git_ok(&runner, &repo.path, &["reset", "--hard", &base]).await;
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            &[c1.clone(), c2.clone()],
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect("range cherry-pick should succeed");
+        assert_eq!(outcome.total, 2);
+        let log = git_ok(&runner, &repo.path, &["log", "-2", "--format=%s"]).await;
+        assert_eq!(log.lines().collect::<Vec<_>>(), vec!["c2", "c1"]);
+        assert!(repo.path.join("one.txt").exists());
+        assert!(repo.path.join("two.txt").exists());
+
+        // Cherry-pick onto another existing branch (checking it out first).
+        git_ok(&runner, &repo.path, &["checkout", "-b", "target", &base]).await;
+        git_ok(&runner, &repo.path, &["checkout", "main"]).await;
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c1),
+            CherryPickTarget::Branch("target".to_string()),
+        )
+        .await
+        .expect("cherry-pick onto another branch should succeed");
+        assert_eq!(outcome.branch, "target");
+        let head = git_ok(&runner, &repo.path, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+        assert_eq!(head.trim(), "target");
+        assert!(repo.path.join("one.txt").exists());
+
+        // Creating a new branch from the cherry-pick.
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c2),
+            CherryPickTarget::NewBranch("picked".to_string()),
+        )
+        .await
+        .expect("cherry-pick into a new branch should succeed");
+        assert_eq!(outcome.branch, "picked");
+        let head = git_ok(&runner, &repo.path, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+        assert_eq!(head.trim(), "picked");
+        let subject = git_ok(&runner, &repo.path, &["log", "-1", "--format=%s"]).await;
+        assert_eq!(subject.trim(), "c2");
+    }
+
+    #[tokio::test]
+    async fn test_cherry_pick_guards_dirty_operation_and_detached() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let (_base, c1, _c2) = seed_cherry_pick_repo(&runner, &repo).await;
+
+        // Dirty working tree (including untracked files) is refused.
+        fs::write(repo.path.join("dirty.txt"), "dirty\n").unwrap();
+        let err = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c1),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect_err("dirty tree must be refused");
+        assert_eq!(err.code, "Dirty");
+        fs::remove_file(repo.path.join("dirty.txt")).unwrap();
+
+        // Another operation in progress is refused.
+        fs::write(repo.path.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
+        let err = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c1),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect_err("in-progress merge must be refused");
+        assert_eq!(err.code, "Conflict");
+        fs::remove_file(repo.path.join(".git/MERGE_HEAD")).unwrap();
+
+        // Detached HEAD is refused.
+        git_ok(&runner, &repo.path, &["checkout", "--detach", "HEAD"]).await;
+        let err = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c1),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect_err("detached HEAD must be refused");
+        assert!(err.message.contains("detached"), "message: {}", err.message);
+
+        // No commits selected is refused before touching git.
+        git_ok(&runner, &repo.path, &["checkout", "main"]).await;
+        let err = cherry_pick(&runner, &repo.path, &[], CherryPickTarget::Current)
+            .await
+            .expect_err("empty selection must be refused");
+        assert!(err.message.contains("at least one commit"));
+    }
+
+    #[tokio::test]
+    async fn test_cherry_pick_conflict_pauses_for_continue_and_abort() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "base\n").unwrap();
+        git_ok(&runner, &repo.path, &["add", "f.txt"]).await;
+        git_ok(&runner, &repo.path, &["commit", "-m", "base"]).await;
+
+        git_ok(&runner, &repo.path, &["checkout", "-b", "topic"]).await;
+        fs::write(&f, "topic\n").unwrap();
+        git_ok(&runner, &repo.path, &["commit", "-am", "topic change"]).await;
+        let topic = git_ok(&runner, &repo.path, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+
+        git_ok(&runner, &repo.path, &["checkout", "main"]).await;
+        fs::write(&f, "main\n").unwrap();
+        git_ok(&runner, &repo.path, &["commit", "-am", "main change"]).await;
+
+        // A conflicting pick stops, leaves CHERRY_PICK_HEAD and does not abort.
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&topic),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect("a conflict is a normal paused outcome");
+        assert!(outcome.conflicted);
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::CherryPick));
+        assert_eq!(
+            unmerged_paths(&runner, &repo.path).await.unwrap(),
+            vec!["f.txt".to_string()]
+        );
+
+        // Continuing while unresolved reports the conflict, not a silent success.
+        let err = continue_operation(&runner, &repo.path).await.unwrap_err();
+        assert_eq!(err.code, "Conflict");
+        assert!(err.message.contains("f.txt"), "message: {}", err.message);
+
+        // Abort restores the target branch.
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), None);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "main\n");
+
+        // Try again, resolve, and continue to completion.
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&topic),
+            CherryPickTarget::Current,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.conflicted);
+        fs::write(&f, "resolved\n").unwrap();
+        git_ok(&runner, &repo.path, &["add", "f.txt"]).await;
+        continue_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), None);
+        let subject = git_ok(&runner, &repo.path, &["log", "-1", "--format=%s"]).await;
+        assert_eq!(subject.trim(), "topic change");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "resolved\n");
     }
 }

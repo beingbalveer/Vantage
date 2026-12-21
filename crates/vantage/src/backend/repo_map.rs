@@ -61,6 +61,7 @@ pub fn map_repo(
         behind_count: status.behind as i32,
         has_upstream: status.upstream.is_some(),
         is_detached: status.detached_sha.is_some(),
+        operation: status.operation,
         last_activity_label,
         last_activity_minutes,
         uncommitted_files,

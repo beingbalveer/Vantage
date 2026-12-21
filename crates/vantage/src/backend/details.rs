@@ -762,33 +762,27 @@ fn failed_read(action: &str, output: &GitOutput) -> AppError {
     AppError::other(message).with_stderr(output.stderr.clone())
 }
 
-/// Files between two branches, with the same preview shape a commit uses.
-///
-/// An unknown branch or invalid range is returned as an error carrying Git's
-/// message, never as an empty file list.
-pub fn compare_branches(
+/// Files changed by a `git diff` range expression, with the same preview shape
+/// a commit uses. `range_args` are the positional arguments after `git diff`
+/// (one `base...head` string for a branch comparison, or `from to` for a
+/// commit range).
+fn diff_files_for_args(
     rt: &tokio::runtime::Runtime,
     runner: &GitRunner,
     path: &Path,
-    base: &str,
-    head: &str,
+    range_args: &[&str],
 ) -> Result<Vec<crate::model::CommitFile>, AppError> {
-    let range = format!("{base}...{head}");
-    let patch = rt.block_on(async {
-        runner
-            .run_read(path, &["diff", "--no-color", "--no-ext-diff", "-M", &range])
-            .await
-    })?;
+    let mut patch_args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
+    patch_args.extend_from_slice(range_args);
+    let patch = rt.block_on(async { runner.run_read(path, &patch_args).await })?;
     if !patch.success() {
         return Err(failed_read("diff", &patch));
     }
     let patch = patch.stdout_string();
 
-    let counts = rt.block_on(async {
-        runner
-            .run_read(path, &["diff", "--numstat", "-M", "-z", &range])
-            .await
-    });
+    let mut count_args = vec!["diff", "--numstat", "-M", "-z"];
+    count_args.extend_from_slice(range_args);
+    let counts = rt.block_on(async { runner.run_read(path, &count_args).await });
     let mut by_path: HashMap<String, (u32, u32)> = HashMap::new();
     if let Ok(out) = counts {
         if out.success() {
@@ -823,6 +817,49 @@ pub fn compare_branches(
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// Files between two branches, with the same preview shape a commit uses.
+///
+/// An unknown branch or invalid range is returned as an error carrying Git's
+/// message, never as an empty file list.
+pub fn compare_branches(
+    rt: &tokio::runtime::Runtime,
+    runner: &GitRunner,
+    path: &Path,
+    base: &str,
+    head: &str,
+) -> Result<Vec<crate::model::CommitFile>, AppError> {
+    let range = format!("{base}...{head}");
+    diff_files_for_args(rt, runner, path, &[&range])
+}
+
+/// Combined diff for an inclusive range of commits, oldest..newest.
+///
+/// A two-dot tree diff from the parent of `oldest` to `newest` shows exactly
+/// what applying that range introduced. A root commit has no parent, so the
+/// comparison starts from Git's well-known empty tree.
+pub fn commit_range_files(
+    rt: &tokio::runtime::Runtime,
+    runner: &GitRunner,
+    path: &Path,
+    oldest: &str,
+    newest: &str,
+) -> Result<Vec<crate::model::CommitFile>, AppError> {
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let parent_rev = format!("{oldest}^");
+    let parent = rt.block_on(async {
+        runner
+            .run_read(path, &["rev-parse", "--verify", &parent_rev])
+            .await
+    });
+    let base = match parent {
+        Ok(out) if out.success() && !out.stdout_string().trim().is_empty() => {
+            out.stdout_string().trim().to_string()
+        }
+        _ => EMPTY_TREE.to_string(),
+    };
+    diff_files_for_args(rt, runner, path, &[&base, newest])
 }
 
 // ---------------- Stashes ----------------
@@ -1615,5 +1652,71 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
         assert!(local_only_commits(&rt, &runner, &unborn, None, true).is_empty());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+    #[test]
+    fn commit_range_combines_root_and_later_changes() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "vantage_range_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.email", "qa@example.com"]);
+        git(&dir, &["config", "user.name", "QA"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "c1"]);
+        let c1 = git(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "c2"]);
+        let c2 = git(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        git(&dir, &["commit", "-q", "-am", "c3"]);
+        let c3 = git(&dir, &["rev-parse", "HEAD"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+
+        let from_root = commit_range_files(&rt, &runner, &dir, &c1, &c2).unwrap();
+        let paths: Vec<&str> = from_root.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt", "b.txt"]);
+        assert!(
+            from_root
+                .iter()
+                .find(|file| file.path == "b.txt")
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| line.kind == PreviewKind::Added && line.text == "two"),
+            "the root commit range starts from the empty tree"
+        );
+
+        let range_c2_c3 = commit_range_files(&rt, &runner, &dir, &c2, &c3).unwrap();
+        let paths: Vec<&str> = range_c2_c3.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt", "b.txt"]);
+        assert!(range_c2_c3
+            .iter()
+            .find(|file| file.path == "a.txt")
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.kind == PreviewKind::Removed && line.text == "one"));
+
+        let single = commit_range_files(&rt, &runner, &dir, &c3, &c3).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].path, "a.txt");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

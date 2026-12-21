@@ -22,6 +22,7 @@ use anyhow::{anyhow, Context, Result};
 use tokio::runtime::Runtime;
 use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
 use vantage_core::git::ops;
+pub use vantage_core::git::ops::{CherryPickOutcome, CherryPickTarget};
 pub use vantage_core::git::refs::BranchDeleteOutcome;
 use vantage_core::git::refs::{
     checkout_branch, create_branch, delete_branch, has_upstream, is_commit_on_remote,
@@ -29,7 +30,7 @@ use vantage_core::git::refs::{
     PullStrategy,
 };
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
-use vantage_core::git::status::query_repo_overview;
+use vantage_core::git::status::query_repo_status_snapshot;
 use vantage_core::persist::{PersistedState, StateBackup, StatePersistence};
 use vantage_core::{repos, CancelToken, GitRunner, RepoEntry};
 
@@ -576,6 +577,55 @@ impl Backend {
         )?)
     }
 
+    /// Combined diff for an inclusive oldest..newest commit range.
+    pub fn commit_range(
+        &self,
+        repo_id: &str,
+        oldest: &str,
+        newest: &str,
+    ) -> Result<Vec<crate::model::CommitFile>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(details::commit_range_files(
+            &self.runtime,
+            &self.runner,
+            &repo_path,
+            oldest,
+            newest,
+        )?)
+    }
+
+    /// Cherry-pick commits onto the current branch, another branch, or a new
+    /// branch. A conflict is returned as an outcome with `conflicted = true`
+    /// and the operation left in progress for Continue/Abort.
+    pub fn cherry_pick(
+        &self,
+        repo_id: &str,
+        shas: &[String],
+        target: CherryPickTarget,
+    ) -> Result<CherryPickOutcome> {
+        let repo_path = self.known_path(repo_id)?;
+        let shas = shas.to_vec();
+        Ok(self
+            .runtime
+            .block_on(ops::cherry_pick(&self.runner, &repo_path, &shas, target))?)
+    }
+
+    /// Finish an in-progress merge/rebase/cherry-pick/revert.
+    pub fn continue_operation(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::continue_operation(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Abandon an in-progress merge/rebase/cherry-pick/revert.
+    pub fn abort_operation(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::abort_operation(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
     /// Merge `target` into the checked-out branch. Returns whether git stopped
     /// on conflicts, in which case the tree is left for the user to resolve.
     pub fn merge(&self, repo_id: &str, target: &str) -> Result<bool> {
@@ -970,9 +1020,15 @@ impl Backend {
     /// tracked branch Vantage's panes may be pinned to.
     fn map_entry(&self, entry: &RepoEntry, group: String) -> Result<Repository, String> {
         let path = PathBuf::from(&entry.path);
-        let snapshot = self
-            .runtime
-            .block_on(query_repo_overview(&self.runner, &entry.id, &path));
+        // The full snapshot includes the in-progress operation marker, which
+        // drives the merge/cherry-pick Continue/Abort banner.
+        let snapshot = self.runtime.block_on(query_repo_status_snapshot(
+            &self.runner,
+            &entry.id,
+            &path,
+            None,
+            None,
+        ));
         if let Some(error) = snapshot.status.error.as_deref() {
             return Err(format!("{}: {error}", entry.name));
         }
