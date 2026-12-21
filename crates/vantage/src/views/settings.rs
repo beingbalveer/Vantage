@@ -9,11 +9,14 @@ use vantage_core::git::refs::PullStrategy;
 
 use crate::app::{FieldId, VantageApp};
 use crate::icons::icon;
-use crate::settings::{DefaultView, SettingsSection, SortOrder, ThemeChoice};
+use crate::settings::{
+    format_update_check_time, DefaultView, SettingsSection, SortOrder, ThemeChoice,
+};
 use crate::theme::{
     alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{destructive_button, secondary_button, FieldVariant};
+use crate::update_check::UpdateState;
 
 impl VantageApp {
     pub fn render_settings_modal(
@@ -728,6 +731,7 @@ impl VantageApp {
         let theme = self.theme;
         let t = theme.repoglance;
         let diagnostics = self.diagnostics.clone().unwrap_or_default();
+        let current_version = diagnostics.version.clone();
         let mut rows = div().flex().flex_col().gap(px(6.0));
         for (label, value) in [
             ("Vantage", diagnostics.version),
@@ -778,32 +782,160 @@ impl VantageApp {
             );
         }
 
-        vec![card_section(&theme)
-            .child(section_title(&theme, "Diagnostics"))
-            .child(rows)
+        let update_state = self.update_state.clone();
+        let checking = matches!(update_state, UpdateState::Checking);
+        let update_status = match &update_state {
+            UpdateState::Idle => "Check GitHub Releases for a newer version.".to_string(),
+            UpdateState::Checking => "Checking GitHub Releases…".to_string(),
+            UpdateState::UpToDate { latest_version } => {
+                format!("You're up to date (latest release: v{latest_version}).")
+            }
+            UpdateState::Available(release) => {
+                format!(
+                    "Vantage v{} is available — you're on v{current_version}.",
+                    release.version
+                )
+            }
+            UpdateState::Failed(error) => format!("Last check failed: {error}"),
+        };
+        let last_checked = self
+            .settings
+            .last_update_check
+            .as_deref()
+            .map(format_update_check_time)
+            .unwrap_or_else(|| "Never".to_string());
+        let check_on_launch = self.settings.check_for_updates_on_launch;
+        let update_row = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(12.0))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        body_text(&theme, update_status)
+                            .text_color(t.text2)
+                            .debug_selector(|| "settings-update-status".to_string()),
+                    )
+                    .child(
+                        sans(12.0, W_MEDIUM, t.muted)
+                            .debug_selector(|| "settings-update-last-checked".to_string())
+                            .child(format!("Last checked: {last_checked}")),
+                    ),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .flex_wrap()
                     .gap(px(8.0))
-                    .pt(px(4.0))
+                    .flex_shrink_0()
+                    .when(matches!(update_state, UpdateState::Available(_)), |row| {
+                        row.child(
+                            secondary_button(&theme, "View update", None)
+                                .debug_selector(|| "settings-view-update".to_string())
+                                .id("settings-view-update")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.open_update_dialog(cx)),
+                                ),
+                        )
+                    })
                     .child(
-                        secondary_button(&theme, "Copy diagnostics", Some("copy"))
-                            .id("settings-copy-diagnostics")
-                            .on_click(cx.listener(|this, _e, _w, cx| this.copy_diagnostics(cx))),
-                    )
-                    .child(links),
-            )
+                        secondary_button(
+                            &theme,
+                            if checking {
+                                "Checking…"
+                            } else {
+                                "Check for Updates"
+                            },
+                            Some("refresh-cw"),
+                        )
+                        .debug_selector(|| "settings-check-updates".to_string())
+                        .id("settings-check-updates")
+                        .on_click(cx.listener(|this, _e, _w, cx| this.check_for_updates(cx))),
+                    ),
+            );
+        let launch_control = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(10.0))
+            .child(sans(12.5, W_MEDIUM, t.muted).child(if check_on_launch {
+                "Check on launch"
+            } else {
+                "Do not check"
+            }))
             .child(
-                body_text(
-                    &theme,
-                    "Bundled fonts: Public Sans, Plus Jakarta Sans and JetBrains Mono \
-                     (SIL Open Font License 1.1).",
+                crate::ui::switch(&theme, check_on_launch)
+                    .debug_selector(|| "settings-update-on-launch".to_string())
+                    .id("settings-update-on-launch")
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.settings.check_for_updates_on_launch;
+                        this.set_check_for_updates_on_launch(next, cx);
+                    })),
+            );
+
+        vec![
+            card_section(&theme)
+                .debug_selector(|| "settings-updates".to_string())
+                .child(section_title(&theme, "Updates"))
+                .child(update_row)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .w_full()
+                        .pt(px(2.0))
+                        .child(
+                            div().flex_1().min_w(px(0.0)).child(
+                                body_text(
+                                    &theme,
+                                    "Check GitHub Releases once after launch. Only an outbound \
+                                     request is made; nothing is downloaded or installed \
+                                     automatically.",
+                                )
+                                .text_color(t.muted),
+                            ),
+                        )
+                        .child(launch_control),
                 )
-                .text_color(t.muted),
-            )
-            .into_any_element()]
+                .into_any_element(),
+            card_section(&theme)
+                .child(section_title(&theme, "Diagnostics"))
+                .child(rows)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            secondary_button(&theme, "Copy diagnostics", Some("copy"))
+                                .id("settings-copy-diagnostics")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.copy_diagnostics(cx)),
+                                ),
+                        )
+                        .child(links),
+                )
+                .child(
+                    body_text(
+                        &theme,
+                        "Bundled fonts: Public Sans, Plus Jakarta Sans and JetBrains Mono \
+                         (SIL Open Font License 1.1).",
+                    )
+                    .text_color(t.muted),
+                )
+                .into_any_element(),
+        ]
     }
 }
 
@@ -974,5 +1106,62 @@ mod tests {
             !cx.update(|_window, cx| app.read(cx).is_settings_open),
             "a click outside the card should dismiss Settings"
         );
+    }
+
+    #[gpui::test]
+    fn settings_about_shows_update_controls_and_toggles_the_launch_check(cx: &mut TestAppContext) {
+        use crate::backend::Backend;
+        use crate::settings::SettingsSection;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vantage_settings_about_update_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_settings(cx);
+                app.settings_section = SettingsSection::About;
+                app.settings.last_update_check = Some("2026-12-21T10:30:00Z".to_string());
+                cx.notify();
+            });
+            window.draw(cx).clear();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+        });
+
+        assert!(
+            cx.debug_bounds("settings-updates").is_some(),
+            "About must render the Updates card"
+        );
+        assert!(cx.debug_bounds("settings-check-updates").is_some());
+        assert!(cx.debug_bounds("settings-update-last-checked").is_some());
+
+        let toggle = cx
+            .debug_bounds("settings-update-on-launch")
+            .expect("launch-check switch bounds");
+        assert!(
+            !cx.read(|cx| app.read(cx).settings.check_for_updates_on_launch),
+            "checking on launch is opt-in"
+        );
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.read(|cx| app.read(cx).settings.check_for_updates_on_launch),
+            "clicking the switch must persist the launch-check preference"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

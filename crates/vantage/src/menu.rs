@@ -12,6 +12,7 @@ actions!(
     vantage_menu,
     [
         About,
+        CheckForUpdates,
         Settings,
         AddRepository,
         ScanFolder,
@@ -90,6 +91,12 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
             }
             #[cfg(not(target_os = "macos"))]
             app.update(cx, |app, cx| app.show_about(cx));
+        }
+    });
+    cx.on_action({
+        let app = app.clone();
+        move |_: &CheckForUpdates, cx: &mut App| {
+            app.update(cx, |app, cx| app.check_for_updates(cx));
         }
     });
     cx.on_action({
@@ -243,6 +250,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
             name: "Vantage".into(),
             items: vec![
                 MenuItem::action("About Vantage", About),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::action("Settings…", Settings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),

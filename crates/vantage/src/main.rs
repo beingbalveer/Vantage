@@ -18,6 +18,7 @@ mod settings;
 mod text;
 mod theme;
 mod ui;
+mod update_check;
 mod views;
 mod watcher;
 

@@ -107,10 +107,27 @@ pub struct Diagnostics {
     pub state_path: String,
 }
 
+/// Installed Vantage version: the bundle's Info.plist when running from a
+/// packaged app, otherwise the Cargo package version.
+pub fn current_version() -> String {
+    bundle_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// Human-readable local time for a persisted RFC 3339 update-check stamp.
+pub fn format_update_check_time(timestamp: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(timestamp) {
+        Ok(parsed) => parsed
+            .with_timezone(&chrono::Local)
+            .format("%b %d, %Y at %H:%M")
+            .to_string(),
+        Err(_) => timestamp.to_string(),
+    }
+}
+
 impl Diagnostics {
     pub fn collect(state_path: &std::path::Path) -> Self {
         Self {
-            version: bundle_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+            version: current_version(),
             build: if cfg!(debug_assertions) {
                 "debug".to_string()
             } else {
@@ -195,6 +212,10 @@ pub struct UiSettings {
     /// Off = 0. Otherwise one of 1, 5, 15, 30 or 60 minutes.
     pub auto_fetch_minutes: u32,
     pub fetch_on_launch: bool,
+    /// Check GitHub Releases for a newer Vantage once after launch.
+    pub check_for_updates_on_launch: bool,
+    /// RFC 3339 timestamp of the last completed update check, if any.
+    pub last_update_check: Option<String>,
     /// How `Pull` reconciles a branch that diverged from its upstream.
     pub pull_strategy: PullStrategy,
     /// Display fallback for a repository with no commits and no origin HEAD.
@@ -227,6 +248,8 @@ impl Default for UiSettings {
             sidebar_width: 256.0,
             auto_fetch_minutes: 0,
             fetch_on_launch: false,
+            check_for_updates_on_launch: false,
+            last_update_check: None,
             pull_strategy: PullStrategy::FastForward,
             default_branch: "main".to_string(),
             editor_command: String::new(),
@@ -373,6 +396,8 @@ mod tests {
         assert_eq!(settings.sort, SortOrder::Recent);
         assert_eq!(settings.auto_fetch_minutes, 0);
         assert!(!settings.fetch_on_launch);
+        assert!(!settings.check_for_updates_on_launch);
+        assert!(settings.last_update_check.is_none());
         assert_eq!(settings.pull_strategy, PullStrategy::FastForward);
         assert!(settings.editor_command.is_empty());
         assert!(settings.remember_window);
@@ -483,6 +508,8 @@ mod tests {
             sidebar_collapsed: true,
             auto_fetch_minutes: 15,
             fetch_on_launch: true,
+            check_for_updates_on_launch: true,
+            last_update_check: Some("2026-12-21T10:30:00Z".to_string()),
             default_branch: "trunk".to_string(),
             editor_command: "code --wait".to_string(),
             remember_window: false,
@@ -512,6 +539,11 @@ mod tests {
         assert!(loaded.sidebar_collapsed);
         assert_eq!(loaded.auto_fetch_minutes, 15);
         assert!(loaded.fetch_on_launch);
+        assert!(loaded.check_for_updates_on_launch);
+        assert_eq!(
+            loaded.last_update_check.as_deref(),
+            Some("2026-12-21T10:30:00Z")
+        );
         assert_eq!(loaded.default_branch, "trunk");
         assert_eq!(loaded.editor_command, "code --wait");
         assert!(!loaded.remember_window);
@@ -584,6 +616,15 @@ mod tests {
             state.extra[EXTRA_KEY]["groups"],
             serde_json::json!(["Ungrouped", "SE"])
         );
+    }
+
+    #[test]
+    fn update_check_timestamp_formats_a_known_time_and_keeps_unknown_text() {
+        let formatted = format_update_check_time("2026-12-21T10:30:00Z");
+        assert!(formatted.contains(','), "{formatted}");
+        assert!(formatted.contains(':'), "{formatted}");
+        assert_ne!(formatted, "2026-12-21T10:30:00Z");
+        assert_eq!(format_update_check_time("just now"), "just now");
     }
 
     #[test]
