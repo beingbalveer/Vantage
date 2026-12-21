@@ -5104,7 +5104,6 @@ impl VantageApp {
             )
             .child(
                 overlay_card(&theme, 460.0)
-                    .debug_selector(|| "worktree-modal".to_string())
                     .track_focus(&self.modal_focus)
                     .key_context(MODAL_KEY_CONTEXT)
                     .on_key_down(cx.listener(Self::handle_modal_key))
@@ -5174,7 +5173,6 @@ impl VantageApp {
             )
             .child(
                 overlay_card(&theme, 460.0)
-                    .debug_selector(|| "worktree-modal".to_string())
                     .track_focus(&self.modal_focus)
                     .key_context(MODAL_KEY_CONTEXT)
                     .on_key_down(cx.listener(Self::handle_modal_key))
