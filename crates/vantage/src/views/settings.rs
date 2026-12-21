@@ -779,6 +779,56 @@ impl VantageApp {
             cx,
         );
 
+        let proxy = style_input(
+            &theme,
+            self.text_field(
+                FieldId::SettingsProxy,
+                "http://proxy:8080 (empty = system)",
+                FieldVariant::Form,
+                window,
+                cx,
+            ),
+            self.field_focus(FieldId::SettingsProxy).is_focused(window),
+        );
+
+        let use_gcm = self.settings.use_git_credential_manager;
+        let credential_control = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(sans(12.5, W_MEDIUM, t.muted).child(if use_gcm {
+                "Git Credential Manager"
+            } else {
+                "System helper"
+            }))
+            .child(
+                crate::ui::switch(&theme, use_gcm)
+                    .id("settings-credential-manager")
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.settings.use_git_credential_manager;
+                        this.set_use_git_credential_manager(next, cx);
+                    })),
+            );
+
+        let submodules_on_sync = self.settings.update_submodules_on_sync;
+        let submodule_control = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(sans(12.5, W_MEDIUM, t.muted).child(if submodules_on_sync {
+                "Update on fetch/pull"
+            } else {
+                "Manual only"
+            }))
+            .child(
+                crate::ui::switch(&theme, submodules_on_sync)
+                    .id("settings-update-submodules")
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.settings.update_submodules_on_sync;
+                        this.set_update_submodules_on_sync(next, cx);
+                    })),
+            );
+
         // ---- Git author identity ----
         let has_repo = self.selected_repo().is_some();
         let scope = self.settings_identity_scope;
@@ -983,6 +1033,40 @@ impl VantageApp {
                 "Primary remote",
                 "The origin URL the repository fetches from and pushes to.",
                 remote_control,
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
+                "Proxy",
+                "Passed to Git as http.proxy and https.proxy. Empty uses HTTP(S)_PROXY, \
+                 ALL_PROXY or Git's own config.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(220.0)).child(proxy))
+                    .child(
+                        secondary_button(&theme, "Save", None)
+                            .id("settings-save-proxy")
+                            .on_click(
+                                cx.listener(|this, _e, _w, cx| this.commit_settings_proxy(cx)),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
+                "Credentials",
+                "Use Git Credential Manager (`credential.helper=manager`) for HTTPS remotes, \
+                 including non-GitHub hosts.",
+                credential_control,
+            )
+            .into_any_element(),
+            setting_row(
+                &theme,
+                "Submodules",
+                "Run `git submodule update --init --recursive` after Fetch and Pull.",
+                submodule_control,
             )
             .into_any_element(),
         ]

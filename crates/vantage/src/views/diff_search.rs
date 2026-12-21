@@ -319,6 +319,8 @@ mod tests {
             orig_path: None,
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: false,
+            submodule: false,
         };
         assert!(file_matches_filter(&file, ""));
         assert!(file_matches_filter(&file, "  "));

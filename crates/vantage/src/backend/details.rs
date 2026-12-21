@@ -11,9 +11,11 @@ use std::path::Path;
 
 use crate::model::{CommitIdentity, DiffOptions, PreviewKind, PreviewLine};
 
+use vantage_core::git::lfs::{self, LfsInfo};
 use vantage_core::git::runner::GitOutput;
 use vantage_core::git::stash;
 use vantage_core::git::status::StatusRecord;
+use vantage_core::git::submodule::{self, SubmoduleEntry};
 use vantage_core::git::worktrees::{self, WorktreeInfo};
 use vantage_core::git::{diff, log, refs};
 use vantage_core::{repos, AppError, GitRunner};
@@ -50,6 +52,10 @@ pub struct RepoDetails {
     pub worktrees: Vec<WorktreeInfo>,
     /// Commits on HEAD that no remote has; drives the local-only marker.
     pub local_only_commits: HashSet<String>,
+    /// Submodule entries from `git submodule status`.
+    pub submodules: Vec<SubmoduleEntry>,
+    /// Git LFS availability and usage.
+    pub lfs: LfsInfo,
 }
 
 /// Load the selected repository's inspector data in one background job.
@@ -87,6 +93,10 @@ pub fn repo_details(
     } else {
         HashSet::new()
     };
+    let submodules = rt
+        .block_on(submodule::list_submodules(runner, path))
+        .unwrap_or_default();
+    let lfs = rt.block_on(lfs::lfs_status(runner, path));
 
     Ok(RepoDetails {
         has_remote,
@@ -97,6 +107,8 @@ pub fn repo_details(
         tags: tags(rt, runner, path)?,
         worktrees,
         local_only_commits,
+        submodules,
+        lfs,
     })
 }
 
@@ -405,13 +417,16 @@ pub fn changed_files(
     } else {
         rt.block_on(numstat_totals(runner, path))
     };
-    changed_files_from_records(records, &totals)
+    let submodule_paths = submodule::submodule_paths_from_file(path);
+    changed_files_from_records(path, records, &totals, &submodule_paths)
 }
 
 /// Map parsed status records onto the row model, adding numstat totals.
 fn changed_files_from_records(
+    repo_path: &Path,
     records: &[StatusRecord],
     totals: &HashMap<String, (u32, u32)>,
+    submodule_paths: &[String],
 ) -> Vec<ChangedFile> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut files: Vec<ChangedFile> = Vec::new();
@@ -430,6 +445,8 @@ fn changed_files_from_records(
             orig_path: record.orig_path.clone(),
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: lfs::is_lfs_pointer_file(&repo_path.join(&record.path)),
+            submodule: submodule::is_submodule_path(submodule_paths, &record.path),
         });
     }
 
@@ -1252,7 +1269,12 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
 ? untracked file.rs\0";
 
         let parsed = vantage_core::git::status::parse_porcelain_v2(output);
-        let entries = changed_files_from_records(&parsed.records, &HashMap::new());
+        let entries = changed_files_from_records(
+            std::path::Path::new("/nonexistent"),
+            &parsed.records,
+            &HashMap::new(),
+            &[],
+        );
         let find = |path: &str| {
             entries
                 .iter()
@@ -1844,5 +1866,62 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
         assert!(local_only_commits(&rt, &runner, &unborn, None, true).is_empty());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn changed_files_mark_lfs_pointers_and_submodule_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "vantage_details_markers_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("assets/big.psd"),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:abcd\nsize 10\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".gitmodules"),
+            "[submodule \"a\"]\n\tpath = libs/a\n\turl = https://example.com/a.git\n",
+        )
+        .unwrap();
+        let records = vec![
+            StatusRecord {
+                path: "assets/big.psd".to_string(),
+                index: '?',
+                worktree: '?',
+                unmerged: false,
+                orig_path: None,
+            },
+            StatusRecord {
+                path: "libs/a".to_string(),
+                index: 'M',
+                worktree: '.',
+                unmerged: false,
+                orig_path: None,
+            },
+        ];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let files = changed_files(&rt, &runner, &dir, &records);
+        let pointer = files
+            .iter()
+            .find(|file| file.path == "assets/big.psd")
+            .expect("pointer file row");
+        assert!(pointer.lfs, "LFS pointer files are marked");
+        assert!(!pointer.submodule);
+
+        let submodule = files
+            .iter()
+            .find(|file| file.path == "libs/a")
+            .expect("submodule row");
+        assert!(submodule.submodule, "submodule mount paths are marked");
+        assert!(!submodule.lfs);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

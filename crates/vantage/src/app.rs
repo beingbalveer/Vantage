@@ -30,6 +30,7 @@ use crate::update_check::{UpdateOutcome, UpdateState};
 use crate::views::diff_search::{diff_scroll_offset, next_match_index};
 use crate::views::diff_view::split_scroll_offset;
 use vantage_core::git::identity::{GitIdentity, IdentityScope};
+use vantage_core::git::lfs::LfsInfo;
 use vantage_core::git::ops::PartialAction;
 use vantage_core::git::patch::SelectedLine;
 use vantage_core::git::refs::{DirtyAction, PullStrategy, RebaseOutcome, SquashMergePlan, TagInfo};
@@ -76,6 +77,8 @@ pub enum RepoOp {
     Worktree,
     /// A line-level stage, unstage or discard.
     Lines,
+    Submodules,
+    Lfs,
 }
 
 impl RepoOp {
@@ -105,6 +108,8 @@ impl RepoOp {
             Self::Checkout => "Checking out…",
             Self::Worktree => "Updating worktrees…",
             Self::Lines => "Updating lines…",
+            Self::Submodules => "Updating submodules…",
+            Self::Lfs => "Initializing LFS…",
         }
     }
 }
@@ -1006,6 +1011,7 @@ pub enum FieldId {
     SettingsIdentityName,
     SettingsIdentityEmail,
     SettingsRemoteUrl,
+    SettingsProxy,
     CommitMessage,
     CommitBody,
     BranchName,
@@ -1199,6 +1205,8 @@ pub struct VantageApp {
     settings_identity_email_focus: FocusHandle,
     pub settings_remote_field: FieldState,
     settings_remote_focus: FocusHandle,
+    pub settings_proxy_field: FieldState,
+    settings_proxy_focus: FocusHandle,
 
     pub backend: Option<std::sync::Arc<Backend>>,
     pub assignments: std::collections::BTreeMap<String, String>,
@@ -1249,6 +1257,8 @@ pub struct VantageApp {
     pub checkout_prompt: Option<CheckoutPrompt>,
     /// A destructive action waiting for its confirm.
     pub confirm: Option<ConfirmPrompt>,
+    /// A Git LFS initialization offer shown after adding or cloning a repo.
+    pub lfs_prompt: Option<LfsPrompt>,
     /// Stash list dialog: repository and its entries.
     pub stash_modal: Option<StashModal>,
     /// Conflict list dialog: unmerged paths of one repository with their
@@ -1504,6 +1514,8 @@ impl VantageApp {
             settings_identity_email_focus: cx.focus_handle(),
             settings_remote_field: FieldState::new(),
             settings_remote_focus: cx.focus_handle(),
+            settings_proxy_field: FieldState::new(),
+            settings_proxy_focus: cx.focus_handle(),
 
             backend,
             assignments,
@@ -1534,6 +1546,7 @@ impl VantageApp {
             author_email_focus: cx.focus_handle(),
             checkout_prompt: None,
             confirm: None,
+            lfs_prompt: None,
             stash_modal: None,
             conflict_dialog: None,
             is_clone_modal_open: false,
@@ -2098,6 +2111,9 @@ impl VantageApp {
             repo.tags = details.tags.clone();
             repo.worktrees = details.worktrees.clone();
             repo.local_only_commits = details.local_only_commits.clone();
+            repo.submodules = details.submodules.clone();
+            repo.uses_lfs = details.lfs.uses_lfs || repo.uses_lfs;
+            repo.lfs = Some(details.lfs.clone());
         }
     }
 
@@ -2110,6 +2126,8 @@ impl VantageApp {
             repo.recent_commits.clear();
             repo.tags.clear();
             repo.worktrees.clear();
+            repo.submodules.clear();
+            repo.lfs = None;
         }
     }
 
@@ -2873,6 +2891,8 @@ impl VantageApp {
             .set(self.settings.editor_command.clone());
         self.settings_alternate_editor_field
             .set(self.settings.alternate_editor_command.clone());
+        self.settings_proxy_field
+            .set(self.settings.git_proxy.clone());
         self.diagnostics = Some(Diagnostics::collect(&self.state_path()));
         self.refresh_state_backups();
         self.settings_identity_scope = IdentityScope::Global;
@@ -3219,6 +3239,18 @@ impl VantageApp {
         cx.notify();
     }
 
+    pub fn set_use_git_credential_manager(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.use_git_credential_manager = enabled;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_update_submodules_on_sync(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.update_submodules_on_sync = enabled;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
     pub fn set_remember_window(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.remember_window = enabled;
         if !enabled {
@@ -3266,6 +3298,17 @@ impl VantageApp {
         self.show_toast("Alternate editor saved", cx);
     }
 
+    pub fn commit_settings_proxy(&mut self, cx: &mut Context<Self>) {
+        let proxy = self.settings_proxy_field.value.trim().to_string();
+        if proxy.chars().any(|c| c.is_control()) {
+            self.show_toast("Could not save the proxy: remove control characters", cx);
+            return;
+        }
+        self.settings.git_proxy = proxy;
+        self.save_settings(cx);
+        self.show_toast("Proxy saved", cx);
+    }
+
     pub fn reset_settings(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
         self.settings = UiSettings::default();
         self.sidebar_collapsed = false;
@@ -3275,6 +3318,8 @@ impl VantageApp {
             .set(self.settings.editor_command.clone());
         self.settings_alternate_editor_field
             .set(self.settings.alternate_editor_command.clone());
+        self.settings_proxy_field
+            .set(self.settings.git_proxy.clone());
         self.settings_reset_confirm = false;
         self.apply_theme(appearance);
         self.apply_font_sizes();
@@ -4210,6 +4255,146 @@ impl VantageApp {
         );
     }
 
+    /// Initialize LFS for one repository from the details panel.
+    pub fn initialize_lfs_for_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let name = repo.name.clone();
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::Lfs,
+            RepoOpReport::new(
+                format!("Initialized Git LFS for {name}"),
+                format!("Could not initialize Git LFS for {name}"),
+            ),
+            |backend, id| backend.initialize_lfs(id),
+        );
+    }
+
+    /// Run `git submodule update --init --recursive` for one repository.
+    pub fn update_submodules(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+            return;
+        };
+        let name = repo.name.clone();
+        self.run_repo_op(
+            &repo,
+            cx,
+            RepoOp::Submodules,
+            RepoOpReport::new(
+                format!("Updated submodules for {name}"),
+                format!("Could not update submodules for {name}"),
+            ),
+            |backend, id| backend.update_submodules(id),
+        );
+    }
+
+    /// Check whether a just added/cloned repository uses LFS and offer to
+    /// initialize it. Repositories without LFS do nothing.
+    pub fn maybe_prompt_lfs(&mut self, repo: &Repository, cx: &mut Context<Self>) {
+        if self.lfs_prompt.is_some() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let repo_id = repo.id.clone();
+        let repo_name = repo.name.clone();
+        cx.spawn(async move |this, cx| {
+            let status_id = repo_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.lfs_status(&status_id) })
+                .await;
+            let Ok(info) = result else {
+                return;
+            };
+            if !info.uses_lfs {
+                return;
+            }
+            this.update(cx, |app, cx| {
+                if app.lfs_prompt.is_some() {
+                    return;
+                }
+                if info.missing_tool() {
+                    app.show_toast(
+                        format!("{repo_name} uses Git LFS, but git-lfs is not installed"),
+                        cx,
+                    );
+                } else if info.needs_initialization() {
+                    app.lfs_prompt = Some(LfsPrompt {
+                        repo_id,
+                        repo_name,
+                        info,
+                    });
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn dismiss_lfs_prompt(&mut self, cx: &mut Context<Self>) {
+        self.lfs_prompt = None;
+        self.restore_focus = true;
+        cx.notify();
+    }
+
+    /// Initialize LFS for the repository in the prompt and pull its objects.
+    pub fn confirm_lfs_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.lfs_prompt.take() else {
+            return;
+        };
+        self.restore_focus = true;
+        cx.notify();
+        if let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == prompt.repo_id)
+            .cloned()
+        {
+            self.run_repo_op(
+                &repo,
+                cx,
+                RepoOp::Lfs,
+                RepoOpReport::new(
+                    format!("Initialized Git LFS for {}", prompt.repo_name),
+                    format!("Could not initialize Git LFS for {}", prompt.repo_name),
+                ),
+                |backend, id| backend.initialize_lfs(id),
+            );
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let repo_id = prompt.repo_id;
+        let repo_name = prompt.repo_name;
+        cx.spawn(async move |this, cx| {
+            let id = repo_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.initialize_lfs(&id) })
+                .await;
+            this.update(cx, |app, cx| match result {
+                Ok(()) => {
+                    app.show_toast(format!("Initialized Git LFS for {repo_name}"), cx);
+                    app.start_scan(cx);
+                }
+                Err(error) => app.show_error_toast(
+                    format!("Could not initialize Git LFS for {repo_name}: {error}"),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Commit the staged files of the focused repository with the message in
     /// the composer.
     ///
@@ -4557,6 +4742,9 @@ impl VantageApp {
             ContextAction::DiscardRepo { repo_id } => self.ask_discard_repo(repo_id, cx),
             ContextAction::UpdateFromDefault { repo_id } => {
                 self.ask_update_from_default(repo_id, cx);
+            }
+            ContextAction::UpdateSubmodules { repo_id } => {
+                self.update_submodules(repo_id, cx);
             }
             ContextAction::ManageStashes { repo_id } => self.open_stash_modal(repo_id, cx),
             ContextAction::ViewOnGitHub { repo_id } => self.open_repo_page(repo_id, cx),
@@ -6266,7 +6454,7 @@ impl VantageApp {
                     clone_backend.clone_repo(&url, &parent, None, &clone_cancel, move |line| {
                         let _ = progress_tx.send(CloneMessage::Progress(line));
                     });
-                let _ = tx.send(CloneMessage::Done(result));
+                let _ = tx.send(CloneMessage::Done(Box::new(result)));
             })
             .detach();
 
@@ -6284,7 +6472,8 @@ impl VantageApp {
                         .ok();
                     }
                     CloneMessage::Done(result) => {
-                        this.update(cx, |app, cx| app.finish_clone(result, cx)).ok();
+                        this.update(cx, |app, cx| app.finish_clone(*result, cx))
+                            .ok();
                         finished = true;
                         break;
                     }
@@ -6305,16 +6494,17 @@ impl VantageApp {
         .detach();
     }
 
-    fn finish_clone(&mut self, result: anyhow::Result<()>, cx: &mut Context<Self>) {
+    fn finish_clone(&mut self, result: anyhow::Result<Repository>, cx: &mut Context<Self>) {
         self.is_cloning = false;
         self.clone_cancel = None;
         match result {
-            Ok(()) => {
+            Ok(repository) => {
                 self.is_clone_modal_open = false;
                 self.clone_url.clear();
                 self.clone_progress = None;
                 self.clone_failure = None;
                 self.show_toast("Cloned and added to the list", cx);
+                self.maybe_prompt_lfs(&repository, cx);
                 self.start_scan(cx);
             }
             Err(error) => {
@@ -8189,6 +8379,76 @@ impl VantageApp {
             )
     }
 
+    /// Prompt to initialize LFS and pull its objects for a newly added repo.
+    fn render_lfs_prompt_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let Some(prompt) = self.lfs_prompt.clone() else {
+            return div();
+        };
+        if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(&self.modal_focus);
+        }
+        let tracked = prompt.info.tracked_files.len();
+        let detail = if tracked > 0 {
+            format!(
+                "{} tracks {} with Git LFS. Initialize LFS locally and download its files?",
+                prompt.repo_name,
+                match tracked {
+                    1 => "1 file".to_string(),
+                    count => format!("{count} files"),
+                }
+            )
+        } else {
+            format!(
+                "{} uses Git LFS filters. Initialize LFS locally and download its files?",
+                prompt.repo_name
+            )
+        };
+
+        overlay_backdrop(&theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.dismiss_lfs_prompt(cx)),
+            )
+            .child(
+                overlay_card(&theme, 440.0)
+                    .debug_selector(|| "lfs-prompt-card".to_string())
+                    .track_focus(&self.modal_focus)
+                    .key_context(MODAL_KEY_CONTEXT)
+                    .on_key_down(cx.listener(Self::handle_modal_key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                    )
+                    .child(overlay_header(&theme, "Initialize Git LFS?"))
+                    .child(
+                        overlay_content()
+                            .child(overlay_body(&theme, detail))
+                            .child(overlay_body(
+                                &theme,
+                                "Runs `git lfs install --local` and `git lfs pull` for this repository.",
+                            )),
+                    )
+                    .child(
+                        overlay_footer(&theme)
+                            .child(
+                                crate::ui::secondary_button(&theme, "Not now", None)
+                                    .id("lfs-prompt-cancel")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| this.dismiss_lfs_prompt(cx)),
+                                    ),
+                            )
+                            .child(
+                                crate::ui::primary_button(&theme, "Initialize LFS", None)
+                                    .id("lfs-prompt-confirm")
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| this.confirm_lfs_prompt(cx)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     /// Small dialog for a branch action: a name to type, or a delete to confirm.
     fn render_branch_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
@@ -9255,6 +9515,8 @@ impl VantageApp {
                                 | RepoOp::Undo
                                 | RepoOp::Tag
                                 | RepoOp::Worktree
+                                | RepoOp::Submodules
+                                | RepoOp::Lfs
                         ) {
                             app.invalidate_details(&id);
                         }
@@ -9376,6 +9638,7 @@ impl VantageApp {
                                 cx,
                             );
                         }
+                        app.maybe_prompt_lfs(&repository, cx);
                         app.start_scan(cx);
                     }
                     Err(error) => {
@@ -9628,6 +9891,10 @@ impl VantageApp {
         if added > 0 {
             resolved_group = self.ensure_group(group);
             let first = repositories.first().map(|repository| repository.id.clone());
+            let lfs_candidate = repositories
+                .iter()
+                .find(|repository| repository.uses_lfs)
+                .cloned();
             for mut repository in repositories.into_iter().rev() {
                 repository.workspace = resolved_group.clone();
                 self.repos.retain(|repo| repo.id != repository.id);
@@ -9637,6 +9904,9 @@ impl VantageApp {
             self.settings.right_panel_open = true;
             self.persist(cx);
             self.save_settings(cx);
+            if let Some(repository) = lfs_candidate {
+                self.maybe_prompt_lfs(&repository, cx);
+            }
             self.start_scan(cx);
         }
 
@@ -10300,6 +10570,7 @@ impl VantageApp {
             || self.stash_modal.is_some()
             || self.conflict_dialog.is_some()
             || self.confirm.is_some()
+            || self.lfs_prompt.is_some()
             || self.branch_prompt.is_some()
             || self.tag_prompt.is_some()
             || self.worktree_prompt.is_some()
@@ -10407,7 +10678,8 @@ impl VantageApp {
                 FieldId::ModalPath | FieldId::ModalCustomGroup => self.is_add_modal_open,
                 FieldId::SettingsBranch
                 | FieldId::SettingsEditor
-                | FieldId::SettingsAlternateEditor => self.is_settings_open,
+                | FieldId::SettingsAlternateEditor
+                | FieldId::SettingsProxy => self.is_settings_open,
                 FieldId::SettingsIdentityName
                 | FieldId::SettingsIdentityEmail
                 | FieldId::SettingsRemoteUrl => self.is_settings_open,
@@ -10583,6 +10855,8 @@ impl VantageApp {
             self.cancel_alias_prompt(cx);
         } else if self.checkout_prompt.is_some() {
             self.cancel_checkout_prompt(cx);
+        } else if self.lfs_prompt.is_some() {
+            self.dismiss_lfs_prompt(cx);
         } else if self.confirm.is_some() {
             self.cancel_confirm(cx);
         } else if self.conflict_dialog.is_some() {
@@ -10634,6 +10908,7 @@ impl VantageApp {
             FieldId::SettingsIdentityName => &mut self.settings_identity_name,
             FieldId::SettingsIdentityEmail => &mut self.settings_identity_email,
             FieldId::SettingsRemoteUrl => &mut self.settings_remote_field,
+            FieldId::SettingsProxy => &mut self.settings_proxy_field,
             FieldId::BranchName => &mut self.branch_field,
             FieldId::RepoAlias => &mut self.alias_field,
             FieldId::CloneUrl => &mut self.clone_url,
@@ -10679,6 +10954,7 @@ impl VantageApp {
             FieldId::SettingsIdentityName => &self.settings_identity_name,
             FieldId::SettingsIdentityEmail => &self.settings_identity_email,
             FieldId::SettingsRemoteUrl => &self.settings_remote_field,
+            FieldId::SettingsProxy => &self.settings_proxy_field,
             FieldId::BranchName => &self.branch_field,
             FieldId::RepoAlias => &self.alias_field,
             FieldId::CloneUrl => &self.clone_url,
@@ -10722,6 +10998,7 @@ impl VantageApp {
             FieldId::SettingsIdentityName => self.settings_identity_name_focus.clone(),
             FieldId::SettingsIdentityEmail => self.settings_identity_email_focus.clone(),
             FieldId::SettingsRemoteUrl => self.settings_remote_focus.clone(),
+            FieldId::SettingsProxy => self.settings_proxy_focus.clone(),
             FieldId::CommitMessage => self.commit_focus.clone(),
             FieldId::CommitBody => self.commit_body_focus.clone(),
             FieldId::BranchName => self.branch_focus.clone(),
@@ -10905,6 +11182,7 @@ impl VantageApp {
                 self.commit_settings_identity(cx)
             }
             FieldId::SettingsRemoteUrl => self.commit_settings_remote(cx),
+            FieldId::SettingsProxy => self.commit_settings_proxy(cx),
             FieldId::CommitMessage => self.commit_selected(cx),
             FieldId::BranchName => self.submit_branch_prompt(cx),
             FieldId::RepoAlias => self.submit_alias_prompt(cx),
@@ -11199,6 +11477,10 @@ impl Render for VantageApp {
             let modal = self.render_confirm_modal(window, cx);
             root = root.child(deferred(modal));
         }
+        if self.lfs_prompt.is_some() {
+            let modal = self.render_lfs_prompt_modal(window, cx);
+            root = root.child(deferred(modal));
+        }
         if self.branch_prompt.is_some() {
             let modal = self.render_branch_modal(window, cx);
             root = root.child(deferred(modal));
@@ -11282,7 +11564,7 @@ impl CloneFailure {
 /// Messages from the background clone to its UI loop.
 enum CloneMessage {
     Progress(String),
-    Done(anyhow::Result<()>),
+    Done(Box<anyhow::Result<Repository>>),
 }
 
 /// Turn a backend error into the state the clone dialog shows.
@@ -11474,6 +11756,14 @@ pub struct ConfirmPrompt {
     pub body: String,
     pub label: &'static str,
     pub action: ConfirmAction,
+}
+
+/// Offer to initialize Git LFS for a repository that was just added or cloned.
+#[derive(Clone, Debug)]
+pub struct LfsPrompt {
+    pub repo_id: String,
+    pub repo_name: String,
+    pub info: LfsInfo,
 }
 
 #[derive(Clone, Debug)]
@@ -12117,6 +12407,9 @@ impl ContextMenu {
                     actions.push(ContextAction::UpdateFromDefault {
                         repo_id: repo_id.clone(),
                     });
+                    actions.push(ContextAction::UpdateSubmodules {
+                        repo_id: repo_id.clone(),
+                    });
                     if *stashes > 0 {
                         actions.push(ContextAction::ManageStashes {
                             repo_id: repo_id.clone(),
@@ -12315,6 +12608,9 @@ pub enum ContextAction {
     UpdateFromDefault {
         repo_id: String,
     },
+    UpdateSubmodules {
+        repo_id: String,
+    },
     ManageStashes {
         repo_id: String,
     },
@@ -12420,6 +12716,7 @@ impl ContextAction {
             Self::RestoreStash { .. } => "Restore latest stash",
             Self::DiscardRepo { .. } => "Discard all changes",
             Self::UpdateFromDefault { .. } => "Update from default branch",
+            Self::UpdateSubmodules { .. } => "Update submodules",
             Self::ManageStashes { .. } => "Manage stashes…",
             Self::ViewOnGitHub { .. } => "View on GitHub",
             Self::RemoveFromList { .. } => "Remove from list",
@@ -12471,6 +12768,7 @@ impl ContextAction {
             | Self::RestoreStash { repo_id }
             | Self::DiscardRepo { repo_id }
             | Self::UpdateFromDefault { repo_id }
+            | Self::UpdateSubmodules { repo_id }
             | Self::ManageStashes { repo_id }
             | Self::ViewOnGitHub { repo_id }
             | Self::RemoveFromList { repo_id }
@@ -12942,6 +13240,8 @@ mod tests {
             orig_path: None,
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: false,
+            submodule: false,
         }
     }
 
@@ -12971,6 +13271,9 @@ mod tests {
             recent_commits: Vec::new(),
             tags: Vec::new(),
             worktrees: Vec::new(),
+            uses_lfs: false,
+            lfs: None,
+            submodules: Vec::new(),
             local_only_commits: std::collections::HashSet::new(),
         }
     }
@@ -13066,6 +13369,8 @@ mod tests {
             tags: Vec::new(),
             worktrees: Vec::new(),
             local_only_commits: std::collections::HashSet::new(),
+            submodules: Vec::new(),
+            lfs: LfsInfo::default(),
         }
     }
 
@@ -13357,6 +13662,49 @@ mod tests {
             cx.debug_bounds("state-recovery-banner").is_some(),
             "a corrupt state must show a recovery notice, not a silent empty dashboard"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn lfs_initialization_prompt_renders_and_can_be_dismissed(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("lfs_prompt");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.lfs_prompt = Some(LfsPrompt {
+                    repo_id: "repo-1".to_string(),
+                    repo_name: "assets".to_string(),
+                    info: LfsInfo {
+                        available: true,
+                        uses_lfs: true,
+                        initialized: false,
+                        tracked_files: vec!["hero.psd".to_string()],
+                    },
+                });
+                cx.notify();
+            });
+            window.draw(cx).clear();
+        });
+        assert!(
+            cx.debug_bounds("lfs-prompt-card").is_some(),
+            "an LFS repository must offer initialization in a dialog"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).has_modal_open()),
+            "the LFS prompt is a dialog that owns the keyboard"
+        );
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.dismiss_modal(cx));
+            window.draw(cx).clear();
+        });
+        assert!(cx.read(|cx| app.read(cx).lfs_prompt.is_none()));
+        assert!(cx.debug_bounds("lfs-prompt-card").is_none());
+        assert!(!cx.read(|cx| app.read(cx).has_modal_open()));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -13812,6 +14160,8 @@ mod tests {
             orig_path: None,
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: false,
+            submodule: false,
         });
         assert_eq!(
             plan_checkout(&untracked, CheckoutDefault::Stash),
@@ -13944,6 +14294,8 @@ mod tests {
             orig_path: None,
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: false,
+            submodule: false,
         });
         let (app, window) = open_test_window(cx, vec![repo]);
         window.update(|_window, cx| {
@@ -16870,6 +17222,7 @@ mod tests {
             styled_labels(&menu),
             vec![
                 ("Update from default branch", false),
+                ("Update submodules", false),
                 ("Manage stashes…", false),
                 ("View on GitHub", false),
                 ("Remove from list", true),
@@ -16883,6 +17236,9 @@ mod tests {
             action_rows(&menu),
             vec![
                 ContextAction::UpdateFromDefault {
+                    repo_id: "repo-1".to_string(),
+                },
+                ContextAction::UpdateSubmodules {
                     repo_id: "repo-1".to_string(),
                 },
                 ContextAction::ManageStashes {

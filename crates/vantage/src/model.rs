@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use vantage_core::git::lfs::LfsInfo;
 use vantage_core::git::refs::TagInfo;
+use vantage_core::git::submodule::SubmoduleEntry;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileChangeStatus {
@@ -199,6 +201,10 @@ pub struct ChangedFile {
     pub diff_preview: Vec<PreviewLine>,
     /// The preview stopped at the line cap; the view says so.
     pub preview_truncated: bool,
+    /// The file is a Git LFS pointer (content is stored outside the repo).
+    pub lfs: bool,
+    /// The path is a submodule mount or lives inside one.
+    pub submodule: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +304,12 @@ pub struct Repository {
     /// Worktrees sharing this repository, primary checkout first. Loaded with
     /// the selected repository's details, not during the overview scan.
     pub worktrees: Vec<vantage_core::git::worktrees::WorktreeInfo>,
+    /// True when the repository's attributes or LFS metadata mention LFS.
+    pub uses_lfs: bool,
+    /// Lazily loaded LFS status for the selected repository.
+    pub lfs: Option<LfsInfo>,
+    /// Lazily loaded submodule entries for the selected repository.
+    pub submodules: Vec<SubmoduleEntry>,
     /// Full SHAs of commits reachable from HEAD that the upstream does not
     /// have — or, when the branch tracks nothing, that no remote has.
     ///
@@ -450,6 +462,9 @@ mod tests {
             recent_commits: Vec::new(),
             tags: Vec::new(),
             worktrees: Vec::new(),
+            uses_lfs: false,
+            lfs: None,
+            submodules: Vec::new(),
             local_only_commits: HashSet::new(),
         }
     }
@@ -661,6 +676,8 @@ mod tests {
             staged: false,
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: false,
+            submodule: false,
         }
     }
 

@@ -656,6 +656,150 @@ impl VantageApp {
                     .child(quick_actions),
             )
             .child(context)
+            .child(self.render_repo_extras(repo, cx))
+    }
+
+    /// Submodule entries and Git LFS status for the selected repository.
+    fn render_repo_extras(&self, repo: &crate::model::Repository, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let mut extras = div().flex().flex_col().gap(px(8.0)).w_full();
+
+        if !repo.submodules.is_empty() {
+            let repo_id = repo.id.clone();
+            let mut card = div()
+                .debug_selector(|| "submodule-summary".to_string())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.divider)
+                .bg(theme.panel)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .xs()
+                                .medium()
+                                .fg(theme.text_soft)
+                                .child(format!("Submodules ({})", repo.submodules.len())),
+                        )
+                        .child(
+                            secondary_button(&theme, "Update submodules", Some("refresh-cw"))
+                                .id("update-submodules")
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.update_submodules(&repo_id, cx);
+                                })),
+                        ),
+                );
+            for entry in &repo.submodules {
+                let short: String = entry.sha.chars().take(7).collect();
+                let state_color = if entry.conflicted {
+                    theme.status_red
+                } else if !entry.initialized || entry.modified {
+                    theme.status_amber
+                } else {
+                    theme.label_muted
+                };
+                let mut line = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .xs()
+                                    .medium()
+                                    .fg(theme.text_body)
+                                    .truncate()
+                                    .child(entry.path.clone()),
+                            )
+                            .child(div().xs().fg(state_color).child(format!(
+                                "{} · {}",
+                                entry.state_label(),
+                                short
+                            ))),
+                    );
+                if let Some(url) = &entry.url {
+                    line = line.child(
+                        div()
+                            .xs()
+                            .flex_shrink()
+                            .min_w(px(0.0))
+                            .max_w(px(180.0))
+                            .truncate()
+                            .fg(theme.label_muted)
+                            .child(url.clone()),
+                    );
+                }
+                card = card.child(line);
+            }
+            extras = extras.child(card);
+        }
+
+        if repo.uses_lfs {
+            let repo_id = repo.id.clone();
+            let info = repo.lfs.as_ref();
+            let needs_init = info.is_some_and(|info| info.needs_initialization());
+            let message = match info {
+                Some(info) if info.missing_tool() => {
+                    "Git LFS is not installed, so LFS files cannot be checked out or pushed."
+                        .to_string()
+                }
+                Some(info) if !info.initialized => format!(
+                    "Git LFS is available ({} tracked) but is not initialized for this repository.",
+                    info.tracked_files.len()
+                ),
+                Some(info) => format!(
+                    "Git LFS is initialized ({} tracked).",
+                    info.tracked_files.len()
+                ),
+                None => "This repository uses Git LFS.".to_string(),
+            };
+            let mut card = div()
+                .debug_selector(|| "lfs-summary".to_string())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.divider)
+                .bg(theme.panel)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.0))
+                        .child(div().xs().medium().fg(theme.text_soft).child("Git LFS"))
+                        .child(div().xs().fg(theme.label_muted).child(message)),
+                );
+            if needs_init {
+                card = card.child(
+                    secondary_button(&theme, "Initialize LFS", Some("download"))
+                        .id("initialize-lfs")
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.initialize_lfs_for_repo(&repo_id, cx);
+                        })),
+                );
+            }
+            extras = extras.child(card);
+        }
+
+        extras
     }
 
     fn render_changes_tab(
@@ -941,16 +1085,43 @@ impl VantageApp {
                                                 .child(format!("{directory}/")),
                                         );
                                     }
-                                    label.child(
-                                        div()
-                                            .flex_shrink()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .xs()
-                                            .medium()
-                                            .fg(theme.text_app)
-                                            .child(name),
-                                    )
+                                    label
+                                        .child(
+                                            div()
+                                                .flex_shrink()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .xs()
+                                                .medium()
+                                                .fg(theme.text_app)
+                                                .child(name),
+                                        )
+                                        .when(file.lfs, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(theme.nav_active_bg)
+                                                    .xs()
+                                                    .fg(theme.text_meta)
+                                                    .child("LFS"),
+                                            )
+                                        })
+                                        .when(file.submodule, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(theme.nav_active_bg)
+                                                    .xs()
+                                                    .fg(theme.text_meta)
+                                                    .child("submodule"),
+                                            )
+                                        })
                                 }),
                         )
                         .child(
@@ -1018,6 +1189,42 @@ impl VantageApp {
                     .id(gpui::SharedString::from(format!("diff-{}", file.path)))
                     .overflow_x_scroll()
                     .mono_xs();
+
+                let preview_for_pointer = self
+                    .file_preview(&repo.id, file)
+                    .map(|preview| preview.lines.as_slice())
+                    .unwrap_or(file.diff_preview.as_slice());
+                let submodule_pointer = preview_is_submodule_pointer(preview_for_pointer);
+                let lfs_pointer = file.lfs || preview_is_lfs_pointer(preview_for_pointer);
+
+                if submodule_pointer {
+                    diff = diff.child(
+                        div()
+                            .debug_selector(|| "submodule-pointer-notice".to_string())
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .xs()
+                            .fg(theme.text_meta)
+                            .child(
+                                "Submodule pointer change — Git records only the submodule's \
+                                 commit here; its files live in the submodule, not in this \
+                                 repository.",
+                            ),
+                    );
+                } else if lfs_pointer {
+                    diff = diff.child(
+                        div()
+                            .debug_selector(|| "lfs-pointer-notice".to_string())
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .xs()
+                            .fg(theme.text_meta)
+                            .child(
+                                "Git LFS pointer file — the file's content is stored by Git LFS, \
+                                 so only this small pointer is committed here.",
+                            ),
+                    );
+                }
 
                 let empty_message =
                     |theme: &crate::theme::Theme| {
@@ -1091,7 +1298,13 @@ impl VantageApp {
             list = list.child(row);
         }
 
-        list
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .w_full()
+            .child(self.render_repo_extras(repo, cx))
+            .child(list)
     }
 
     /// Sticky commit footer: the message and its button.
@@ -2515,6 +2728,42 @@ fn sync_summary(repo: &crate::model::Repository) -> Option<String> {
     })
 }
 
+/// Whether a patch preview is only submodule commit pointers.
+pub(crate) fn preview_is_submodule_pointer(lines: &[crate::model::PreviewLine]) -> bool {
+    let mut saw_pointer = false;
+    for line in lines {
+        let text = line.text.trim_start_matches(['+', '-', ' ']).trim();
+        if text.is_empty() || text.starts_with("@@") {
+            continue;
+        }
+        if text.starts_with("Subproject commit ") {
+            saw_pointer = true;
+        } else {
+            return false;
+        }
+    }
+    saw_pointer
+}
+
+/// Whether a patch preview shows the text of an LFS pointer file.
+pub(crate) fn preview_is_lfs_pointer(lines: &[crate::model::PreviewLine]) -> bool {
+    let mut pointer_lines: Vec<&str> = Vec::new();
+    for line in lines {
+        if matches!(line.kind, crate::model::PreviewKind::Hunk) {
+            continue;
+        }
+        let text = line.text.trim_start_matches(['+', '-', ' ']).trim();
+        if text.is_empty() || text.starts_with("@@") {
+            continue;
+        }
+        pointer_lines.push(text);
+    }
+    if pointer_lines.is_empty() {
+        return false;
+    }
+    vantage_core::git::lfs::is_lfs_pointer_text(&pointer_lines.join("\n"))
+}
+
 /// A short, human relative time for tooltips ("4m ago", "2h ago").
 fn relative_ago(elapsed: std::time::Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -2534,6 +2783,47 @@ mod tests {
     use super::{relative_ago, shows_commit_bar, split_path};
     use crate::app::InspectorTab;
     use std::time::Duration;
+
+    #[test]
+    fn pointer_only_previews_are_recognised() {
+        use crate::model::{PreviewKind, PreviewLine};
+        let line = |text: &str| PreviewLine {
+            kind: PreviewKind::Context,
+            old_line: None,
+            new_line: None,
+            text: text.to_string(),
+        };
+        let submodule = vec![
+            line("-Subproject commit 1111111111111111111111111111111111111111"),
+            line("+Subproject commit 2222222222222222222222222222222222222222"),
+        ];
+        assert!(super::preview_is_submodule_pointer(&submodule));
+        assert!(!super::preview_is_lfs_pointer(&submodule));
+        assert!(!super::preview_is_submodule_pointer(&[line(
+            "+fn main() {}"
+        )]));
+
+        let lfs = vec![
+            line("+version https://git-lfs.github.com/spec/v1"),
+            line("+oid sha256:abc123"),
+            line("+size 42"),
+        ];
+        assert!(super::preview_is_lfs_pointer(&lfs));
+        assert!(!super::preview_is_submodule_pointer(&lfs));
+
+        let mut hunk = vec![PreviewLine {
+            kind: PreviewKind::Hunk,
+            old_line: None,
+            new_line: None,
+            text: "@@ -1,3 +1,3 @@".to_string(),
+        }];
+        hunk.extend(lfs.clone());
+        assert!(
+            super::preview_is_lfs_pointer(&hunk),
+            "the hunk header must not hide an LFS pointer preview"
+        );
+        assert!(!super::preview_is_submodule_pointer(&hunk));
+    }
 
     #[test]
     fn relative_fetch_times_stay_short() {

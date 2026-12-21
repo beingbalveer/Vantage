@@ -863,6 +863,9 @@ pub async fn sync_pull(
             )
             .with_stderr(stderr));
         }
+        if let Some(error) = crate::git::lfs::classify_lfs_error(&stderr) {
+            return Err(error);
+        }
         return Err(AppError::other(message.to_string()).with_stderr(stderr));
     }
     Ok(())
@@ -923,6 +926,9 @@ pub async fn sync_push(
 
     let out = runner.run_write(repo_path, &args, 120).await?;
     if !out.success() {
+        if let Some(error) = crate::git::lfs::classify_lfs_error(&out.stderr) {
+            return Err(error);
+        }
         return Err(AppError::other(out.stderr));
     }
     Ok(())

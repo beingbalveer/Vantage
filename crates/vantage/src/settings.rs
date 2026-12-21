@@ -349,6 +349,14 @@ pub struct UiSettings {
     /// Optional second editor offered as "Open in alternate editor" on files.
     /// Empty hides that action.
     pub alternate_editor_command: String,
+    /// Proxy passed to Git as `http.proxy` and `https.proxy`. Empty uses the
+    /// detected system proxy (environment or Git config).
+    pub git_proxy: String,
+    /// Use Git Credential Manager (`credential.helper=manager`) for HTTPS
+    /// remotes, including non-GitHub hosts.
+    pub use_git_credential_manager: bool,
+    /// Run `git submodule update --init --recursive` after Fetch and Pull.
+    pub update_submodules_on_sync: bool,
     pub remember_window: bool,
     pub window_bounds: Option<WindowBounds>,
     /// Repository detail pane visibility and width as a fraction of the
@@ -403,6 +411,9 @@ impl Default for UiSettings {
             default_branch: "main".to_string(),
             editor_command: String::new(),
             alternate_editor_command: String::new(),
+            git_proxy: String::new(),
+            use_git_credential_manager: false,
+            update_submodules_on_sync: false,
             remember_window: true,
             window_bounds: None,
             right_panel_open: false,
@@ -464,6 +475,13 @@ impl UiSettings {
         }
         self.editor_command = self.editor_command.trim().to_string();
         self.alternate_editor_command = self.alternate_editor_command.trim().to_string();
+        self.git_proxy = self
+            .git_proxy
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>();
+        self.git_proxy = self.git_proxy.trim().to_string();
         if let Some(ref bounds) = self.window_bounds {
             let sane = bounds.width >= 1040
                 && bounds.height >= 640
@@ -572,6 +590,9 @@ mod tests {
         assert_eq!(settings.pull_strategy, PullStrategy::FastForward);
         assert_eq!(settings.checkout_default, CheckoutDefault::Ask);
         assert!(settings.editor_command.is_empty());
+        assert!(settings.git_proxy.is_empty());
+        assert!(!settings.use_git_credential_manager);
+        assert!(!settings.update_submodules_on_sync);
         assert!(settings.remember_window);
         assert!(!settings.right_panel_open);
         assert_eq!(settings.right_panel_fraction, 0.67);
@@ -732,6 +753,9 @@ mod tests {
             default_branch: "trunk".to_string(),
             editor_command: "code --wait".to_string(),
             alternate_editor_command: "zed".to_string(),
+            git_proxy: " http://proxy.local:3128 ".to_string(),
+            use_git_credential_manager: true,
+            update_submodules_on_sync: true,
             remember_window: false,
             pull_strategy: PullStrategy::Rebase,
             checkout_default: CheckoutDefault::Stash,
@@ -780,6 +804,9 @@ mod tests {
         assert_eq!(loaded.default_branch, "trunk");
         assert_eq!(loaded.editor_command, "code --wait");
         assert_eq!(loaded.alternate_editor_command, "zed");
+        assert_eq!(loaded.git_proxy, "http://proxy.local:3128");
+        assert!(loaded.use_git_credential_manager);
+        assert!(loaded.update_submodules_on_sync);
         assert!(!loaded.remember_window);
         assert_eq!(loaded.pull_strategy, PullStrategy::Rebase);
         assert_eq!(loaded.checkout_default, CheckoutDefault::Stash);
@@ -937,6 +964,23 @@ mod tests {
         .sanitized();
         assert!(settings.editor_command.is_empty());
         assert!(settings.alternate_editor_command.is_empty());
+    }
+
+    #[test]
+    fn proxy_is_trimmed_and_control_characters_are_dropped() {
+        let settings = UiSettings {
+            git_proxy: "  http://proxy:80\n ".to_string(),
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.git_proxy, "http://proxy:80");
+
+        let settings = UiSettings {
+            git_proxy: "   ".to_string(),
+            ..UiSettings::default()
+        }
+        .sanitized();
+        assert!(settings.git_proxy.is_empty());
     }
 
     #[test]

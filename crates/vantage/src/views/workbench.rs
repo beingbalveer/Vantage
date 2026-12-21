@@ -1154,6 +1154,42 @@ impl VantageApp {
                             .fg(t.text_primary)
                             .child(name),
                     )
+                    .when(file.lfs, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(t.surface_subtle)
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    TEXT_11_5,
+                                    px(16.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child("LFS"),
+                        )
+                    })
+                    .when(file.submodule, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(t.surface_subtle)
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    TEXT_11_5,
+                                    px(16.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child("submodule"),
+                        )
+                    })
                     .when(!tail_dir.is_empty(), move |d| {
                         d.child(
                             div()
@@ -2019,10 +2055,29 @@ impl VantageApp {
                     },
                 );
             }
+            let mut body = div().flex().flex_col().w_full();
+            if crate::views::inspector::preview_is_submodule_pointer(&preview.lines) {
+                body = body.child(preview_notice(
+                    &theme,
+                    "Submodule pointer change — Git records only the submodule's commit here; \
+                     its files live in the submodule.",
+                ));
+            } else if file.lfs || crate::views::inspector::preview_is_lfs_pointer(&preview.lines) {
+                body = body.child(preview_notice(
+                    &theme,
+                    "Git LFS pointer file — the file's content is stored by Git LFS.",
+                ));
+            }
             let (matches, active) = self.diff_search_marks(&preview.lines);
             let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
-            let mut body =
-                self.render_diff_lines(&preview.lines, &matches, active, selection, &file.path, cx);
+            body = body.child(self.render_diff_lines(
+                &preview.lines,
+                &matches,
+                active,
+                selection,
+                &file.path,
+                cx,
+            ));
             if preview.truncated {
                 body = body.child(preview_truncated_notice(&theme));
             }

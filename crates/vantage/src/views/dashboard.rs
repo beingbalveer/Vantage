@@ -1820,6 +1820,8 @@ mod tests {
             orig_path: None,
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: false,
+            submodule: false,
         }
     }
 
@@ -1849,6 +1851,9 @@ mod tests {
             recent_commits: Vec::new(),
             tags: Vec::new(),
             worktrees: Vec::new(),
+            uses_lfs: false,
+            lfs: None,
+            submodules: Vec::new(),
             local_only_commits: std::collections::HashSet::new(),
         }
     }

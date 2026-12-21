@@ -747,6 +747,32 @@ fn drawer_file_row(t: RepoglanceTokens, file: &ChangedFile) -> Div {
                 .truncate()
                 .child(file.path.clone()),
         )
+        .when(file.lfs, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(t.surface_subtle)
+                    .text_size(px(10.5))
+                    .text_color(t.text_muted)
+                    .child("LFS"),
+            )
+        })
+        .when(file.submodule, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(t.surface_subtle)
+                    .text_size(px(10.5))
+                    .text_color(t.text_muted)
+                    .child("submodule"),
+            )
+        })
 }
 
 fn file_pair(t: &RepoglanceTokens, status: FileChangeStatus) -> StatusPair {
@@ -887,6 +913,9 @@ mod tests {
             recent_commits: Vec::new(),
             tags: Vec::new(),
             worktrees: Vec::new(),
+            uses_lfs: false,
+            lfs: None,
+            submodules: Vec::new(),
             local_only_commits: HashSet::new(),
         }
     }
