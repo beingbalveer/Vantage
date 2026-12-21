@@ -1492,6 +1492,9 @@ mod tests {
             repo.git(&["config", "user.name", "Vantage Test"]);
             repo.git(&["config", "user.email", "vantage@test.local"]);
             repo.git(&["config", "commit.gpgsign", "false"]);
+            // Keep the fixture hermetic when the machine sets a global
+            // `core.hooksPath` for its own repositories.
+            repo.git(&["config", "core.hooksPath", ".git/hooks"]);
             repo
         }
 
