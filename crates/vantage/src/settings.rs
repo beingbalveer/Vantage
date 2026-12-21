@@ -200,6 +200,15 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// Same tolerant fallback for a malformed `diffTabWidth` value.
+fn diff_tab_width_or_default<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or(4))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
@@ -243,6 +252,7 @@ pub struct UiSettings {
     #[serde(default, deserialize_with = "diff_view_or_default")]
     pub diff_view: DiffView,
     /// Diff viewer: spaces per tab stop. One of 2, 4 or 8.
+    #[serde(default, deserialize_with = "diff_tab_width_or_default")]
     pub diff_tab_width: u32,
 }
 
@@ -619,6 +629,20 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::Light);
         assert_eq!(settings.diff_view, DiffView::Unified);
         assert_eq!(settings.diff_tab_width, 8);
+    }
+
+    #[test]
+    fn a_malformed_tab_width_falls_back_without_discarding_other_settings() {
+        let settings = UiSettings::from_state(&state_with_vantage(serde_json::json!({
+            "settings": {
+                "theme": "light",
+                "diffView": "split",
+                "diffTabWidth": "wide"
+            }
+        })));
+        assert_eq!(settings.theme, ThemeChoice::Light);
+        assert_eq!(settings.diff_view, DiffView::Split);
+        assert_eq!(settings.diff_tab_width, 4);
     }
 
     #[test]

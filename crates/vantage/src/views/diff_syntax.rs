@@ -980,6 +980,38 @@ mod tests {
     }
 
     #[test]
+    fn search_hits_inside_syntax_tokens_keep_the_token_kind() {
+        let text = "let s = \"hello\";";
+        let matches = vec![DiffMatch {
+            line: 0,
+            start: 9,
+            end: 14,
+        }];
+        let runs = highlighted_runs(text, Language::Rust, &matches, None);
+        assert_eq!(runs[0].token, TokenKind::Keyword);
+        assert_eq!(runs[0].highlight, None);
+        let hit = runs
+            .iter()
+            .find(|run| run.range == (9..14))
+            .expect("match run");
+        assert_eq!(hit.token, TokenKind::String, "string colour survives a hit");
+        assert_eq!(hit.highlight, Some(Highlight::Match));
+
+        let keyword = vec![DiffMatch {
+            line: 0,
+            start: 0,
+            end: 3,
+        }];
+        let runs = highlighted_runs(text, Language::Rust, &keyword, Some(keyword[0]));
+        let hit = runs
+            .iter()
+            .find(|run| run.range == (0..3))
+            .expect("keyword hit");
+        assert_eq!(hit.token, TokenKind::Keyword);
+        assert_eq!(hit.highlight, Some(Highlight::ActiveMatch));
+    }
+
+    #[test]
     fn highlight_runs_work_without_search_matches() {
         let runs = highlighted_runs("let x = 1;", Language::Rust, &[], None);
         assert!(runs.iter().all(|run| run.highlight.is_none()));
