@@ -388,14 +388,8 @@ impl VantageApp {
         let window_height = f32::from(window.bounds().size.height);
         let cols = grid_cols_for(window_width);
         let query = self.repo_search.value.trim().to_lowercase();
-        let counts = overview_counts(&self.repos);
-
-        let mut visible: Vec<&Repository> = self
-            .repos
-            .iter()
-            .filter(|repo| tile_matches(repo, &query, self.summary_filter))
-            .collect();
-        visible.sort_by(|a, b| compare_tiles(a, b));
+        let counts = overview_counts_in_group(&self.repos, &self.active_group);
+        let visible = visible_repos(&self.repos, &query, self.summary_filter, &self.active_group);
 
         let filter_row = self.render_overview_filters(theme, counts, cx);
         let content: Div = if self.repos.is_empty() {
@@ -552,6 +546,61 @@ impl VantageApp {
             nav = nav.child(element);
         }
 
+        let groups = filter_groups(&self.groups, &self.repos);
+        if !groups.is_empty() {
+            let all_groups_count = self
+                .repos
+                .iter()
+                .filter(|repo| tile_matches(repo, "", self.summary_filter))
+                .count();
+            nav = nav.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .ml(px(2.0))
+                    .pl(px(10.0))
+                    .border_l_1()
+                    .border_color(g.line)
+                    .child(sans(12.0, W_MEDIUM, g.muted).child("Groups")),
+            );
+            nav = nav.child(self.render_overview_group_chip(
+                theme,
+                "all".to_string(),
+                "tile-filter-all-groups".to_string(),
+                Some("layers"),
+                "All groups".to_string(),
+                all_groups_count,
+                self.active_group == "All",
+                "All".to_string(),
+                "Show repositories from every group".to_string(),
+                cx,
+            ));
+            for group in groups {
+                let count = self
+                    .repos
+                    .iter()
+                    .filter(|repo| {
+                        repo.workspace == group && tile_matches(repo, "", self.summary_filter)
+                    })
+                    .count();
+                let debug = format!("tile-filter-group-{group}");
+                let tooltip = format!("Show only {group} repositories");
+                nav = nav.child(self.render_overview_group_chip(
+                    theme,
+                    group.clone(),
+                    debug,
+                    None,
+                    group.clone(),
+                    count,
+                    self.active_group == group,
+                    group,
+                    tooltip,
+                    cx,
+                ));
+            }
+        }
+
         let behind_repos = self
             .repos
             .iter()
@@ -601,6 +650,67 @@ impl VantageApp {
             .w_full()
             .child(nav)
             .child(right)
+    }
+
+    /// One group filter pill in the overview filter row. Groups intersect with
+    /// the status chips and the inventory search rather than replacing them.
+    #[allow(clippy::too_many_arguments)]
+    fn render_overview_group_chip(
+        &self,
+        theme: Theme,
+        id: String,
+        debug: String,
+        icon_name: Option<&'static str>,
+        label: String,
+        count: usize,
+        active: bool,
+        target_group: String,
+        tooltip: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let g = theme.repoglance;
+        let mut element = div()
+            .debug_selector(move || debug.clone())
+            .id(SharedString::from(format!("overview-group-chip-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(32.0))
+            .px(px(12.0))
+            .rounded(px(999.0))
+            .font_family(REPOGLANCE_FONT_SANS)
+            .text_size(px(13.0))
+            .font_weight(W_MEDIUM)
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .bg(if active { g.text } else { g.tile })
+            .fg(if active { g.tile } else { g.text2 })
+            .border_1()
+            .border_color(if active { g.text } else { g.line })
+            .hover(move |style| {
+                if active {
+                    style.bg(g.text)
+                } else {
+                    style.bg(g.hover)
+                }
+            })
+            .tooltip(move |_window, cx| {
+                cx.new(|_| crate::ui::TextTooltip::new(theme, tooltip.clone()))
+                    .into()
+            })
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                this.select_group(target_group.clone(), cx);
+            }));
+        if let Some(icon_name) = icon_name {
+            element = element.child(glyph(
+                icon_name,
+                14.0,
+                if active { g.tile } else { g.text2 },
+            ));
+        }
+        element
+            .child(div().child(label))
+            .child(div().child(count.to_string()).opacity(0.75))
     }
 
     fn render_overview_empty(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -1490,7 +1600,7 @@ fn needs_action(repo: &Repository) -> bool {
         || repo.sync_state == RepoSyncState::Conflict
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct OverviewCounts {
     all: usize,
     attention: usize,
@@ -1500,16 +1610,74 @@ struct OverviewCounts {
 }
 
 fn overview_counts(repos: &[Repository]) -> OverviewCounts {
-    OverviewCounts {
-        all: repos.len(),
-        attention: repos.iter().filter(|repo| needs_action(repo)).count(),
-        behind: repos.iter().filter(|repo| repo.behind_count > 0).count(),
-        ahead: repos.iter().filter(|repo| repo.ahead_count > 0).count(),
-        dirty: repos
-            .iter()
-            .filter(|repo| !repo.uncommitted_files.is_empty())
-            .count(),
+    overview_counts_for(repos.iter())
+}
+
+fn overview_counts_for<'a>(repos: impl IntoIterator<Item = &'a Repository>) -> OverviewCounts {
+    let mut counts = OverviewCounts::default();
+    for repo in repos {
+        counts.all += 1;
+        if needs_action(repo) {
+            counts.attention += 1;
+        }
+        if repo.behind_count > 0 {
+            counts.behind += 1;
+        }
+        if repo.ahead_count > 0 {
+            counts.ahead += 1;
+        }
+        if !repo.uncommitted_files.is_empty() {
+            counts.dirty += 1;
+        }
     }
+    counts
+}
+
+fn overview_counts_in_group(repos: &[Repository], group: &str) -> OverviewCounts {
+    if group == "All" {
+        return overview_counts(repos);
+    }
+    overview_counts_for(repos.iter().filter(|repo| repo_in_group(repo, group)))
+}
+
+/// Groups offered in the overview filter strip: configured groups in their
+/// stored order, then any workspace found on a repository that is not in the
+/// list yet. A lone `Ungrouped` bucket is omitted because it is identical to
+/// `All`.
+fn filter_groups(groups: &[String], repos: &[Repository]) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for group in groups
+        .iter()
+        .chain(repos.iter().map(|repo| &repo.workspace))
+    {
+        if !group.is_empty() && !result.iter().any(|existing| existing == group) {
+            result.push(group.clone());
+        }
+    }
+    if result.len() == 1 && result[0] == "Ungrouped" {
+        return Vec::new();
+    }
+    result
+}
+
+fn repo_in_group(repo: &Repository, active_group: &str) -> bool {
+    active_group == "All" || repo.workspace == active_group
+}
+
+/// Repositories the overview grid shows: the active group, search query and
+/// status chip all narrow the same list, then tiles are sorted for display.
+fn visible_repos<'a>(
+    repos: &'a [Repository],
+    query: &str,
+    filter: Option<SummaryFilter>,
+    active_group: &str,
+) -> Vec<&'a Repository> {
+    let mut visible: Vec<&Repository> = repos
+        .iter()
+        .filter(|repo| repo_in_group(repo, active_group) && tile_matches(repo, query, filter))
+        .collect();
+    visible.sort_by(|a, b| compare_tiles(a, b));
+    visible
 }
 
 /// Local tile filter: the search query narrows by name, path, branch,
@@ -2063,6 +2231,119 @@ mod tests {
         assert_eq!(ids(Some(SummaryFilter::Ahead)).len(), 3);
         assert_eq!(ids(Some(SummaryFilter::Uncommitted)).len(), 3);
         assert!(ids(Some(SummaryFilter::Behind)).contains(&"api-gateway".to_string()));
+    }
+
+    #[test]
+    fn groups_filter_repositories_and_intersect_with_status_filters() {
+        let mut repos = design_fixture();
+        for (index, repo) in repos.iter_mut().enumerate() {
+            repo.workspace = if index < 3 { "Platform" } else { "Personal" }.to_string();
+        }
+
+        assert_eq!(
+            filter_groups(&["Personal".to_string(), "Platform".to_string()], &repos),
+            vec!["Personal".to_string(), "Platform".to_string()],
+            "configured group order is preserved"
+        );
+
+        let platform_dirty: Vec<&str> =
+            visible_repos(&repos, "", Some(SummaryFilter::Uncommitted), "Platform")
+                .into_iter()
+                .map(|repo| repo.name.as_str())
+                .collect();
+        assert_eq!(platform_dirty, vec!["auth-service", "website"]);
+
+        let counts = overview_counts_in_group(&repos, "Platform");
+        assert_eq!(
+            counts,
+            OverviewCounts {
+                all: 3,
+                attention: 3,
+                behind: 3,
+                ahead: 1,
+                dirty: 2,
+            }
+        );
+        assert_eq!(
+            overview_counts_in_group(&repos, "All"),
+            overview_counts(&repos)
+        );
+    }
+
+    #[test]
+    fn filter_groups_include_repo_workspaces_and_hide_a_lone_ungrouped_bucket() {
+        let mut group_only = repo("one", "/work/one");
+        group_only.workspace = "Work".to_string();
+        assert_eq!(
+            filter_groups(&[], &[group_only]),
+            vec!["Work".to_string()],
+            "a workspace present on a repo is still selectable"
+        );
+
+        let ungrouped = repo("two", "/work/two");
+        assert!(
+            filter_groups(&[], &[ungrouped]).is_empty(),
+            "a lone Ungrouped bucket adds nothing over All"
+        );
+        assert_eq!(
+            filter_groups(&["Ungrouped".to_string(), "Work".to_string()], &[]),
+            vec!["Ungrouped".to_string(), "Work".to_string()],
+            "Ungrouped appears once there is another group to distinguish it from"
+        );
+    }
+
+    #[gpui::test]
+    fn group_chips_filter_tiles_and_all_groups_clears_the_group(cx: &mut gpui::TestAppContext) {
+        use crate::root::RootView;
+        use gpui::Modifiers;
+
+        let app = cx.new(VantageApp::new);
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        window.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                let mut work = repo("work-repo", "/work/repo");
+                work.workspace = "Work".to_string();
+                let mut personal = repo("personal-repo", "/work/personal");
+                personal.workspace = "Personal".to_string();
+                app.repos = vec![work, personal];
+                app.groups = vec!["Work".to_string(), "Personal".to_string()];
+                app.selected_repo_id = None;
+                cx.notify();
+            });
+        });
+        let draw = |window: &mut gpui::VisualTestContext| {
+            window.update(|window, cx| {
+                window.draw(cx).clear();
+            });
+        };
+        draw(window);
+
+        let work_chip = window
+            .debug_bounds("tile-filter-group-Work")
+            .expect("the Work group chip is drawn");
+        window.simulate_click(work_chip.center(), Modifiers::none());
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).active_group.clone()),
+            "Work"
+        );
+        assert!(
+            window.debug_bounds("repo-tile-work-repo").is_some(),
+            "the selected group's tile is visible"
+        );
+
+        let all_groups = window
+            .debug_bounds("tile-filter-all-groups")
+            .expect("the All groups chip is drawn");
+        window.simulate_click(all_groups.center(), Modifiers::none());
+        draw(window);
+        assert_eq!(
+            window.update(|_window, cx| app.read(cx).active_group.clone()),
+            "All"
+        );
+        assert!(window.debug_bounds("repo-tile-work-repo").is_some());
+        assert!(window.debug_bounds("repo-tile-personal-repo").is_some());
     }
 
     #[test]
