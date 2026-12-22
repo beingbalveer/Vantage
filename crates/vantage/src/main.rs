@@ -207,7 +207,22 @@ fn parse_launch_args(args: impl IntoIterator<Item = String>) -> LaunchArgs {
     parsed
 }
 
+/// Route Rust `log` statements (gpui and its dependencies) through `tracing`.
+///
+/// The level comes from `RUST_LOG` (for example `RUST_LOG=gpui=debug,warn`) and
+/// defaults to warnings, so font and render failures are visible in the
+/// terminal instead of being silently dropped.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
 fn main() {
+    init_logging();
     let args = parse_launch_args(std::env::args().skip(1));
     if args.print_fonts {
         gpui_platform::headless().run(|cx: &mut App| {
