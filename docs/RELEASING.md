@@ -57,7 +57,7 @@ created; update the JSONPath then.
 
 | Name | Purpose |
 |---|---|
-| `RELEASE_PLEASE_TOKEN` | Optional but recommended. Fine-grained PAT (or GitHub App token) with **contents: write**, **pull-requests: write** and **issues: write** so release-please PR branches and release tags trigger other workflows (e.g. CI checks on the release PR and the tag-push `release.yml` run). |
+| `RELEASE_PLEASE_TOKEN` | Recommended for hands-off releases. Fine-grained PAT (or GitHub App token) owned by a repository admin with **contents: write**, **pull-requests: write** and **issues: write**. It lets release-please PR branches and release tags trigger other workflows (CI checks on the release PR and the tag-push `release.yml` run), and authenticates the `release.yml` cask-sync push to protected `main` through the admin bypass role. |
 | `APPLE_SIGNING_IDENTITY` | `Developer ID Application: Name (TEAMID)` |
 | `APPLE_CERTIFICATE` | base64 of the exported `.p12` |
 | `APPLE_CERTIFICATE_PASSWORD` | password for that `.p12` |
@@ -72,7 +72,9 @@ releases, and the workflow dispatches `release.yml` itself because tags created
 with `GITHUB_TOKEN` do not trigger downstream workflows. However, PRs and tags
 created with `GITHUB_TOKEN` also do not trigger CI checks, so required status
 checks on the release PR will not run automatically — set the PAT for a fully
-hands-off release.
+hands-off release. The `release.yml` cask-sync push also uses the PAT; with the
+`GITHUB_TOKEN` fallback, protected `main` rejects the push and the step only
+logs a warning, so update `Casks/vantage.rb` in a follow-up PR.
 
 If any Apple secret is missing, `release.yml` fails the tag build unless
 `ALLOW_ADHOC_RELEASE=true`. The ad-hoc preview path marks the GitHub Release as
@@ -112,13 +114,14 @@ is unavailable, merge the release PR manually after CI is green.
 ## Cask sync and branch protection
 
 For a signed release, `release.yml` copies `dist/vantage.rb` to
-`Casks/vantage.rb`, commits `chore(cask): pin vX.Y.Z` and pushes `HEAD:main`.
-The step skips cleanly when `main` already pins that version (idempotent on
-reruns). Pushing directly to protected `main` requires the branch ruleset to
-keep the GitHub Actions integration (actor ID `15368`) as a bypass on `main`;
-see [`BRANCH_PROTECTION.md`](BRANCH_PROTECTION.md). The cask step is
-`continue-on-error` so a blocked push does not fail an otherwise published
-release — update the cask in a follow-up PR if that happens.
+`Casks/vantage.rb`, commits `chore(cask): pin vX.Y.Z` and pushes `HEAD:main`
+using `RELEASE_PLEASE_TOKEN`. The admin-owned PAT bypasses the protected `main`
+ruleset through the repository-admin bypass role (actor ID `5`); see
+[`BRANCH_PROTECTION.md`](BRANCH_PROTECTION.md). GitHub rejects the built-in
+GitHub Actions integration as a ruleset bypass actor, so the `GITHUB_TOKEN`
+fallback cannot push to protected `main`; the cask step is `continue-on-error`
+and logs a warning, leaving the cask to a follow-up PR. The step skips cleanly
+when `main` already pins that version (idempotent on reruns).
 
 ## Post-release
 
