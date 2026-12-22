@@ -32,8 +32,7 @@ use crate::icons::icon as glyph;
 use crate::model::{FileChangeStatus, RepoSyncState, Repository};
 use crate::settings::SortOrder;
 use crate::theme::{
-    alpha, RepoglanceTokens, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM,
-    W_REGULAR, W_SEMIBOLD,
+    alpha, RepoglanceTokens, Theme, REPOGLANCE_FONT_SANS, W_MEDIUM, W_REGULAR, W_SEMIBOLD,
 };
 use crate::ui::{label_tooltip, spinner_at, FieldState, Txt};
 
@@ -768,7 +767,7 @@ impl VantageApp {
                             )
                             .child(glyph("git-branch", 13.0, g.text2))
                             .child(
-                                mono(12.5, W_MEDIUM, g.text2)
+                                sans(12.5, W_MEDIUM, g.text2)
                                     .min_w(px(0.0))
                                     .truncate()
                                     .child(branch),
@@ -1341,15 +1340,6 @@ fn sans(size: f32, weight: FontWeight, color: Rgba) -> Div {
         .font_family(REPOGLANCE_FONT_SANS)
         .text_size(px(size))
         .line_height(px(size * 1.25))
-        .font_weight(weight)
-        .fg(color)
-}
-
-fn mono(size: f32, weight: FontWeight, color: Rgba) -> Div {
-    div()
-        .font_family(REPOGLANCE_FONT_MONO)
-        .text_size(px(size))
-        .line_height(px(size * 1.3))
         .font_weight(weight)
         .fg(color)
 }

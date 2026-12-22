@@ -26,7 +26,7 @@ use crate::settings::{
     UiSettings,
 };
 use crate::theme::{
-    alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
+    alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use crate::update_check::{UpdateOutcome, UpdateState};
@@ -677,11 +677,11 @@ const OVERLAY_BOX_RADIUS: f32 = 10.0;
 /// Hoverable menu/list row radius.
 const OVERLAY_ROW_RADIUS: f32 = 8.0;
 /// Context-menu row height.
-const OVERLAY_ROW_HEIGHT: f32 = 30.0;
+const OVERLAY_ROW_HEIGHT: f32 = 34.0;
 /// Padding of a dialog's header, body and footer bands.
 const OVERLAY_CARD_PADDING: f32 = 18.0;
 /// Context-menu panel width.
-const CONTEXT_MENU_WIDTH: f32 = 220.0;
+const CONTEXT_MENU_WIDTH: f32 = 240.0;
 
 /// macOS-style elevation shared by the floating surfaces.
 fn overlay_shadow(theme: &Theme) -> BoxShadow {
@@ -8265,10 +8265,6 @@ impl VantageApp {
                 return;
             }
         };
-        if branches.iter().all(|branch| branch.is_current) {
-            self.show_toast("No other local branches to switch to", cx);
-            return;
-        }
         self.context_menu = Some(ContextMenu::Branches {
             repo_id: repo_id.to_string(),
             branches,
@@ -13834,7 +13830,7 @@ impl Render for VantageApp {
                 };
                 let items = menu.rows();
                 let width = CONTEXT_MENU_WIDTH;
-                let height = 56.0 + OVERLAY_ROW_HEIGHT * items.len() as f32;
+                let height = 62.0 + OVERLAY_ROW_HEIGHT * items.len() as f32;
                 let x = anchor_x
                     .min(f32::from(bounds.size.width) - width - 8.0)
                     .max(8.0);
@@ -13849,23 +13845,23 @@ impl Render for VantageApp {
                     .w(px(width))
                     .flex()
                     .flex_col()
-                    .p(px(6.0))
-                    .bg(t.win)
+                    .p(px(8.0))
+                    .bg(t.tile)
                     .text_color(t.text)
                     .font_family(REPOGLANCE_FONT_SANS)
                     .text_size(px(13.0))
                     .border_1()
                     .border_color(t.line)
-                    .rounded(px(OVERLAY_PANEL_RADIUS))
+                    .rounded(px(12.0))
                     .shadow(vec![overlay_shadow(&theme)])
                     .child(
                         div()
                             .px(px(10.0))
                             .pt(px(4.0))
                             .pb(px(6.0))
-                            .text_size(px(11.5))
-                            .font_weight(W_SEMIBOLD)
-                            .text_color(t.muted)
+                            .text_size(px(12.5))
+                            .font_weight(W_BOLD)
+                            .text_color(t.text)
                             .truncate()
                             .child(title),
                     )
@@ -13885,12 +13881,13 @@ impl Render for VantageApp {
                         .w_full()
                         .min_h(px(OVERLAY_ROW_HEIGHT))
                         .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(OVERLAY_ROW_RADIUS))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
                         .cursor_pointer()
                         .text_size(px(13.0))
+                        .font_weight(W_MEDIUM)
                         .text_color(if destructive { t.diverged.fg } else { t.text })
-                        .child(label)
+                        .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.run_context_action(&action, cx);
                         }));

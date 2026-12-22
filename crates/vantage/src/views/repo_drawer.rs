@@ -185,7 +185,7 @@ impl VantageApp {
                                     .child(icon("git-branch", 13.0, t.muted))
                                     .child(
                                         div()
-                                            .font_family(REPOGLANCE_FONT_MONO)
+                                            .font_family(REPOGLANCE_FONT_SANS)
                                             .text_size(px(11.5))
                                             .truncate()
                                             .child(branch),
