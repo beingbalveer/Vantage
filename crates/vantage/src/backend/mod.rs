@@ -631,6 +631,17 @@ impl Backend {
         Ok(())
     }
 
+    /// Local branches with UI metadata for the card's branch picker.
+    pub fn branch_list(
+        &self,
+        repo_id: &str,
+        current_branch: &str,
+    ) -> Result<Vec<crate::model::BranchInfo>> {
+        let path = self.known_path(repo_id)?;
+        details::branch_list(&self.runtime, &self.runner, &path, current_branch)
+            .map_err(anyhow::Error::msg)
+    }
+
     /// Local branches, freshly read from git for one repository.
     ///
     /// Branch prompts use this to confirm the branch they were opened on is

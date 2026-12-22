@@ -94,9 +94,9 @@ const TILE_COMPACT_MIN_HEIGHT: f32 = 2.0 * TILE_PADDING
     + ACTION_HEIGHT;
 const DRAWER_MAX_WIDTH: f32 = 440.0;
 
-/// Open animation for the repository drawer. Tests use a tiny duration and
-/// force the final frame so geometry assertions see the settled drawer.
-const DRAWER_ANIM_MS: u64 = if cfg!(test) { 1 } else { 220 };
+/// Open/close animation for the repository drawer. Tests use a tiny duration
+/// and force the final frame so geometry assertions see the settled drawer.
+pub(crate) const DRAWER_ANIM_MS: u64 = if cfg!(test) { 1 } else { 220 };
 
 impl VantageApp {
     /// Render the repository overview: header, scrolling body and, when open,
@@ -678,8 +678,9 @@ impl VantageApp {
         tile_width: f32,
         row_height: Option<f32>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> AnyElement {
         let g = theme.repoglance;
+        let tile_anim_id = SharedString::from(format!("repo-tile-anim-{}", repo.id));
         let op = self.repo_op(&repo.id);
 
         let menu_repo = repo.id.clone();
@@ -720,10 +721,10 @@ impl VantageApp {
             repo.current_branch.clone()
         };
 
-        // Only the identity header (name and branch) opens the workbench; the
-        // rest of the card keeps its own controls.
-        let identity_repo_id = repo.id.clone();
+        // The name opens the workbench; the branch line opens a branch picker.
         let identity_debug = format!("repo-tile-identity-{}", repo.id);
+        let branch_repo_id = repo.id.clone();
+        let branch_debug = format!("repo-tile-branch-{}", repo.id);
         let header_row = div()
             .flex()
             .items_center()
@@ -741,34 +742,47 @@ impl VantageApp {
                     .gap(px(3.0))
                     .flex_1()
                     .min_w(px(0.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.open_workspace(identity_repo_id.clone(), cx);
-                        cx.stop_propagation();
-                    }))
                     .child(name_button)
                     .child(
                         div()
+                            .debug_selector(move || branch_debug)
+                            .id(SharedString::from(format!("repo-tile-branch-{}", repo.id)))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .min_w(px(0.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |style| style.text_color(g.text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
+                                    this.open_card_branch_menu(
+                                        &branch_repo_id,
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(glyph("git-branch", 13.0, g.text2))
                             .child(
                                 mono(12.5, W_MEDIUM, g.text2)
                                     .min_w(px(0.0))
                                     .truncate()
                                     .child(branch),
-                            ),
+                            )
+                            .child(glyph("chevron-down", 12.0, g.muted)),
                     ),
             )
             .child(self.render_sync_strip(theme, repo, op, cx));
 
         let selection_ring = BoxShadow {
-            color: g.accent.into(),
+            color: g.text2.into(),
             offset: point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
-            spread_radius: px(2.0),
+            spread_radius: px(1.0),
             inset: false,
         };
         let signal_row = self.render_signal_row(theme, repo, cx);
@@ -821,6 +835,13 @@ impl VantageApp {
             .when_some(signal_row, |tile, row| tile.child(row))
             .child(self.render_detail_row(theme, repo))
             .child(self.render_tile_footer(theme, repo, op, cx))
+            .with_animation(
+                tile_anim_id,
+                Animation::new(Duration::from_millis(if cfg!(test) { 1 } else { 180 }))
+                    .with_easing(ease_out_quint()),
+                |tile, delta| tile.opacity(if cfg!(test) { 1.0 } else { delta }),
+            )
+            .into_any_element()
     }
 
     /// The compact top-right sync pill: state word plus the pull/push actions
@@ -958,9 +979,9 @@ impl VantageApp {
         theme: Theme,
         repo: &Repository,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<AnyElement> {
         let files = repo.uncommitted_files.len();
-        if files == 0 && repo.stash_count == 0 {
+        if files == 0 && repo.branch_count == 0 {
             return None;
         }
         let g = theme.repoglance;
@@ -1003,9 +1024,14 @@ impl VantageApp {
             );
         }
 
-        if repo.stash_count > 0 {
+        if repo.branch_count > 0 {
+            let repo_id = repo.id.clone();
             row = row.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "repo-tile-branches-{}",
+                        repo.id
+                    )))
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -1013,17 +1039,31 @@ impl VantageApp {
                     .pl(px(7.0))
                     .pr(px(9.0))
                     .rounded(px(7.0))
-                    .bg(g.merged.bg)
-                    .fg(g.merged.fg)
+                    .bg(g.behind.bg)
+                    .fg(g.behind.fg)
                     .font_family(REPOGLANCE_FONT_SANS)
                     .text_size(px(12.5))
                     .font_weight(W_SEMIBOLD)
-                    .child(glyph("layers", 14.0, g.merged.fg))
-                    .child(repo.stash_count.to_string()),
+                    .cursor_pointer()
+                    .tooltip(label_tooltip(theme, "Browse branches"))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_repo_branches(repo_id.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(glyph("git-branch", 14.0, g.behind.fg))
+                    .child(repo.branch_count.to_string()),
             );
         }
 
-        Some(row)
+        Some(
+            row.with_animation(
+                SharedString::from(format!("repo-tile-signals-anim-{}", repo.id)),
+                Animation::new(Duration::from_millis(if cfg!(test) { 1 } else { 160 }))
+                    .with_easing(ease_out_quint()),
+                |row, delta| row.opacity(if cfg!(test) { 1.0 } else { delta }),
+            )
+            .into_any_element(),
+        )
     }
 
     fn render_detail_row(&self, theme: Theme, repo: &Repository) -> Div {
@@ -1198,10 +1238,12 @@ impl VantageApp {
         window_width: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.repo_drawer_open {
-            return None;
-        }
-        let repo_id = self.selected_repo_id.clone()?;
+        let closing = !self.repo_drawer_open;
+        let repo_id = if closing {
+            self.repo_drawer_closing.clone()?
+        } else {
+            self.selected_repo_id.clone()?
+        };
         let g = theme.repoglance;
         let width = DRAWER_MAX_WIDTH.min(window_width.max(0.0));
         let content = self.render_repo_drawer(&repo_id, cx);
@@ -1214,6 +1256,16 @@ impl VantageApp {
         };
 
         let duration = Duration::from_millis(DRAWER_ANIM_MS);
+        let scrim_anim_id = if closing {
+            "repo-drawer-scrim-close-anim"
+        } else {
+            "repo-drawer-scrim-anim"
+        };
+        let drawer_anim_id = if closing {
+            "repo-drawer-close-anim"
+        } else {
+            "repo-drawer-anim"
+        };
 
         let scrim = div()
             .id("repo-drawer-scrim")
@@ -1230,11 +1282,12 @@ impl VantageApp {
                 }),
             )
             .with_animation(
-                "repo-drawer-scrim-anim",
+                scrim_anim_id,
                 Animation::new(duration).with_easing(ease_out_quint()),
-                |scrim, delta| {
+                move |scrim, delta| {
                     let delta = if cfg!(test) { 1.0 } else { delta };
-                    scrim.opacity(delta)
+                    let progress = if closing { 1.0 - delta } else { delta };
+                    scrim.opacity(progress)
                 },
             );
 
@@ -1246,7 +1299,7 @@ impl VantageApp {
             .w(px(width))
             .flex()
             .flex_col()
-            .bg(g.win)
+            .bg(g.tile)
             .border_l_1()
             .border_color(g.line)
             .rounded_l(px(12.0))
@@ -1258,11 +1311,12 @@ impl VantageApp {
             )
             .child(content)
             .with_animation(
-                "repo-drawer-anim",
+                drawer_anim_id,
                 Animation::new(duration).with_easing(ease_out_quint()),
                 move |drawer, delta| {
                     let delta = if cfg!(test) { 1.0 } else { delta };
-                    drawer.right(px(-(1.0 - delta) * width))
+                    let progress = if closing { 1.0 - delta } else { delta };
+                    drawer.right(px(-(1.0 - progress) * width))
                 },
             );
 
@@ -1704,7 +1758,8 @@ fn plural_commits(n: i32, suffix: &str) -> String {
 }
 
 /// The detail line, in the mockup's precedence: sync work first, then local
-/// changes, then the newest commit.
+/// changes. Tile details come from the overview scan only, never from the
+/// drawer's per-repository details load.
 fn tile_detail(repo: &Repository) -> String {
     match sync_kind(repo) {
         SyncKind::Diverged => {
@@ -1726,28 +1781,17 @@ fn tile_detail(repo: &Repository) -> String {
     match sync_kind(repo) {
         SyncKind::Ahead => plural_commits(repo.ahead_count, "to push"),
         SyncKind::Local => "No remote configured".to_string(),
-        _ => repo
-            .recent_commits
-            .first()
-            .map(|commit| commit.message.clone())
-            .unwrap_or_else(|| "Up to date".to_string()),
+        _ => "Up to date".to_string(),
     }
 }
 
 fn short_sha(repo: &Repository) -> Option<String> {
-    let candidates = [
-        repo.recent_commits
-            .first()
-            .map(|commit| commit.sha.as_str()),
-        repo.head_sha.as_deref(),
-    ];
-    for raw in candidates.into_iter().flatten() {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && trimmed != "-" {
-            return Some(trimmed.chars().take(7).collect());
-        }
+    let raw = repo.head_sha.as_deref()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
     }
-    None
+    Some(trimmed.chars().take(7).collect())
 }
 
 /// Right meta of the detail line: the short HEAD when known, else the activity
@@ -1824,6 +1868,7 @@ mod tests {
             has_remote: true,
             stash_count: 0,
             current_branch: "main".to_string(),
+            branch_count: 0,
             author: None,
             sync_state: RepoSyncState::Clean,
             operation: None,
@@ -2099,8 +2144,9 @@ mod tests {
     #[test]
     fn the_detail_line_prioritises_sync_work_then_changes_then_history() {
         let mut r = repo("r", "/work/r");
+        // Card details must not change when the drawer loads recent commits.
         r.recent_commits = vec![commit("aaaaaaa", "feat: last thing")];
-        assert_eq!(tile_detail(&r), "feat: last thing");
+        assert_eq!(tile_detail(&r), "Up to date");
 
         r.uncommitted_files = vec![
             file("a.rs", FileChangeStatus::Modified),
@@ -2384,13 +2430,13 @@ mod tests {
     }
 
     #[test]
-    fn short_sha_prefers_the_newest_commit_and_falls_back_to_head() {
+    fn short_sha_comes_from_head_and_falls_back_to_activity() {
         let mut r = repo("r", "/work/r");
         assert_eq!(short_sha(&r).as_deref(), Some("a4f9c12"));
+        // A drawer details load must not change the card's meta.
         r.recent_commits = vec![commit("f4d7b63", "latest")];
-        assert_eq!(short_sha(&r).as_deref(), Some("f4d7b63"));
+        assert_eq!(short_sha(&r).as_deref(), Some("a4f9c12"));
         r.head_sha = None;
-        r.recent_commits.clear();
         assert_eq!(short_sha(&r), None);
         assert_eq!(tile_meta(&r), "2m ago");
     }

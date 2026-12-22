@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    deferred, div, point, prelude::*, px, rgba, App, BoxShadow, ClipboardItem, Context,
-    FocusHandle, IntoElement, KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, Window,
-    WindowAppearance,
+    deferred, div, ease_out_quint, point, prelude::*, px, rgba, Animation, AnimationExt, App,
+    BoxShadow, ClipboardItem, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    PathPromptOptions, ScrollHandle, Window, WindowAppearance,
 };
 
 use crate::backend::details::RepoDetails;
@@ -47,6 +47,13 @@ use vantage_core::state::{CheckoutResult, OperationKind};
 pub enum InspectorTab {
     Changes,
     Commits,
+    Branches,
+}
+
+/// Which section the repository details drawer is focused on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RepoDrawerMode {
+    Changes,
     Branches,
 }
 
@@ -345,6 +352,17 @@ fn format_failure_message(prefix: &str, error: &anyhow::Error) -> String {
 }
 
 /// How long a plain success toast stays up.
+/// Subtle fade/slide used by popup menus and toasts.
+const OVERLAY_ANIM_MS: u64 = if cfg!(test) { 1 } else { 150 };
+
+fn anim_delta(delta: f32) -> f32 {
+    if cfg!(test) {
+        1.0
+    } else {
+        delta
+    }
+}
+
 const TOAST_INFO_DURATION: Duration = Duration::from_millis(2600);
 /// A short, single-line failure still clears itself, just not as quickly.
 const TOAST_ERROR_DURATION: Duration = Duration::from_millis(6000);
@@ -1341,6 +1359,13 @@ pub struct VantageApp {
     /// transient view state (not persisted): clicking a tile opens it and the
     /// close button, the scrim or Escape dismisses it.
     pub repo_drawer_open: bool,
+    /// Repository id kept painted while the close animation runs after
+    /// `repo_drawer_open` drops.
+    pub(crate) repo_drawer_closing: Option<String>,
+    /// Which single section the drawer is showing: changes or branches.
+    pub(crate) repo_drawer_mode: RepoDrawerMode,
+    /// Guards the delayed close-animation timer against stale completions.
+    repo_drawer_close_seq: u64,
     pub is_add_modal_open: bool,
     pub is_refreshing: bool,
     pub toast: Option<Toast>,
@@ -1696,6 +1721,9 @@ impl VantageApp {
             summary_filter: None,
             selected_repo_id: None,
             repo_drawer_open: false,
+            repo_drawer_closing: None,
+            repo_drawer_mode: RepoDrawerMode::Changes,
+            repo_drawer_close_seq: 0,
             is_add_modal_open: false,
             is_refreshing: false,
             toast: None,
@@ -2769,6 +2797,9 @@ impl VantageApp {
             // The details drawer belongs to the overview; switching sections
             // must not leave it floating over a different view.
             self.repo_drawer_open = false;
+            self.repo_drawer_mode = RepoDrawerMode::Changes;
+            self.repo_drawer_closing = None;
+            self.repo_drawer_close_seq = self.repo_drawer_close_seq.wrapping_add(1);
         }
         cx.notify();
     }
@@ -2869,19 +2900,58 @@ impl VantageApp {
 
     /// Open the repository details drawer over the overview for `id`.
     pub fn open_repo_drawer(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_repo_drawer_mode(id, RepoDrawerMode::Changes, cx);
+    }
+
+    /// Open the details drawer focused on the repository's branch list.
+    pub fn open_repo_branches(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_repo_drawer_mode(id, RepoDrawerMode::Branches, cx);
+    }
+
+    fn open_repo_drawer_mode(&mut self, id: String, mode: RepoDrawerMode, cx: &mut Context<Self>) {
         self.select_repo(id, cx);
         self.repo_drawer_open = true;
+        self.repo_drawer_mode = mode;
+        self.repo_drawer_closing = None;
+        self.repo_drawer_close_seq = self.repo_drawer_close_seq.wrapping_add(1);
         cx.notify();
     }
 
-    /// Dismiss the details drawer and clear the tile selection ring.
+    /// Dismiss the details drawer and clear the tile selection ring. The
+    /// overlay stays mounted for the close animation and unmounts afterwards.
     pub fn close_repo_drawer(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.repo_drawer_open;
         self.repo_drawer_open = false;
+        let closing_id = if was_open {
+            self.selected_repo_id.clone()
+        } else {
+            None
+        };
         self.composers.leave();
         self.selected_repo_id = None;
         self.group_menu_open = false;
         self.expanded_file = None;
         self.line_selection = None;
+        if let Some(id) = closing_id {
+            self.repo_drawer_closing = Some(id);
+            self.repo_drawer_close_seq = self.repo_drawer_close_seq.wrapping_add(1);
+            let seq = self.repo_drawer_close_seq;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(
+                        crate::views::dashboard::DRAWER_ANIM_MS,
+                    ))
+                    .await;
+                this.update(cx, |app, cx| {
+                    if app.repo_drawer_close_seq == seq {
+                        app.repo_drawer_closing = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -5152,6 +5222,10 @@ impl VantageApp {
                 } else {
                     self.close_file_menu(cx);
                 }
+            }
+            ContextAction::SwitchToBranch { repo_id, branch } => {
+                self.close_file_menu(cx);
+                self.switch_branch(repo_id, branch, cx);
             }
             ContextAction::MergeBranch { repo_id, branch } => {
                 self.ask_merge_branch(repo_id, branch, cx);
@@ -8167,6 +8241,37 @@ impl VantageApp {
             name: name.to_string(),
             is_current,
             is_default,
+            x,
+            y,
+        });
+        cx.notify();
+    }
+
+    /// Open the branch picker for a card, listing every other local branch.
+    pub fn open_card_branch_menu(&mut self, repo_id: &str, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let current = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == repo_id)
+            .map(|repo| repo.current_branch.clone())
+            .unwrap_or_default();
+        let branches = match backend.branch_list(repo_id, &current) {
+            Ok(list) => list,
+            Err(error) => {
+                self.show_error_toast(format!("Could not read branches: {error}"), cx);
+                return;
+            }
+        };
+        if branches.iter().all(|branch| branch.is_current) {
+            self.show_toast("No other local branches to switch to", cx);
+            return;
+        }
+        self.context_menu = Some(ContextMenu::Branches {
+            repo_id: repo_id.to_string(),
+            branches,
             x,
             y,
         });
@@ -12518,7 +12623,15 @@ impl VantageApp {
             );
         }
 
-        Some(card.into_any_element())
+        Some(
+            card.with_animation(
+                "toast-anim",
+                Animation::new(Duration::from_millis(OVERLAY_ANIM_MS))
+                    .with_easing(ease_out_quint()),
+                |card, delta| card.opacity(anim_delta(delta)),
+            )
+            .into_any_element(),
+        )
     }
 
     /// The full text of a long toast, in a scrollable dialog. The toast itself
@@ -13632,103 +13745,187 @@ impl Render for VantageApp {
         if let Some(menu) = self.context_menu.clone() {
             let t = theme.repoglance;
             let bounds = window.bounds();
-            let (anchor_x, anchor_y, title) = match &menu {
-                ContextMenu::File { path, x, y, .. } => {
-                    let name = path
-                        .rsplit_once('/')
-                        .map_or(path.as_str(), |(_, name)| name)
-                        .to_string();
-                    (*x, *y, name)
-                }
-                ContextMenu::Repo { name, x, y, .. } => (*x, *y, name.clone()),
-                ContextMenu::Branch { name, x, y, .. } => (*x, *y, name.clone()),
-                ContextMenu::Commit {
-                    short,
-                    subject,
-                    x,
-                    y,
-                    ..
-                } => (*x, *y, format!("{short}  {subject}")),
-                ContextMenu::Tag { name, x, y, .. } => (*x, *y, name.clone()),
-            };
-            let items = menu.rows();
-            let width = CONTEXT_MENU_WIDTH;
-            let height = 56.0 + OVERLAY_ROW_HEIGHT * items.len() as f32;
-            let x = anchor_x
-                .min(f32::from(bounds.size.width) - width - 8.0)
-                .max(8.0);
-            let y = anchor_y
-                .min(f32::from(bounds.size.height) - height - 8.0)
-                .max(8.0);
-
-            let mut panel = div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(width))
-                .flex()
-                .flex_col()
-                .p(px(6.0))
-                .bg(t.win)
-                .text_color(t.text)
-                .font_family(REPOGLANCE_FONT_SANS)
-                .text_size(px(13.0))
-                .border_1()
-                .border_color(t.line)
-                .rounded(px(OVERLAY_PANEL_RADIUS))
-                .shadow(vec![overlay_shadow(&theme)])
-                .child(
-                    div()
-                        .px(px(10.0))
-                        .pt(px(4.0))
-                        .pb(px(6.0))
-                        .text_size(px(11.5))
-                        .font_weight(W_SEMIBOLD)
-                        .text_color(t.muted)
-                        .truncate()
-                        .child(title),
-                )
-                .child(div().h(px(1.0)).mx(px(2.0)).my(px(4.0)).bg(t.line));
-
-            for (label, action, destructive) in items {
-                let row = div()
-                    .id(gpui::SharedString::from(format!("ctx-{label}")))
+            if let ContextMenu::Branches {
+                repo_id,
+                branches,
+                x: anchor_x,
+                y: anchor_y,
+            } = &menu
+            {
+                let width = 300.0;
+                let max_height = (f32::from(bounds.size.height) - 16.0).min(420.0);
+                let height = (90.0 + 34.0 * branches.len() as f32).min(max_height);
+                let x = (*anchor_x)
+                    .min(f32::from(bounds.size.width) - width - 8.0)
+                    .max(8.0);
+                let y = (*anchor_y)
+                    .min(f32::from(bounds.size.height) - height - 8.0)
+                    .max(8.0);
+                let panel = div()
+                    .id("card-branch-menu-scroll")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .max_h(px(max_height))
                     .flex()
-                    .items_center()
-                    .w_full()
-                    .min_h(px(OVERLAY_ROW_HEIGHT))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(OVERLAY_ROW_RADIUS))
-                    .cursor_pointer()
+                    .flex_col()
+                    .p(px(8.0))
+                    .overflow_y_scroll()
+                    .bg(t.tile)
+                    .text_color(t.text)
+                    .font_family(REPOGLANCE_FONT_SANS)
                     .text_size(px(13.0))
-                    .text_color(if destructive { t.diverged.fg } else { t.text })
-                    .child(label)
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.run_context_action(&action, cx);
-                    }));
-                let row = if destructive {
-                    row.hover(move |s| s.bg(t.diverged.bg))
-                } else {
-                    row.hover(move |s| s.bg(t.hover))
+                    .border_1()
+                    .border_color(t.line)
+                    .rounded(px(OVERLAY_PANEL_RADIUS))
+                    .shadow(vec![overlay_shadow(&theme)])
+                    .child(crate::views::repo_drawer::render_branch_list(
+                        t,
+                        branches,
+                        repo_id,
+                        "card-branch-menu",
+                        true,
+                        cx,
+                    ));
+                let animated = panel.with_animation(
+                    "card-branch-menu-anim",
+                    Animation::new(Duration::from_millis(OVERLAY_ANIM_MS))
+                        .with_easing(ease_out_quint()),
+                    move |panel, delta| {
+                        let delta = anim_delta(delta);
+                        panel.opacity(delta).top(px(y + (1.0 - delta) * 4.0))
+                    },
+                );
+                root = root
+                    .child(
+                        div()
+                            .id("context-menu-dismiss")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .size_full()
+                            .bg(rgba(0x00000000))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.close_file_menu(cx);
+                            })),
+                    )
+                    .child(deferred(animated));
+            } else {
+                let (anchor_x, anchor_y, title) = match &menu {
+                    ContextMenu::File { path, x, y, .. } => {
+                        let name = path
+                            .rsplit_once('/')
+                            .map_or(path.as_str(), |(_, name)| name)
+                            .to_string();
+                        (*x, *y, name)
+                    }
+                    ContextMenu::Repo { name, x, y, .. } => (*x, *y, name.clone()),
+                    ContextMenu::Branch { name, x, y, .. } => (*x, *y, name.clone()),
+                    ContextMenu::Branches { x, y, .. } => (*x, *y, "Switch branch".to_string()),
+                    ContextMenu::Commit {
+                        short,
+                        subject,
+                        x,
+                        y,
+                        ..
+                    } => (*x, *y, format!("{short}  {subject}")),
+                    ContextMenu::Tag { name, x, y, .. } => (*x, *y, name.clone()),
                 };
-                panel = panel.child(row);
-            }
+                let items = menu.rows();
+                let width = CONTEXT_MENU_WIDTH;
+                let height = 56.0 + OVERLAY_ROW_HEIGHT * items.len() as f32;
+                let x = anchor_x
+                    .min(f32::from(bounds.size.width) - width - 8.0)
+                    .max(8.0);
+                let y = anchor_y
+                    .min(f32::from(bounds.size.height) - height - 8.0)
+                    .max(8.0);
 
-            root = root
-                .child(
-                    div()
-                        .id("context-menu-dismiss")
-                        .absolute()
-                        .top(px(0.0))
-                        .left(px(0.0))
-                        .size_full()
-                        .bg(rgba(0x00000000))
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.close_file_menu(cx);
-                        })),
-                )
-                .child(deferred(panel));
+                let mut panel = div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .flex()
+                    .flex_col()
+                    .p(px(6.0))
+                    .bg(t.win)
+                    .text_color(t.text)
+                    .font_family(REPOGLANCE_FONT_SANS)
+                    .text_size(px(13.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .rounded(px(OVERLAY_PANEL_RADIUS))
+                    .shadow(vec![overlay_shadow(&theme)])
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(4.0))
+                            .pb(px(6.0))
+                            .text_size(px(11.5))
+                            .font_weight(W_SEMIBOLD)
+                            .text_color(t.muted)
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(div().h(px(1.0)).mx(px(2.0)).my(px(4.0)).bg(t.line));
+
+                for (label, action, destructive) in items {
+                    let label: gpui::SharedString = match &action {
+                        ContextAction::SwitchToBranch { branch, .. } => {
+                            gpui::SharedString::from(branch.clone())
+                        }
+                        _ => gpui::SharedString::from(label),
+                    };
+                    let row = div()
+                        .id(gpui::SharedString::from(format!("ctx-{label}")))
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .min_h(px(OVERLAY_ROW_HEIGHT))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(OVERLAY_ROW_RADIUS))
+                        .cursor_pointer()
+                        .text_size(px(13.0))
+                        .text_color(if destructive { t.diverged.fg } else { t.text })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.run_context_action(&action, cx);
+                        }));
+                    let row = if destructive {
+                        row.hover(move |s| s.bg(t.diverged.bg))
+                    } else {
+                        row.hover(move |s| s.bg(t.hover))
+                    };
+                    panel = panel.child(row);
+                }
+
+                let animated = panel.with_animation(
+                    "context-menu-anim",
+                    Animation::new(Duration::from_millis(OVERLAY_ANIM_MS))
+                        .with_easing(ease_out_quint()),
+                    move |panel, delta| {
+                        let delta = anim_delta(delta);
+                        panel.opacity(delta).top(px(y + (1.0 - delta) * 4.0))
+                    },
+                );
+                root = root
+                    .child(
+                        div()
+                            .id("context-menu-dismiss")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .size_full()
+                            .bg(rgba(0x00000000))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.close_file_menu(cx);
+                            })),
+                    )
+                    .child(deferred(animated));
+            }
         }
         if self.stash_modal.is_some() {
             let modal = self.render_stash_modal(window, cx);
@@ -14797,6 +14994,13 @@ pub enum ContextMenu {
         x: f32,
         y: f32,
     },
+    /// Picker listing the local branches a card can switch to.
+    Branches {
+        repo_id: String,
+        branches: Vec<crate::model::BranchInfo>,
+        x: f32,
+        y: f32,
+    },
     /// Actions for one commit.
     Commit {
         repo_id: String,
@@ -14942,6 +15146,16 @@ impl ContextMenu {
                 }
                 actions
             }
+            Self::Branches {
+                repo_id, branches, ..
+            } => branches
+                .iter()
+                .filter(|branch| !branch.is_current)
+                .map(|branch| ContextAction::SwitchToBranch {
+                    repo_id: repo_id.clone(),
+                    branch: branch.name.clone(),
+                })
+                .collect(),
             Self::Branch {
                 repo_id,
                 name,
@@ -15164,6 +15378,10 @@ pub enum ContextAction {
         repo_id: String,
         branch: String,
     },
+    SwitchToBranch {
+        repo_id: String,
+        branch: String,
+    },
     MergeBranch {
         repo_id: String,
         branch: String,
@@ -15270,6 +15488,7 @@ impl ContextAction {
             Self::OpenInEditor { .. } => "Open in editor",
             Self::CloseDetailsPanel { .. } => "Close details panel",
             Self::CheckoutBranch { .. } => "Checkout branch",
+            Self::SwitchToBranch { .. } => "Switch branch",
             Self::MergeBranch { .. } => "Merge into current branch",
             Self::RebaseCurrentOnto { .. } => "Rebase current onto this",
             Self::SquashMergeBranch { .. } => "Squash merge into current",
@@ -15330,6 +15549,7 @@ impl ContextAction {
             | Self::OpenInEditor { repo_id }
             | Self::CloseDetailsPanel { repo_id }
             | Self::CheckoutBranch { repo_id, .. }
+            | Self::SwitchToBranch { repo_id, .. }
             | Self::MergeBranch { repo_id, .. }
             | Self::RebaseCurrentOnto { repo_id, .. }
             | Self::SquashMergeBranch { repo_id, .. }
@@ -16047,6 +16267,7 @@ mod tests {
             has_remote: true,
             stash_count: 0,
             current_branch: "main".to_string(),
+            branch_count: 0,
             author: None,
             sync_state: RepoSyncState::Modified,
             operation: None,

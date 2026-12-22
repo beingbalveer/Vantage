@@ -114,6 +114,24 @@ pub fn repo_details(
 
 // ---------------- Branches ----------------
 
+/// Number of local branches, for the overview tile's branch chip.
+pub fn branch_count(rt: &tokio::runtime::Runtime, runner: &GitRunner, path: &Path) -> usize {
+    rt.block_on(refs::list_branches(runner, path))
+        .map(|branches| branches.len())
+        .unwrap_or(0)
+}
+
+/// Local branches with their UI metadata, without the rest of the details.
+pub fn branch_list(
+    rt: &tokio::runtime::Runtime,
+    runner: &GitRunner,
+    path: &Path,
+    current: &str,
+) -> Result<Vec<BranchInfo>, String> {
+    let default_branch = rt.block_on(vantage_core::repos::default_branch(runner, path));
+    branches(rt, runner, path, current, &default_branch)
+}
+
 /// Every local branch, current first and then newest tip first.
 pub fn branches(
     rt: &tokio::runtime::Runtime,
