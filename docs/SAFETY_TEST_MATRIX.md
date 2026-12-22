@@ -1,5 +1,10 @@
 # Safety test matrix — P0 and P1
 
+> **Historical document.** This snapshot was taken on 2026-11-16. The
+> `fix/p0-*` / `fix/p1-*` branches it references were merged into `main` and no
+> longer exist, so "Branch only" statuses below cannot be checked out; they are
+> kept as the original record.
+
 Verification companion to [`REVIEW_TODO_2026-11-16.md`](REVIEW_TODO_2026-11-16.md).
 It records, for every P0 and P1 ticket, the branch and commit that implement it, the regression
 tests that cover its invariant, and whether those tests are present in that branch, current

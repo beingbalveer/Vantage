@@ -12,6 +12,7 @@ actions!(
     vantage_menu,
     [
         About,
+        CheckForUpdates,
         Settings,
         AddRepository,
         ScanFolder,
@@ -20,6 +21,7 @@ actions!(
         RefreshStatus,
         FetchOrigin,
         PullBranch,
+        PullWithRebase,
         PushBranch,
         CommitStaged,
         ToggleSidebar,
@@ -41,6 +43,7 @@ actions!(
         SelectNextRepo,
         OpenRepo,
         FocusRepoSearch,
+        FocusDiffSearch,
         DismissModal,
     ]
 );
@@ -57,6 +60,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
         KeyBinding::new("cmd-r", RefreshStatus, None),
         KeyBinding::new("cmd-shift-f", FetchOrigin, None),
         KeyBinding::new("cmd-shift-p", PullBranch, None),
+        KeyBinding::new("cmd-alt-p", PullWithRebase, None),
         KeyBinding::new("cmd-p", PushBranch, None),
         KeyBinding::new("cmd-enter", CommitStaged, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
@@ -71,6 +75,8 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
         KeyBinding::new("enter", OpenRepo, Some(REPO_LIST_BINDING_CONTEXT)),
         // ⌘K puts the caret in the inventory search without changing its text.
         KeyBinding::new("cmd-k", FocusRepoSearch, None),
+        // ⌘F finds inside the open diff, when one is on screen.
+        KeyBinding::new("cmd-f", FocusDiffSearch, None),
         // Dialogs own Escape while they are open. The card carries the context,
         // so this matches no matter which control inside has focus. Tab is
         // handled by the focused control, where a Window is available.
@@ -90,6 +96,12 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
             }
             #[cfg(not(target_os = "macos"))]
             app.update(cx, |app, cx| app.show_about(cx));
+        }
+    });
+    cx.on_action({
+        let app = app.clone();
+        move |_: &CheckForUpdates, cx: &mut App| {
+            app.update(cx, |app, cx| app.check_for_updates(cx));
         }
     });
     cx.on_action({
@@ -138,6 +150,12 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
         let app = app.clone();
         move |_: &PullBranch, cx: &mut App| {
             app.update(cx, |app, cx| app.pull_selected(cx));
+        }
+    });
+    cx.on_action({
+        let app = app.clone();
+        move |_: &PullWithRebase, cx: &mut App| {
+            app.update(cx, |app, cx| app.pull_selected_with_rebase(cx));
         }
     });
     cx.on_action({
@@ -209,6 +227,12 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
     });
     cx.on_action({
         let app = app.clone();
+        move |_: &FocusDiffSearch, cx: &mut App| {
+            app.update(cx, |app, cx| app.focus_diff_search(cx));
+        }
+    });
+    cx.on_action({
+        let app = app.clone();
         move |_: &DismissModal, cx: &mut App| {
             app.update(cx, |app, cx| app.dismiss_modal(cx));
         }
@@ -243,6 +267,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
             name: "Vantage".into(),
             items: vec![
                 MenuItem::action("About Vantage", About),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::action("Settings…", Settings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -253,6 +278,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::separator(),
                 MenuItem::action("Quit Vantage", Quit),
             ],
+            disabled: false,
         },
         Menu {
             name: "File".into(),
@@ -264,6 +290,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::separator(),
                 MenuItem::action("Refresh Status", RefreshStatus),
                 MenuItem::action("Pull", PullBranch),
+                MenuItem::action("Pull with Rebase", PullWithRebase),
                 MenuItem::action("Push", PushBranch),
                 MenuItem::action("Fetch Origin", FetchOrigin),
                 MenuItem::separator(),
@@ -271,6 +298,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
             ],
+            disabled: false,
         },
         Menu {
             name: "View".into(),
@@ -283,6 +311,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::action("Toggle Light/Dark Mode", ToggleTheme),
                 MenuItem::action("Toggle Full Screen", ToggleFullscreen),
             ],
+            disabled: false,
         },
         Menu {
             name: "Window".into(),
@@ -292,10 +321,12 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::separator(),
                 MenuItem::action("Bring All to Front", BringAllToFront),
             ],
+            disabled: false,
         },
         Menu {
             name: "Help".into(),
             items: vec![MenuItem::action("Vantage on GitHub", OpenRepository)],
+            disabled: false,
         },
     ]);
 }

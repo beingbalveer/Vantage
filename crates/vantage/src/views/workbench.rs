@@ -10,20 +10,23 @@
 //! surfaces always agree about staging, previews and details.
 
 use gpui::{
-    div, point, prelude::*, px, AnyElement, BoxShadow, ClipboardItem, Context, Div, IntoElement,
-    MouseButton, Rgba, SharedString, Stateful, Styled, Window,
+    div, point, prelude::*, px, AnyElement, BoxShadow, ClipboardItem, Context, Div, FontWeight,
+    IntoElement, MouseButton, Rgba, SharedString, Stateful, Styled, StyledText, TextRun, Window,
 };
 
-use crate::app::{DetailsState, FieldId, InspectorTab, RepoOp, VantageApp};
+use crate::app::{DetailsState, FieldId, InspectorTab, RepoOp, TagPromptKind, VantageApp};
 use crate::model::{
-    file_status_code, BranchInfo, ChangedFile, CommitEntry, FileChangeStatus, NavSection,
-    PreviewKind, PreviewLine, Repository,
+    file_status_code, BranchInfo, ChangedFile, CommitEntry, DiffContext, DiffView,
+    FileChangeStatus, NavSection, PreviewKind, PreviewLine, Repository,
 };
 use crate::theme::{
     alpha, scaled_px, RepoglanceTokens, StatusPair, TextArea, Theme, REPOGLANCE_FONT_MONO,
     REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{icon, label_tooltip, spinner, FieldVariant, IconSize, Txt};
+use crate::views::diff_search::{file_matches_filter, DiffMatch, Highlight};
+use crate::views::diff_syntax::{highlighted_runs, Language, TokenKind};
+use crate::views::diff_view::{expand_tabs, split_rows, SplitRow};
 use crate::views::inspector::is_image_path;
 
 // ---- design tokens -------------------------------------------------------
@@ -95,7 +98,7 @@ impl VantageApp {
         } else {
             px(16.0)
         };
-
+        let operation_banner = self.render_operation_banner(&repo, cx);
         div()
             .debug_selector(|| "workbench".to_string())
             .flex()
@@ -106,6 +109,12 @@ impl VantageApp {
             .overflow_hidden()
             .bg(t.win)
             .child(self.render_workbench_toolbar(&repo, tab, compact, toolbar_left_pad, cx))
+            .when_some(self.render_detached_banner(&repo, cx), |this, banner| {
+                this.child(banner)
+            })
+            .when_some(operation_banner, |shell, banner| {
+                shell.child(div().px(px(12.0)).pt(px(10.0)).child(banner))
+            })
             .child(
                 div()
                     .flex()
@@ -118,7 +127,7 @@ impl VantageApp {
                             .render_changes_workbench(&repo, window, cx)
                             .into_any_element(),
                         WorkbenchTab::Commits => self.render_commits_panel(&repo, cx),
-                        WorkbenchTab::Branches => self.render_branches_panel(&repo, cx),
+                        WorkbenchTab::Branches => self.render_branches_panel(&repo, window, cx),
                         WorkbenchTab::PullRequests => self.render_pull_requests_panel(),
                     }),
             )
@@ -548,7 +557,24 @@ impl VantageApp {
             });
         }
 
-        let seg = div()
+        let pull_rebase = can_pull.then(|| {
+            div()
+                .id("workbench-pull-rebase")
+                .debug_selector(|| "workbench-pull-rebase".to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(SEGMENT_RADIUS))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .tooltip(label_tooltip(theme, "Pull with rebase (⌘⌥P)"))
+                .child(icon("git-merge", IconSize::Xs, t.text_secondary))
+                .on_click(cx.listener(|this, _e, _w, cx| this.pull_selected_with_rebase(cx)))
+        });
+
+        let mut seg = div()
             .flex()
             .items_center()
             .h(px(TOOLBAR_CONTROL_HEIGHT))
@@ -560,9 +586,11 @@ impl VantageApp {
             .bg(t.tile)
             .child(fetch)
             .child(segment_separator(t))
-            .child(pull)
-            .child(segment_separator(t))
-            .child(push);
+            .child(pull);
+        if let Some(pull_rebase) = pull_rebase {
+            seg = seg.child(pull_rebase);
+        }
+        seg = seg.child(segment_separator(t)).child(push);
 
         let terminal_path = repo.local_path.clone();
         let terminal =
@@ -741,7 +769,7 @@ impl VantageApp {
             .min_h(px(0.0))
             .min_w(px(0.0))
             .child(self.render_file_column(repo, window, cx))
-            .child(self.render_diff_panel(repo, cx))
+            .child(self.render_diff_panel(repo, window, cx))
     }
 
     /// Left column: the staged/unstaged file index over the commit composer.
@@ -758,7 +786,67 @@ impl VantageApp {
         let viewport = f32::from(window.viewport_size().width);
         let column_width = (viewport * 0.4).clamp(260.0, CHANGES_COLUMN_WIDTH);
 
+        let filter = self.changes_filter.value.trim().to_string();
+        let filter_focused = self.field_focus(FieldId::ChangesFilter).is_focused(window);
+        let filter_field = composer_field_style(
+            self.text_field(
+                FieldId::ChangesFilter,
+                "Filter files",
+                FieldVariant::Search,
+                window,
+                cx,
+            ),
+            filter_focused,
+            t,
+        );
+        let filter_bar = div()
+            .debug_selector(|| "changes-filter-field".to_string())
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .pt(px(10.0))
+            .pb(px(2.0))
+            .child(filter_field)
+            .when(!filter.is_empty(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "changes-filter-clear".to_string())
+                        .id("changes-filter-clear")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .flex_shrink_0()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.surface_subtle))
+                        .tooltip(label_tooltip(self.theme, "Clear filter"))
+                        .child(icon("x", IconSize::Xs, t.text_secondary))
+                        .on_click(cx.listener(|this, _e, _w, cx| this.clear_changes_filter(cx))),
+                )
+            });
+
+        let matching = repo
+            .uncommitted_files
+            .iter()
+            .filter(|file| file_matches_filter(file, &filter))
+            .count();
+
         let mut list = div().flex().flex_col().w_full();
+        if !filter.is_empty() && matching == 0 {
+            list = list.child(
+                div()
+                    .debug_selector(|| "changes-filter-empty".to_string())
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .text_size(px(TEXT_12_5))
+                    .font_weight(W_MEDIUM)
+                    .text_color(t.text_placeholder)
+                    .child("No files match"),
+            );
+        }
         if total == 0 {
             list = list.child(
                 div()
@@ -821,6 +909,7 @@ impl VantageApp {
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.border_default)
+            .child(filter_bar)
             .child(
                 div()
                     .flex_1()
@@ -842,12 +931,19 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme.repoglance;
+        let filter = self.changes_filter.value.clone();
         let files: Vec<ChangedFile> = repo
             .uncommitted_files
             .iter()
             .filter(|file| file.staged == staged)
+            .filter(|file| file_matches_filter(file, &filter))
             .cloned()
             .collect();
+        if !filter.trim().is_empty() && files.is_empty() {
+            // A filtered-out group shows nothing at all; the column already
+            // says "No files match" when both groups are empty.
+            return div();
+        }
         let count = files.len();
         let all_staged = !repo.uncommitted_files.is_empty()
             && repo.uncommitted_files.iter().all(|file| file.staged);
@@ -957,6 +1053,8 @@ impl VantageApp {
 
         let repo_id = repo.id.clone();
         let file_path = file.path.clone();
+        let open_repo_id = repo.id.clone();
+        let open_path = file.path.clone();
         let preview_repo = repo.id.clone();
         let preview_file = file.clone();
         let select_path = file.path.clone();
@@ -988,9 +1086,18 @@ impl VantageApp {
                 cx.new(|_| crate::ui::TextTooltip::new(theme, tooltip_path.clone()))
                     .into()
             })
-            .on_click(cx.listener(move |this, _e, _w, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                // Double-click is the shortcut for "edit this file"; the first
+                // click already selected it, so keep single clicks as preview.
+                if event.click_count() == 2 {
+                    this.open_repo_file_in_editor(&open_repo_id, &open_path, false, cx);
+                    return;
+                }
                 if this.expanded_file.as_deref() != Some(select_path.as_str()) {
                     this.expanded_file = Some(select_path.clone());
+                    this.diff_search_current = 0;
+                    this.diff_scroll.set_offset(point(px(0.0), px(0.0)));
+                    this.line_selection = None;
                     this.request_file_preview(preview_repo.clone(), &preview_file, cx);
                 }
                 cx.notify();
@@ -1046,6 +1153,42 @@ impl VantageApp {
                             .fg(t.text_primary)
                             .child(name),
                     )
+                    .when(file.lfs, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(t.surface_subtle)
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    TEXT_11_5,
+                                    px(16.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child("LFS"),
+                        )
+                    })
+                    .when(file.submodule, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(t.surface_subtle)
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    TEXT_11_5,
+                                    px(16.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child("submodule"),
+                        )
+                    })
                     .when(!tail_dir.is_empty(), move |d| {
                         d.child(
                             div()
@@ -1112,8 +1255,10 @@ impl VantageApp {
         let committing = matches!(running, Some(RepoOp::Commit) | Some(RepoOp::Amend));
         let message_ready = !self.composer().message.value.trim().is_empty();
         let amending = self.composer().amending;
-        let can_commit = !busy && message_ready && (amending || staged > 0);
+        let allow_empty = self.composer().allow_empty;
+        let can_commit = !busy && message_ready && (amending || staged > 0 || allow_empty);
         let dirty = !repo.uncommitted_files.is_empty();
+        let conflicts = repo.conflict_count();
 
         let label = if committing {
             if amending {
@@ -1131,7 +1276,11 @@ impl VantageApp {
                 format!("Amend {staged} staged files")
             }
         } else if staged == 0 {
-            "Commit".to_string()
+            if allow_empty {
+                "Commit (empty)".to_string()
+            } else {
+                "Commit".to_string()
+            }
         } else if staged == 1 {
             "Commit 1 staged file".to_string()
         } else {
@@ -1143,6 +1292,7 @@ impl VantageApp {
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
+            inset: false,
         };
         let mut button = div()
             .id("workbench-commit")
@@ -1198,11 +1348,33 @@ impl VantageApp {
             .medium()
             .fg(t.text_muted)
             .cursor_pointer()
+            .when(crate::theme::link_underlines(), |d| d.underline())
             .hover(move |s| s.fg(t.diverged.fg).underline())
             .child("Cancel")
             .on_click(cx.listener(|this, _e, _w, cx| this.cancel_amend(cx)));
 
-        let hint: AnyElement = if !dirty && !amending {
+        let hint: AnyElement = if conflicts > 0 {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(icon("alert-triangle", IconSize::Xs, t.diverged.fg))
+                .child(
+                    div()
+                        .scaled_fam(
+                            REPOGLANCE_FONT_SANS,
+                            TEXT_11_5,
+                            px(18.0),
+                            TextArea::Interface,
+                        )
+                        .fg(t.diverged.fg)
+                        .child(format!(
+                            "Resolve {conflicts} conflict{} before committing",
+                            if conflicts == 1 { "" } else { "s" }
+                        )),
+                )
+                .into_any_element()
+        } else if !dirty && !amending {
             div()
                 .scaled_fam(
                     REPOGLANCE_FONT_SANS,
@@ -1300,6 +1472,7 @@ impl VantageApp {
             })
             .child(div().w_full().child(summary_field))
             .child(div().w_full().child(body_field))
+            .child(self.render_commit_extras(repo, window, cx))
             .child(
                 div()
                     .flex()
@@ -1313,7 +1486,12 @@ impl VantageApp {
 
     // ---- diff canvas -----------------------------------------------------
 
-    fn render_diff_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
+    fn render_diff_panel(
+        &mut self,
+        repo: &Repository,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let t = theme.repoglance;
         let selected = self.expanded_file.as_deref().and_then(|path| {
@@ -1417,6 +1595,16 @@ impl VantageApp {
             }),
         );
 
+        let selection_count = self
+            .line_selection_for(&repo.id, &file.path, staged)
+            .map(|selection| selection.count())
+            .unwrap_or(0);
+        let has_selectable = self
+            .expanded_preview_lines(&repo.id, &file)
+            .iter()
+            .any(crate::partial::is_selectable);
+        let line_tools = self.render_line_tools(&file, selection_count, has_selectable, cx);
+
         let toolbar = div()
             .flex()
             .items_center()
@@ -1443,7 +1631,7 @@ impl VantageApp {
                     .when(!directory.is_empty(), |d| {
                         d.child(
                             div()
-                                .flex_shrink()
+                                .flex_shrink_1()
                                 .min_w(px(0.0))
                                 .truncate()
                                 .fg(t.text_muted)
@@ -1494,6 +1682,7 @@ impl VantageApp {
                     ),
             )
             .child(div().flex_1())
+            .child(line_tools)
             .child(stage_chip)
             .child(file_menu);
 
@@ -1506,6 +1695,7 @@ impl VantageApp {
             .min_h(px(0.0))
             .bg(t.canvas)
             .child(toolbar)
+            .child(self.render_diff_controls(&file, window, cx))
             .child(
                 div()
                     .flex_1()
@@ -1513,6 +1703,7 @@ impl VantageApp {
                     .id("workbench-diff-scroll")
                     .overflow_y_scroll()
                     .overflow_x_scroll()
+                    .track_scroll(&self.diff_scroll)
                     .pt(px(16.0))
                     .px(px(20.0))
                     .pb(px(28.0))
@@ -1528,10 +1719,157 @@ impl VantageApp {
                             .border_color(t.border_default)
                             .bg(t.tile)
                             .overflow_x_scroll()
-                            .child(self.render_preview_body(repo, &file, &full_path)),
+                            .child(self.render_preview_body(repo, &file, &full_path, cx)),
                     ),
             )
             .into_any_element()
+    }
+
+    /// Slim second toolbar under the file toolbar: whitespace and context
+    /// toggles, then the in-diff search with its count and step buttons.
+    fn render_diff_controls(
+        &mut self,
+        file: &ChangedFile,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let options = self.diff_options();
+        let current_view = self.settings.diff_view;
+
+        let view_chips = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                diff_chip(
+                    t,
+                    "diff-view-unified",
+                    "Unified",
+                    current_view == DiffView::Unified,
+                )
+                .tooltip(label_tooltip(theme, "One-column unified diff"))
+                .on_click(
+                    cx.listener(|this, _e, _w, cx| this.set_diff_view(DiffView::Unified, cx)),
+                ),
+            )
+            .child(
+                diff_chip(
+                    t,
+                    "diff-view-split",
+                    "Split",
+                    current_view == DiffView::Split,
+                )
+                .tooltip(label_tooltip(theme, "Side-by-side split diff"))
+                .on_click(cx.listener(|this, _e, _w, cx| this.set_diff_view(DiffView::Split, cx))),
+            );
+
+        let whitespace = diff_chip(
+            t,
+            "diff-whitespace-toggle",
+            "Whitespace",
+            options.ignore_whitespace,
+        )
+        .tooltip(label_tooltip(theme, "Ignore whitespace-only changes (-w)"))
+        .on_click(cx.listener(|this, _e, _w, cx| this.toggle_diff_ignore_whitespace(cx)));
+
+        let mut context_chips = div().flex().items_center().gap(px(2.0));
+        for context in DiffContext::ALL {
+            let chip = diff_chip(
+                t,
+                context_debug_id(context),
+                context.label(),
+                options.context == context,
+            )
+            .tooltip(label_tooltip(theme, context_tooltip(context)))
+            .on_click(cx.listener(move |this, _e, _w, cx| this.set_diff_context(context, cx)));
+            context_chips = context_chips.child(chip);
+        }
+
+        let mut bar = div()
+            .debug_selector(|| "diff-controls".to_string())
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .h(px(40.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .bg(t.toolbar)
+            .border_b_1()
+            .border_color(t.border_default)
+            .child(view_chips)
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .bg(t.border_subtle),
+            )
+            .child(whitespace)
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .bg(t.border_subtle),
+            )
+            .child(context_chips);
+
+        // A binary file has no lines to find; its picture is the whole diff.
+        if !is_image_path(&file.path) {
+            let matches = self.diff_matches();
+            let current = self.diff_search_current;
+            let query = self.diff_search.value.clone();
+            let count = if query.trim().is_empty() {
+                String::new()
+            } else if matches.is_empty() {
+                "No matches".to_string()
+            } else {
+                let shown = if current < matches.len() { current } else { 0 };
+                format!("{}/{}", shown + 1, matches.len())
+            };
+
+            let search_focused = self.field_focus(FieldId::DiffSearch).is_focused(window);
+            let search = composer_field_style(
+                self.text_field(
+                    FieldId::DiffSearch,
+                    "Find in diff",
+                    FieldVariant::Search,
+                    window,
+                    cx,
+                ),
+                search_focused,
+                t,
+            )
+            .w(px(220.0))
+            .flex_shrink_0();
+            let prev = diff_step_button(&theme, "chevron-up", "diff-search-prev", "Previous match")
+                .on_click(cx.listener(|this, _e, _w, cx| this.step_diff_search(false, cx)));
+            let next = diff_step_button(&theme, "chevron-down", "diff-search-next", "Next match")
+                .on_click(cx.listener(|this, _e, _w, cx| this.step_diff_search(true, cx)));
+
+            bar = bar
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .debug_selector(|| "diff-search-field".to_string())
+                        .child(search),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "diff-search-count".to_string())
+                        .min_w(px(64.0))
+                        .text_size(px(TEXT_11))
+                        .font_weight(W_MEDIUM)
+                        .text_color(t.text_muted)
+                        .child(count),
+                )
+                .child(prev)
+                .child(next);
+        }
+
+        bar
     }
 
     /// The no-file-selected state: the design's clean card, or a quieter
@@ -1572,6 +1910,7 @@ impl VantageApp {
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
+            inset: false,
         };
 
         div()
@@ -1642,13 +1981,25 @@ impl VantageApp {
             .into_any_element()
     }
 
+    /// Matches of the current query in `lines`, plus the active one.
+    fn diff_search_marks(&self, lines: &[PreviewLine]) -> (Vec<DiffMatch>, Option<DiffMatch>) {
+        let matches = crate::views::diff_search::find_diff_matches_expanded(
+            lines,
+            &self.diff_search.value,
+            self.settings.diff_tab_width,
+        );
+        let active = matches.get(self.diff_search_current).copied();
+        (matches, active)
+    }
+
     /// The patch body, from the on-demand preview when it has landed and from
     /// the scan's own preview otherwise. Image files get the picture itself.
     fn render_preview_body(
-        &self,
+        &mut self,
         repo: &Repository,
         file: &ChangedFile,
         full_path: &std::path::Path,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
         let t = theme.repoglance;
@@ -1688,14 +2039,46 @@ impl VantageApp {
                 .into_any_element();
         }
 
-        if let Some(preview) = self.file_preview(&repo.id, file) {
+        // Clone the preview (or the fallback lines) so the immutable borrow of
+        // the cache ends before rendering needs `cx`.
+        let preview = self.file_preview(&repo.id, file).cloned();
+        if let Some(preview) = preview {
             if preview.error.is_some() {
                 return preview_notice(&theme, "Preview unavailable.");
             }
             if preview.lines.is_empty() {
-                return preview_notice(&theme, "No textual changes.");
+                return preview_notice(
+                    &theme,
+                    if self.settings.diff_ignore_whitespace {
+                        "No changes after ignoring whitespace."
+                    } else {
+                        "No textual changes."
+                    },
+                );
             }
-            let mut body = diff_lines(&theme, &preview.lines);
+            let mut body = div().flex().flex_col().w_full();
+            if crate::views::inspector::preview_is_submodule_pointer(&preview.lines) {
+                body = body.child(preview_notice(
+                    &theme,
+                    "Submodule pointer change — Git records only the submodule's commit here; \
+                     its files live in the submodule.",
+                ));
+            } else if file.lfs || crate::views::inspector::preview_is_lfs_pointer(&preview.lines) {
+                body = body.child(preview_notice(
+                    &theme,
+                    "Git LFS pointer file — the file's content is stored by Git LFS.",
+                ));
+            }
+            let (matches, active) = self.diff_search_marks(&preview.lines);
+            let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
+            body = body.child(self.render_diff_lines(
+                &preview.lines,
+                &matches,
+                active,
+                selection,
+                &file.path,
+                cx,
+            ));
             if preview.truncated {
                 body = body.child(preview_truncated_notice(&theme));
             }
@@ -1737,17 +2120,618 @@ impl VantageApp {
             );
         }
 
-        let mut body = diff_lines(&theme, &file.diff_preview);
+        let (matches, active) = self.diff_search_marks(&file.diff_preview);
+        let selection = self.line_selection_for(&repo.id, &file.path, file.staged);
+        let mut body = self.render_diff_lines(
+            &file.diff_preview,
+            &matches,
+            active,
+            selection,
+            &file.path,
+            cx,
+        );
         if file.preview_truncated {
             body = body.child(preview_truncated_notice(&theme));
         }
         body.into_any_element()
     }
 
+    /// The diff toolbar's line tools: how many lines are selected and what can
+    /// be done with them, or a hint that changed lines are clickable.
+    fn render_line_tools(
+        &self,
+        file: &ChangedFile,
+        selection_count: usize,
+        has_selectable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let mut tools = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+
+        if selection_count == 0 {
+            if has_selectable {
+                tools = tools.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(SEGMENT_RADIUS))
+                        .scaled_fam(
+                            REPOGLANCE_FONT_SANS,
+                            TEXT_11_5,
+                            px(16.0),
+                            TextArea::Interface,
+                        )
+                        .fg(t.text_placeholder)
+                        .child(icon("file-diff", IconSize::Xs, t.text_placeholder))
+                        .child("Click lines to select"),
+                );
+            }
+            return tools.into_any_element();
+        }
+
+        let count_label = format!(
+            "{selection_count} line{}",
+            if selection_count == 1 { "" } else { "s" }
+        );
+        tools = tools.child(
+            div()
+                .debug_selector(|| "workbench-lines-count".to_string())
+                .flex()
+                .items_center()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(SEGMENT_RADIUS))
+                .bg(t.surface_subtle)
+                .scaled_fam(
+                    REPOGLANCE_FONT_MONO,
+                    TEXT_11_5,
+                    px(16.0),
+                    TextArea::Interface,
+                )
+                .medium()
+                .fg(t.text_secondary)
+                .child(count_label),
+        );
+
+        let (apply_icon, apply_label, apply_color) = if file.staged {
+            ("rotate-ccw", "Unstage", t.text_accent)
+        } else {
+            ("plus", "Stage", t.diff_add_fg)
+        };
+        tools = tools.child(
+            div()
+                .id("workbench-lines-apply")
+                .debug_selector(|| "workbench-lines-apply".to_string())
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(SEGMENT_RADIUS))
+                .border_1()
+                .border_color(t.border_default)
+                .bg(t.tile)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .scaled_fam(
+                    REPOGLANCE_FONT_SANS,
+                    TEXT_11_5,
+                    px(16.0),
+                    TextArea::Interface,
+                )
+                .medium()
+                .fg(apply_color)
+                .tooltip(label_tooltip(
+                    theme,
+                    if file.staged {
+                        "Unstage the selected lines"
+                    } else {
+                        "Stage the selected lines"
+                    },
+                ))
+                .on_click(cx.listener(|this, _e, _w, cx| this.apply_selected_lines(cx)))
+                .child(icon(apply_icon, IconSize::Xs, apply_color))
+                .child(apply_label),
+        );
+
+        if !file.staged {
+            tools = tools.child(
+                div()
+                    .id("workbench-lines-discard")
+                    .debug_selector(|| "workbench-lines-discard".to_string())
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(SEGMENT_RADIUS))
+                    .border_1()
+                    .border_color(t.border_default)
+                    .bg(t.tile)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.diverged.bg))
+                    .scaled_fam(
+                        REPOGLANCE_FONT_SANS,
+                        TEXT_11_5,
+                        px(16.0),
+                        TextArea::Interface,
+                    )
+                    .medium()
+                    .fg(t.diverged.fg)
+                    .tooltip(label_tooltip(theme, "Discard the selected lines"))
+                    .on_click(cx.listener(|this, _e, _w, cx| this.ask_discard_selected_lines(cx)))
+                    .child(icon("circle-x", IconSize::Xs, t.diverged.fg))
+                    .child("Discard"),
+            );
+        }
+
+        tools = tools.child(
+            div()
+                .id("workbench-lines-clear")
+                .debug_selector(|| "workbench-lines-clear".to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(24.0))
+                .h(px(28.0))
+                .rounded(px(SEGMENT_RADIUS))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .tooltip(label_tooltip(theme, "Clear the selection"))
+                .on_click(cx.listener(|this, _e, _w, cx| this.clear_line_selection(cx)))
+                .child(icon("x", IconSize::Xs, t.text_muted)),
+        );
+
+        tools.into_any_element()
+    }
+
+    /// The diff body: unified rows or side-by-side split pairs, with search
+    /// hits, syntax colours, tab expansion and partial-line selection.
+    fn render_diff_lines(
+        &self,
+        lines: &[PreviewLine],
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let view = self.settings.diff_view;
+        let tab_width = self.settings.diff_tab_width;
+        let language = Language::from_path(path);
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w(px(0.0))
+            .fg(t.text_primary)
+            .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(22.0), TextArea::Code)
+            .debug_selector(move || {
+                match view {
+                    DiffView::Unified => "diff-body-unified",
+                    DiffView::Split => "diff-body-split",
+                }
+                .to_string()
+            });
+        match view {
+            DiffView::Unified => {
+                for (index, line) in lines.iter().enumerate() {
+                    let line_matches: Vec<DiffMatch> = matches
+                        .iter()
+                        .filter(|found| found.line == index)
+                        .copied()
+                        .collect();
+                    body = body.child(self.render_diff_line(
+                        index,
+                        line,
+                        &line_matches,
+                        active,
+                        selection,
+                        language,
+                        tab_width,
+                        cx,
+                    ));
+                }
+            }
+            DiffView::Split => {
+                for row in split_rows(lines) {
+                    body = match row {
+                        SplitRow::Hunk(index) => {
+                            body.child(self.render_diff_hunk_row(index, &lines[index].text, cx))
+                        }
+                        SplitRow::Context(index) => body.child(self.render_split_context_row(
+                            &lines[index],
+                            index,
+                            matches,
+                            active,
+                            selection,
+                            language,
+                            tab_width,
+                            cx,
+                        )),
+                        SplitRow::Change { left, right } => {
+                            body.child(self.render_split_change_row(
+                                lines, left, right, matches, active, selection, language,
+                                tab_width, cx,
+                            ))
+                        }
+                    };
+                }
+            }
+        }
+        body
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_diff_line(
+        &self,
+        index: usize,
+        line: &PreviewLine,
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        language: Language,
+        tab_width: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+
+        if line.kind == PreviewKind::Hunk {
+            return self.render_diff_hunk_row(index, &line.text, cx);
+        }
+
+        let (background, foreground, sign) = match line.kind {
+            PreviewKind::Added => (Some(t.diff_add_bg), t.diff_add_fg, "+"),
+            PreviewKind::Removed => (Some(t.diff_del_bg), t.diff_del_fg, "−"),
+            _ => (None, t.text_secondary, ""),
+        };
+        let tint = background.map(|_| alpha(foreground, 0.10));
+        let row_height = f32::from(scaled_px(22.0, TextArea::Code));
+        let selectable = crate::partial::is_selectable(line);
+        let selected = selectable && selection.is_some_and(|selection| selection.contains(index));
+
+        let mut row = div()
+            .id(SharedString::from(format!("workbench-diff-line-{index}")))
+            .debug_selector(move || format!("workbench-diff-line-{index}"))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row_height))
+            .whitespace_nowrap()
+            .when_some(background, |d, background| d.bg(background))
+            .when(selected, move |d| {
+                d.bg(alpha(t.accent_primary, 0.24))
+                    .border_l_2()
+                    .border_color(t.accent_primary)
+            })
+            .when(selectable && !selected, move |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(alpha(t.accent_primary, 0.10)))
+            });
+        if selectable {
+            row = row.on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                this.click_diff_line(index, event.modifiers(), cx)
+            }));
+        }
+        row.child(diff_gutter(&theme, line.old_line, row_height, tint))
+            .child(diff_gutter(&theme, line.new_line, row_height, tint))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(SIGN_WIDTH))
+                    .h(px(row_height))
+                    .flex_shrink_0()
+                    .font_weight(W_SEMIBOLD)
+                    .fg(foreground)
+                    .child(sign),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .pr(px(28.0))
+                    .fg(t.text_primary)
+                    .child(highlighted_text(
+                        &theme, &line.text, matches, active, language, tab_width,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_diff_hunk_row(&self, index: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let (head, context) = split_hunk(text);
+        div()
+            .id(SharedString::from(format!("workbench-diff-hunk-{index}")))
+            .debug_selector(move || format!("workbench-diff-hunk-{index}"))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .w_full()
+            .h(px(32.0))
+            .px(px(14.0))
+            .bg(alpha(t.accent_primary, 0.10))
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |s| s.bg(alpha(t.accent_primary, 0.18)))
+            .tooltip(label_tooltip(theme, "Select this hunk's changed lines"))
+            .on_click(cx.listener(move |this, _e, _w, cx| this.click_diff_hunk(index, cx)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
+                    .medium()
+                    .fg(t.accent_primary)
+                    .child(head),
+            )
+            .when_some(context, |d, context| {
+                d.child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
+                        .fg(t.text_secondary)
+                        .child(context),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_context_row(
+        &self,
+        line: &PreviewLine,
+        index: usize,
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        language: Language,
+        tab_width: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let row_height = f32::from(scaled_px(22.0, TextArea::Code));
+        let line_matches: Vec<DiffMatch> = matches
+            .iter()
+            .filter(|found| found.line == index)
+            .copied()
+            .collect();
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row_height))
+            .whitespace_nowrap()
+            .child(self.render_split_cell(
+                Some((line, index)),
+                true,
+                &line_matches,
+                active,
+                selection,
+                language,
+                tab_width,
+                row_height,
+                cx,
+            ))
+            .child(split_divider(t, row_height))
+            .child(self.render_split_cell(
+                Some((line, index)),
+                false,
+                &line_matches,
+                active,
+                selection,
+                language,
+                tab_width,
+                row_height,
+                cx,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_change_row(
+        &self,
+        lines: &[PreviewLine],
+        left: Option<usize>,
+        right: Option<usize>,
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        language: Language,
+        tab_width: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let row_height = f32::from(scaled_px(22.0, TextArea::Code));
+        let left_line = left.map(|index| (&lines[index], index));
+        let right_line = right.map(|index| (&lines[index], index));
+        let left_matches: Vec<DiffMatch> = left
+            .map(|index| {
+                matches
+                    .iter()
+                    .filter(|found| found.line == index)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let right_matches: Vec<DiffMatch> = right
+            .map(|index| {
+                matches
+                    .iter()
+                    .filter(|found| found.line == index)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row_height))
+            .whitespace_nowrap()
+            .child(self.render_split_cell(
+                left_line,
+                true,
+                &left_matches,
+                active,
+                selection,
+                language,
+                tab_width,
+                row_height,
+                cx,
+            ))
+            .child(split_divider(t, row_height))
+            .child(self.render_split_cell(
+                right_line,
+                false,
+                &right_matches,
+                active,
+                selection,
+                language,
+                tab_width,
+                row_height,
+                cx,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_cell(
+        &self,
+        line: Option<(&PreviewLine, usize)>,
+        left: bool,
+        matches: &[DiffMatch],
+        active: Option<DiffMatch>,
+        selection: Option<&crate::partial::LineSelection>,
+        language: Language,
+        tab_width: u32,
+        row_height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let t = theme.repoglance;
+        let (background, foreground, sign, tint) = match line {
+            Some((line, _)) => match line.kind {
+                PreviewKind::Added => (
+                    Some(t.diff_add_bg),
+                    t.diff_add_fg,
+                    "+",
+                    Some(alpha(t.diff_add_fg, 0.10)),
+                ),
+                PreviewKind::Removed => (
+                    Some(t.diff_del_bg),
+                    t.diff_del_fg,
+                    "−",
+                    Some(alpha(t.diff_del_fg, 0.10)),
+                ),
+                _ => (None, t.text_secondary, "", None),
+            },
+            None => (Some(t.surface_subtle), t.text_secondary, "", None),
+        };
+        let gutter = match line {
+            Some((line, _)) if left => line.old_line,
+            Some((line, _)) => line.new_line,
+            None => None,
+        };
+        let content: AnyElement = match line {
+            Some((line, _)) => {
+                highlighted_text(&theme, &line.text, matches, active, language, tab_width)
+            }
+            None => div().into_any_element(),
+        };
+        let selectable = line.is_some_and(|(line, _)| crate::partial::is_selectable(line));
+        let line_index = line.map(|(_, index)| index);
+        let selected = selectable
+            && line_index
+                .is_some_and(|index| selection.is_some_and(|selection| selection.contains(index)));
+
+        let mut cell = div()
+            .id(SharedString::from(format!(
+                "workbench-diff-split-{}-{line_index:?}",
+                if left { "left" } else { "right" }
+            )))
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(row_height))
+            .whitespace_nowrap()
+            .when_some(background, |d, background| d.bg(background))
+            .when(selected, move |d| {
+                d.bg(alpha(t.accent_primary, 0.24))
+                    .border_l_2()
+                    .border_color(t.accent_primary)
+            })
+            .when(selectable && !selected, move |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(alpha(t.accent_primary, 0.10)))
+            });
+        if selectable {
+            if let Some(index) = line_index {
+                cell = cell.on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                    this.click_diff_line(index, event.modifiers(), cx)
+                }));
+            }
+        }
+        cell.child(diff_gutter(&theme, gutter, row_height, tint))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(SIGN_WIDTH))
+                    .h(px(row_height))
+                    .flex_shrink_0()
+                    .font_weight(W_SEMIBOLD)
+                    .fg(foreground)
+                    .child(sign),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .pr(px(12.0))
+                    .fg(t.text_primary)
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
     // ---- Commits / Branches / Pull Requests ------------------------------
 
     fn render_commits_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.repoglance;
+        if let Some(view) = self
+            .commit_view
+            .as_ref()
+            .filter(|view| view.repo_id == repo.id)
+            .cloned()
+        {
+            return div()
+                .debug_selector(|| "workbench-commit-detail".to_string())
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .w_full()
+                .bg(t.win)
+                .p(px(20.0))
+                .child(self.render_commit_detail(&view, cx))
+                .into_any_element();
+        }
         match self.details_state(&repo.id) {
             DetailsState::Loading => {
                 return self
@@ -1819,6 +2803,18 @@ impl VantageApp {
             groups = groups.child(self.render_commit_group(repo, "History", &pushed, None, cx));
         }
 
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_w(px(920.0))
+            .mx_auto()
+            .gap(px(16.0));
+        if let Some(bar) = self.render_commit_selection_bar(repo, cx) {
+            content = content.child(bar);
+        }
+        content = content.child(groups);
+
         div()
             .debug_selector(|| "workbench-commits".to_string())
             .flex()
@@ -1832,7 +2828,7 @@ impl VantageApp {
             .pt(px(20.0))
             .px(px(24.0))
             .pb(px(32.0))
-            .child(groups)
+            .child(content)
             .into_any_element()
     }
 
@@ -1883,18 +2879,14 @@ impl VantageApp {
 
         for (index, commit) in commits.iter().enumerate() {
             let short_sha: String = commit.sha.chars().take(7).collect();
+            let selected = self.commit_is_selected(repo, &commit.full_sha);
+            let select_repo = repo.clone();
+            let select_sha = commit.full_sha.clone();
+            let toggle_repo = repo.clone();
+            let toggle_sha = commit.full_sha.clone();
             let menu_repo = repo.id.clone();
-            let menu_short = commit.sha.clone();
-            let menu_subject = commit.message.clone();
-            let menu_body = commit.body.clone();
+            let menu_commit = (*commit).clone();
             let is_local = repo.commit_is_local_only(commit);
-            // Amend only ever targets HEAD: the newest commit overall, which
-            // is not necessarily the first row of this group.
-            let is_tip = is_local
-                && repo
-                    .recent_commits
-                    .first()
-                    .is_some_and(|first| first.full_sha == commit.full_sha);
             let avatar = crate::ui::avatar(
                 &theme,
                 &commit.author,
@@ -1902,12 +2894,14 @@ impl VantageApp {
                 self.avatar_for(&commit.author_email),
                 26.0,
             );
+            let debug_sha = commit.sha.clone();
 
             let mut row = div()
                 .id(SharedString::from(format!(
                     "workbench-commit-{}",
                     commit.sha
                 )))
+                .debug_selector(move || format!("workbench-commit-{debug_sha}"))
                 .flex()
                 .items_center()
                 .gap(px(12.0))
@@ -1916,21 +2910,40 @@ impl VantageApp {
                 .px(px(14.0))
                 .py(px(8.0))
                 .when(index > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                .when(selected, |d| d.bg(t.row_selected))
                 .hover(move |s| s.bg(t.row_hover))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                    this.select_commit(&select_repo, &select_sha, event.modifiers().shift, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
                         this.open_commit_menu(
                             &menu_repo,
-                            &menu_short,
-                            &menu_subject,
-                            &menu_body,
-                            is_tip,
+                            &menu_commit,
                             f32::from(event.position.x),
                             f32::from(event.position.y),
                             cx,
                         );
                     }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.0))
+                        .h(px(30.0))
+                        .flex_shrink_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                cx.stop_propagation();
+                                this.toggle_commit_selected(&toggle_repo, &toggle_sha, cx);
+                            }),
+                        )
+                        .child(crate::ui::checkbox(&theme, selected)),
                 )
                 .child(avatar)
                 .child(
@@ -1981,6 +2994,27 @@ impl VantageApp {
                 );
             }
 
+            // Tags sit next to the Local badge: two names at most, then a +N
+            // chip, so a heavily tagged commit cannot push the row apart.
+            let commit_tags = repo.tags_for_commit(&commit.full_sha);
+            for tag in commit_tags.iter().take(2) {
+                row = row.child(tag_chip(t, &tag.name));
+            }
+            if commit_tags.len() > 2 {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(t.surface_subtle)
+                        .text_color(t.text_muted)
+                        .text_size(px(TEXT_10_5))
+                        .font_weight(W_MEDIUM)
+                        .child(format!("+{}", commit_tags.len() - 2)),
+                );
+            }
+
             card = card.child(
                 row.child(
                     div()
@@ -2000,7 +3034,12 @@ impl VantageApp {
             .child(card)
     }
 
-    fn render_branches_panel(&mut self, repo: &Repository, cx: &mut Context<Self>) -> AnyElement {
+    fn render_branches_panel(
+        &mut self,
+        repo: &Repository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let t = theme.repoglance;
         match self.details_state(&repo.id) {
@@ -2018,11 +3057,6 @@ impl VantageApp {
                     )
                     .into_any_element();
             }
-            DetailsState::Ready if repo.branches.is_empty() => {
-                return self
-                    .render_workbench_notice("No local branches yet.", None, cx)
-                    .into_any_element();
-            }
             DetailsState::Ready => {}
         }
 
@@ -2035,6 +3069,18 @@ impl VantageApp {
             .rounded(px(12.0))
             .bg(t.tile)
             .overflow_hidden();
+
+        if repo.branches.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(16.0))
+                    .text_size(px(13.0))
+                    .text_color(t.text_muted)
+                    .child("No local branches yet."),
+            );
+        }
 
         for (index, branch) in repo.branches.iter().enumerate() {
             let display_name = branch
@@ -2166,6 +3212,253 @@ impl VantageApp {
             card = card.child(row);
         }
 
+        let branches_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("Local & remote branches")
+                    .child(
+                        div()
+                            .ml(px(4.0))
+                            .opacity(0.8)
+                            .child(repo.branches.len().to_string()),
+                    ),
+            )
+            .child(card);
+
+        // ---- tags ----
+        let busy = self.repo_op(&repo.id).is_some();
+        let new_tag_repo = repo.id.clone();
+        let push_all_repo = repo.id.clone();
+
+        let mut new_tag = div()
+            .id("workbench-tag-new")
+            .debug_selector(|| "workbench-tag-new".to_string())
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .text_size(px(TEXT_11_5))
+            .font_weight(W_SEMIBOLD)
+            .fg(t.text_accent)
+            .child(icon("plus", IconSize::Xs, t.text_accent))
+            .child("Tag");
+        if busy {
+            new_tag = new_tag.opacity(0.55);
+        } else {
+            new_tag = new_tag
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.row_selected))
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.start_tag_prompt(
+                        &new_tag_repo,
+                        TagPromptKind::Create { target: None },
+                        cx,
+                    );
+                }));
+        }
+
+        let mut tag_actions = div().flex().items_center().gap(px(6.0)).child(new_tag);
+        if repo.has_remote && !repo.tags.is_empty() {
+            let mut push_all = div()
+                .id("workbench-tags-push-all")
+                .debug_selector(|| "workbench-tags-push-all".to_string())
+                .flex()
+                .items_center()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .text_size(px(TEXT_11_5))
+                .font_weight(W_SEMIBOLD)
+                .fg(t.text_secondary)
+                .child("Push all");
+            if busy {
+                push_all = push_all.opacity(0.55);
+            } else {
+                push_all = push_all
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.row_hover))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.push_all_tags(&push_all_repo, cx);
+                    }));
+            }
+            tag_actions = tag_actions.child(push_all);
+        }
+
+        let tag_header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("Tags")
+                    .child(
+                        div()
+                            .ml(px(4.0))
+                            .opacity(0.8)
+                            .child(repo.tags.len().to_string()),
+                    ),
+            )
+            .child(tag_actions);
+
+        let mut tag_card = div()
+            .debug_selector(|| "workbench-tags".to_string())
+            .flex()
+            .flex_col()
+            .w_full()
+            .border_1()
+            .border_color(t.border_default)
+            .rounded(px(12.0))
+            .bg(t.tile)
+            .overflow_hidden();
+
+        if repo.tags.is_empty() {
+            tag_card = tag_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px(px(14.0))
+                    .py(px(18.0))
+                    .text_size(px(TEXT_12_5))
+                    .text_color(t.text_muted)
+                    .child("No tags yet."),
+            );
+        }
+
+        for (index, tag) in repo.tags.iter().enumerate() {
+            let menu_repo = repo.id.clone();
+            let menu_name = tag.name.clone();
+            let menu_has_remote = repo.has_remote;
+            let debug_name = tag.name.clone();
+            let short_target: String = tag.target.chars().take(7).collect();
+            let meta = match &tag.message {
+                Some(message) => format!("{short_target} · {message}"),
+                None => short_target,
+            };
+            let date = tag
+                .date
+                .as_deref()
+                .map(|date| date.chars().take(10).collect::<String>())
+                .filter(|date| !date.is_empty());
+
+            let row = div()
+                .id(SharedString::from(format!(
+                    "workbench-tag-row-{}",
+                    tag.name
+                )))
+                .debug_selector(move || format!("workbench-tag-{debug_name}"))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .min_h(px(56.0))
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .when(index > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                .hover(move |s| s.bg(t.row_hover))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
+                        this.open_tag_menu(
+                            &menu_repo,
+                            &menu_name,
+                            menu_has_remote,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            cx,
+                        );
+                    }),
+                )
+                .child(icon("git-tag", IconSize::Md, t.text_secondary))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .scaled_fam(
+                                            REPOGLANCE_FONT_MONO,
+                                            TEXT_13,
+                                            px(20.0),
+                                            TextArea::Interface,
+                                        )
+                                        .semibold()
+                                        .fg(t.text_primary)
+                                        .child(tag.name.clone()),
+                                )
+                                .when(tag.annotated, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(1.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(t.border_default)
+                                            .bg(t.surface_subtle)
+                                            .text_color(t.text_secondary)
+                                            .text_size(px(11.0))
+                                            .font_weight(W_SEMIBOLD)
+                                            .child("Annotated"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .scaled_fam(
+                                    REPOGLANCE_FONT_SANS,
+                                    12.0,
+                                    px(18.0),
+                                    TextArea::Interface,
+                                )
+                                .fg(t.text_muted)
+                                .child(meta),
+                        ),
+                )
+                .when_some(date, |d, date| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .scaled_fam(
+                                REPOGLANCE_FONT_SANS,
+                                TEXT_11_5,
+                                px(16.0),
+                                TextArea::Interface,
+                            )
+                            .fg(t.text_muted)
+                            .child(date),
+                    )
+                });
+            tag_card = tag_card.child(row);
+        }
+
         div()
             .debug_selector(|| "workbench-branches".to_string())
             .flex()
@@ -2186,25 +3479,323 @@ impl VantageApp {
                     .w_full()
                     .max_w(px(920.0))
                     .mx_auto()
-                    .gap(px(8.0))
+                    .gap(px(20.0))
+                    .when(!repo.branches.is_empty(), move |d| {
+                        d.child(branches_section)
+                    })
+                    .child(self.render_worktrees_section(repo, window, cx))
+                    .child(tag_header)
+                    .child(tag_card),
+            )
+            .into_any_element()
+    }
+
+    /// Worktrees sharing this repository: create, open, remove and prune.
+    fn render_worktrees_section(
+        &mut self,
+        repo: &Repository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let t = theme.repoglance;
+
+        let visible = filter_worktrees(&repo.worktrees, &self.worktree_filter.value);
+        let has_stale = repo.worktrees.iter().any(|wt| wt.prunable || wt.missing);
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TEXT_11_5))
+                    .font_weight(W_SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("Worktrees")
+                    .child(
+                        div()
+                            .ml(px(4.0))
+                            .opacity(0.8)
+                            .child(repo.worktrees.len().to_string()),
+                    ),
+            )
+            .child(div().flex_1());
+
+        header = header.child(
+            div()
+                .id("refresh-worktrees")
+                .debug_selector(|| "refresh-worktrees".to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .on_click(cx.listener(|this, _e, _w, cx| this.refresh_worktrees(cx)))
+                .child(icon("refresh-cw", IconSize::Xs, t.text_secondary)),
+        );
+
+        let new_repo = repo.id.clone();
+        header = header.child(
+            div()
+                .id("new-worktree")
+                .debug_selector(|| "new-worktree".to_string())
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(t.border_default)
+                .bg(t.tile)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover))
+                .text_size(px(11.5))
+                .font_weight(W_MEDIUM)
+                .text_color(t.text_secondary)
+                .child(icon("plus", IconSize::Xs, t.text_secondary))
+                .child("New worktree")
+                .on_click(
+                    cx.listener(move |this, _e, _w, cx| this.open_worktree_dialog(&new_repo, cx)),
+                ),
+        );
+
+        if has_stale {
+            let prune_repo = repo.id.clone();
+            header = header.child(
+                div()
+                    .id("prune-worktrees")
+                    .debug_selector(|| "prune-worktrees".to_string())
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(alpha(t.diverged.fg, 0.35))
+                    .bg(t.diverged.bg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(alpha(t.diverged.fg, 0.18)))
+                    .text_size(px(11.5))
+                    .font_weight(W_MEDIUM)
+                    .text_color(t.diverged.fg)
+                    .child(icon("alert-triangle", IconSize::Xs, t.diverged.fg))
+                    .child("Prune missing")
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.ask_prune_worktrees(&prune_repo, cx)
+                    })),
+            );
+        }
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .border_1()
+            .border_color(t.border_default)
+            .rounded(px(12.0))
+            .bg(t.tile)
+            .overflow_hidden();
+
+        if visible.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(16.0))
+                    .text_size(px(13.0))
+                    .text_color(t.text_muted)
+                    .child(if repo.worktrees.is_empty() {
+                        "No worktree information for this repository."
+                    } else {
+                        "No worktrees match the filter."
+                    }),
+            );
+        }
+
+        for (index, wt) in visible.iter().enumerate() {
+            let registered = self.registered_repo_at(&wt.path).cloned();
+            let is_current = registered
+                .as_ref()
+                .is_some_and(|repo| self.selected_repo_id.as_deref() == Some(repo.id.as_str()));
+
+            let mut badges = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+            if wt.is_main {
+                badges = badges.child(worktree_badge("Main", t.accent_primary, t.on_accent));
+            }
+            if wt.is_locked {
+                badges = badges.child(worktree_badge("Locked", t.surface_subtle, t.text_secondary));
+            }
+            if wt.missing {
+                badges = badges.child(
+                    div()
+                        .debug_selector(move || format!("worktree-missing-{index}"))
+                        .child(worktree_badge(
+                            "Folder missing",
+                            t.diverged.bg,
+                            t.diverged.fg,
+                        )),
+                );
+            } else if wt.prunable {
+                badges = badges.child(worktree_badge("Prunable", t.diverged.bg, t.diverged.fg));
+            }
+            if registered.is_some() && !is_current {
+                badges = badges.child(worktree_badge(
+                    "In workspace",
+                    t.surface_subtle,
+                    t.text_secondary,
+                ));
+            }
+
+            let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+            if !wt.missing && !is_current {
+                let open_path = wt.path.clone();
+                let label = if registered.is_some() {
+                    "Switch"
+                } else {
+                    "Open"
+                };
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("worktree-open-{index}")))
+                        .debug_selector(move || format!("worktree-open-{index}"))
+                        .flex()
+                        .items_center()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(t.border_default)
+                        .bg(t.tile)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.hover))
+                        .text_size(px(11.5))
+                        .font_weight(W_MEDIUM)
+                        .text_color(t.text_secondary)
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |this, _e, _w, cx| this.open_worktree(&open_path, cx)),
+                        ),
+                );
+            }
+            // The checkout Vantage is running from cannot be removed under
+            // itself; git would refuse, so the row does not offer it.
+            if !wt.is_main && !wt.missing && !is_current {
+                let remove_repo = repo.id.clone();
+                let remove_path = wt.path.clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("worktree-remove-{index}")))
+                        .debug_selector(move || format!("worktree-remove-{index}"))
+                        .flex()
+                        .items_center()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.diverged.bg))
+                        .text_size(px(11.5))
+                        .font_weight(W_MEDIUM)
+                        .text_color(t.diverged.fg)
+                        .child("Remove")
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.ask_remove_worktree(&remove_repo, &remove_path, cx)
+                        })),
+                );
+            }
+
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("worktree-row-{index}")))
+                    .debug_selector(move || format!("worktree-row-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .min_h(px(56.0))
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .when(index > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                    .hover(move |s| s.bg(t.row_hover))
+                    .child(icon(
+                        if wt.is_main { "folder" } else { "git-branch" },
+                        IconSize::Md,
+                        if wt.is_main {
+                            t.text_secondary
+                        } else {
+                            t.accent_primary
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .text_size(px(TEXT_11_5))
-                            .font_weight(W_SEMIBOLD)
-                            .text_color(t.text_secondary)
-                            .child("Local & remote branches")
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .ml(px(4.0))
-                                    .opacity(0.8)
-                                    .child(repo.branches.len().to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .scaled_fam(
+                                                REPOGLANCE_FONT_MONO,
+                                                TEXT_13,
+                                                px(20.0),
+                                                TextArea::Interface,
+                                            )
+                                            .semibold()
+                                            .fg(t.text_primary)
+                                            .child(wt.display_branch()),
+                                    )
+                                    .child(badges),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .scaled_fam(
+                                        REPOGLANCE_FONT_SANS,
+                                        12.0,
+                                        px(18.0),
+                                        TextArea::Interface,
+                                    )
+                                    .fg(t.text_muted)
+                                    .child(crate::path::contract(std::path::Path::new(&wt.path))),
                             ),
                     )
-                    .child(card),
-            )
-            .into_any_element()
+                    .child(actions),
+            );
+        }
+
+        let mut section = div().flex().flex_col().w_full().gap(px(8.0)).child(header);
+        if self.worktree_filter_visible() {
+            section = section.child(
+                div()
+                    .debug_selector(|| "worktree-filter".to_string())
+                    .child(self.text_field(
+                        FieldId::WorktreeFilter,
+                        "Filter worktrees by branch or folder",
+                        crate::ui::FieldVariant::Search,
+                        window,
+                        cx,
+                    )),
+            );
+        }
+        section
+            .debug_selector(|| "worktrees-section".to_string())
+            .child(card)
     }
 
     /// Pull requests have no data source in Vantage yet: the tab is an honest
@@ -2427,6 +4018,29 @@ fn segment_separator(t: RepoglanceTokens) -> Div {
         .bg(t.border_subtle)
 }
 
+/// Small pill naming a tag on a commit row.
+fn tag_chip(t: RepoglanceTokens, name: &str) -> Div {
+    let debug = name.to_string();
+    div()
+        .debug_selector(move || format!("workbench-commit-tag-{debug}"))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .max_w(px(150.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(t.border_default)
+        .bg(t.surface_subtle)
+        .text_color(t.text_secondary)
+        .text_size(px(TEXT_10_5))
+        .font_weight(W_MEDIUM)
+        .child(icon("git-tag", IconSize::Xs, t.text_secondary))
+        .child(div().min_w(px(0.0)).truncate().child(name.to_string()))
+}
+
 /// Small keycap for keyboard hints (`Esc`, `⌘`, `↩`).
 fn keycap(label: &'static str, t: RepoglanceTokens) -> Div {
     div()
@@ -2449,6 +4063,87 @@ fn keycap(label: &'static str, t: RepoglanceTokens) -> Div {
         .child(label)
 }
 
+/// Small toggle chip in the diff controls bar.
+fn diff_chip(
+    t: RepoglanceTokens,
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .debug_selector(move || id.to_string())
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(SEGMENT_RADIUS))
+        .border_1()
+        .border_color(if active {
+            t.accent_primary
+        } else {
+            t.border_default
+        })
+        .bg(if active { t.tab_active_bg } else { t.tile })
+        .cursor_pointer()
+        .scaled_fam(
+            REPOGLANCE_FONT_SANS,
+            TEXT_11_5,
+            px(16.0),
+            TextArea::Interface,
+        )
+        .medium()
+        .fg(if active {
+            t.tab_active_fg
+        } else {
+            t.text_secondary
+        })
+        .hover(move |s| s.bg(t.surface_subtle).fg(t.text_primary))
+        .child(label)
+}
+
+/// Previous/next match button beside the diff search field.
+fn diff_step_button(
+    theme: &Theme,
+    name: &'static str,
+    debug: &'static str,
+    label: &'static str,
+) -> Stateful<Div> {
+    let theme = *theme;
+    let t = theme.repoglance;
+    div()
+        .debug_selector(move || debug.to_string())
+        .id(debug)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex_shrink_0()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.surface_subtle))
+        .tooltip(label_tooltip(theme, label))
+        .child(icon(name, IconSize::Xs, t.text_secondary))
+}
+
+fn context_debug_id(context: DiffContext) -> &'static str {
+    match context {
+        DiffContext::Standard => "diff-context-3",
+        DiffContext::Expanded => "diff-context-10",
+        DiffContext::WholeFile => "diff-context-all",
+    }
+}
+
+fn context_tooltip(context: DiffContext) -> &'static str {
+    match context {
+        DiffContext::Standard => "Show 3 unchanged lines around each change",
+        DiffContext::Expanded => "Show 10 unchanged lines around each change",
+        DiffContext::WholeFile => "Show the whole file around each change",
+    }
+}
+
 /// Chrome for the composer's text fields: a bordered input on the composer
 /// surface, a stronger border on hover and the review's blue focus ring.
 fn composer_field_style(field: Stateful<Div>, focused: bool, t: RepoglanceTokens) -> Stateful<Div> {
@@ -2468,6 +4163,7 @@ fn composer_field_style(field: Stateful<Div>, focused: bool, t: RepoglanceTokens
             offset: point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
             spread_radius: px(3.0),
+            inset: false,
         };
         field.shadow(vec![ring])
     } else {
@@ -2518,6 +4214,37 @@ fn status_badge(pair: StatusPair, status: FileChangeStatus) -> Div {
 }
 
 /// The quiet second line of a branch row: upstream and last movement.
+/// Worktrees matching a case-insensitive filter on branch or folder.
+fn filter_worktrees(
+    worktrees: &[vantage_core::git::worktrees::WorktreeInfo],
+    filter: &str,
+) -> Vec<vantage_core::git::worktrees::WorktreeInfo> {
+    let filter = filter.trim().to_lowercase();
+    worktrees
+        .iter()
+        .filter(|wt| {
+            filter.is_empty()
+                || wt.path.to_lowercase().contains(&filter)
+                || wt.display_branch().to_lowercase().contains(&filter)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Small state chip in a worktree row (Main, Locked, Folder missing, …).
+fn worktree_badge(label: &'static str, bg: Rgba, fg: Rgba) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(1.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(11.0))
+        .font_weight(W_SEMIBOLD)
+        .child(label)
+}
+
 fn branch_meta(branch: &BranchInfo) -> String {
     let time = branch.last_commit_time.trim();
     match (branch.upstream.as_deref(), time.is_empty()) {
@@ -2571,96 +4298,58 @@ fn preview_truncated_notice(theme: &Theme) -> Div {
         .child("Preview stops here — open the file for the rest.")
 }
 
-/// Unified diff body: hunk headers plus lines with dual gutters.
-fn diff_lines(theme: &Theme, lines: &[PreviewLine]) -> Div {
-    let t = theme.repoglance;
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w(px(0.0))
-        .fg(t.text_primary)
-        .scaled_fam(REPOGLANCE_FONT_MONO, TEXT_12_5, px(22.0), TextArea::Code);
-    for line in lines {
-        body = body.child(diff_line(theme, line));
-    }
-    body
+fn split_divider(t: RepoglanceTokens, row_height: f32) -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(row_height))
+        .flex_shrink_0()
+        .bg(t.border_subtle)
 }
 
-fn diff_line(theme: &Theme, line: &PreviewLine) -> Div {
-    let t = theme.repoglance;
-    if line.kind == PreviewKind::Hunk {
-        let (head, context) = split_hunk(&line.text);
-        return div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .w_full()
-            .h(px(32.0))
-            .px(px(14.0))
-            .bg(alpha(t.accent_primary, 0.10))
-            .border_b_1()
-            .border_color(t.border_subtle)
-            .whitespace_nowrap()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
-                    .medium()
-                    .fg(t.accent_primary)
-                    .child(head),
-            )
-            .when_some(context, |d, context| {
-                d.child(
-                    div()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .scaled_fam(REPOGLANCE_FONT_MONO, 12.0, px(18.0), TextArea::Code)
-                        .fg(t.text_secondary)
-                        .child(context),
-                )
-            });
+/// One diff line's text: syntax-coloured runs with search hits layered as
+/// run backgrounds, and tabs expanded to the configured width.
+fn highlighted_text(
+    theme: &Theme,
+    text: &str,
+    matches: &[DiffMatch],
+    active: Option<DiffMatch>,
+    language: Language,
+    tab_width: u32,
+) -> AnyElement {
+    let expanded = expand_tabs(text, tab_width);
+    if expanded.is_empty() {
+        return div().into_any_element();
     }
 
-    let (background, foreground, sign) = match line.kind {
-        PreviewKind::Added => (Some(t.diff_add_bg), t.diff_add_fg, "+"),
-        PreviewKind::Removed => (Some(t.diff_del_bg), t.diff_del_fg, "−"),
-        _ => (None, t.text_secondary, ""),
-    };
-    let tint = background.map(|_| alpha(foreground, 0.10));
-    let row_height = f32::from(scaled_px(22.0, TextArea::Code));
+    let t = theme.repoglance;
+    let font = crate::text::font(REPOGLANCE_FONT_MONO, FontWeight::NORMAL);
+    let runs: Vec<TextRun> = highlighted_runs(&expanded, language, matches, active)
+        .into_iter()
+        .map(|run| TextRun {
+            len: run.range.len(),
+            font: font.clone(),
+            color: token_color(t, run.token).into(),
+            background_color: match run.highlight {
+                Some(Highlight::Match) => Some(alpha(t.accent_primary, 0.22).into()),
+                Some(Highlight::ActiveMatch) => Some(alpha(t.accent_primary, 0.45).into()),
+                Some(Highlight::Plain) | None => None,
+            },
+            underline: None,
+            strikethrough: None,
+        })
+        .collect();
+    StyledText::new(expanded).with_runs(runs).into_any_element()
+}
 
-    let mut row = div()
-        .flex()
-        .items_center()
-        .w_full()
-        .h(px(row_height))
-        .whitespace_nowrap()
-        .when_some(background, |d, background| d.bg(background));
-    row = row
-        .child(diff_gutter(theme, line.old_line, row_height, tint))
-        .child(diff_gutter(theme, line.new_line, row_height, tint))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(SIGN_WIDTH))
-                .h(px(row_height))
-                .flex_shrink_0()
-                .font_weight(W_SEMIBOLD)
-                .fg(foreground)
-                .child(sign),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .pr(px(28.0))
-                .fg(t.text_primary)
-                .child(line.text.clone()),
-        );
-    row
+fn token_color(t: RepoglanceTokens, token: TokenKind) -> Rgba {
+    match token {
+        TokenKind::Plain => t.text_primary,
+        TokenKind::Keyword => t.syntax_keyword,
+        TokenKind::String => t.syntax_string,
+        TokenKind::Number => t.syntax_number,
+        TokenKind::Comment => t.syntax_comment,
+        TokenKind::Type => t.syntax_type,
+    }
 }
 
 fn diff_gutter(theme: &Theme, number: Option<u32>, row_height: f32, tint: Option<Rgba>) -> Div {
@@ -2729,4 +4418,35 @@ fn tail_directory(directory: &str) -> String {
     let parts: Vec<&str> = directory.split('/').collect();
     let start = parts.len().saturating_sub(2);
     format!("{}/", parts[start..].join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vantage_core::git::worktrees::WorktreeInfo;
+
+    fn worktree(path: &str, branch: &str) -> WorktreeInfo {
+        WorktreeInfo {
+            path: path.to_string(),
+            branch: Some(branch.to_string()),
+            ..WorktreeInfo::default()
+        }
+    }
+
+    #[test]
+    fn worktree_filter_matches_branch_or_path_case_insensitively() {
+        let list = vec![
+            worktree("/tmp/app", "main"),
+            worktree("/tmp/app-feature", "feature/login"),
+            worktree("/tmp/other", "bugfix"),
+        ];
+        assert_eq!(filter_worktrees(&list, "").len(), 3);
+        assert_eq!(filter_worktrees(&list, "FEATURE").len(), 1);
+        assert_eq!(
+            filter_worktrees(&list, "other").len(),
+            1,
+            "the folder is searchable too"
+        );
+        assert!(filter_worktrees(&list, "nope").is_empty());
+    }
 }

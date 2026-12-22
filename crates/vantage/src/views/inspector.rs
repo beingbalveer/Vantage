@@ -47,6 +47,12 @@ impl VantageApp {
             .border_color(theme.divider)
             .child(self.render_inspector_header(&repo, layout.compact_inspector(), cx))
             .child(self.render_inspector_tabs(&repo, cx))
+            .when_some(self.render_detached_banner(&repo, cx), |panel, banner| {
+                panel.child(banner)
+            })
+            .when_some(self.render_operation_banner(&repo, cx), |panel, banner| {
+                panel.child(div().px(px(16.0)).pt(px(12.0)).child(banner))
+            })
             .child({
                 // A commit view owns its own scrolling: the file list and the
                 // diff each scroll, the tab around them does not.
@@ -174,7 +180,7 @@ impl VantageApp {
             .min_w(px(0.0))
             .child(
                 div()
-                    .flex_shrink()
+                    .flex_shrink_1()
                     .min_w(px(0.0))
                     .display_lg()
                     .font_weight(crate::theme::W_MEDIUM)
@@ -191,7 +197,7 @@ impl VantageApp {
             .flex()
             .items_center()
             .gap(px(5.0))
-            .flex_shrink()
+            .flex_shrink_1()
             .min_w(px(0.0))
             .child(icon("git-branch", IconSize::Xxs, theme.text_dim))
             .child(
@@ -650,6 +656,150 @@ impl VantageApp {
                     .child(quick_actions),
             )
             .child(context)
+            .child(self.render_repo_extras(repo, cx))
+    }
+
+    /// Submodule entries and Git LFS status for the selected repository.
+    fn render_repo_extras(&self, repo: &crate::model::Repository, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let mut extras = div().flex().flex_col().gap(px(8.0)).w_full();
+
+        if !repo.submodules.is_empty() {
+            let repo_id = repo.id.clone();
+            let mut card = div()
+                .debug_selector(|| "submodule-summary".to_string())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.divider)
+                .bg(theme.panel)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .xs()
+                                .medium()
+                                .fg(theme.text_soft)
+                                .child(format!("Submodules ({})", repo.submodules.len())),
+                        )
+                        .child(
+                            secondary_button(&theme, "Update submodules", Some("refresh-cw"))
+                                .id("update-submodules")
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.update_submodules(&repo_id, cx);
+                                })),
+                        ),
+                );
+            for entry in &repo.submodules {
+                let short: String = entry.sha.chars().take(7).collect();
+                let state_color = if entry.conflicted {
+                    theme.status_red
+                } else if !entry.initialized || entry.modified {
+                    theme.status_amber
+                } else {
+                    theme.label_muted
+                };
+                let mut line = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .xs()
+                                    .medium()
+                                    .fg(theme.text_body)
+                                    .truncate()
+                                    .child(entry.path.clone()),
+                            )
+                            .child(div().xs().fg(state_color).child(format!(
+                                "{} · {}",
+                                entry.state_label(),
+                                short
+                            ))),
+                    );
+                if let Some(url) = &entry.url {
+                    line = line.child(
+                        div()
+                            .xs()
+                            .flex_shrink_1()
+                            .min_w(px(0.0))
+                            .max_w(px(180.0))
+                            .truncate()
+                            .fg(theme.label_muted)
+                            .child(url.clone()),
+                    );
+                }
+                card = card.child(line);
+            }
+            extras = extras.child(card);
+        }
+
+        if repo.uses_lfs {
+            let repo_id = repo.id.clone();
+            let info = repo.lfs.as_ref();
+            let needs_init = info.is_some_and(|info| info.needs_initialization());
+            let message = match info {
+                Some(info) if info.missing_tool() => {
+                    "Git LFS is not installed, so LFS files cannot be checked out or pushed."
+                        .to_string()
+                }
+                Some(info) if !info.initialized => format!(
+                    "Git LFS is available ({} tracked) but is not initialized for this repository.",
+                    info.tracked_files.len()
+                ),
+                Some(info) => format!(
+                    "Git LFS is initialized ({} tracked).",
+                    info.tracked_files.len()
+                ),
+                None => "This repository uses Git LFS.".to_string(),
+            };
+            let mut card = div()
+                .debug_selector(|| "lfs-summary".to_string())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.divider)
+                .bg(theme.panel)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.0))
+                        .child(div().xs().medium().fg(theme.text_soft).child("Git LFS"))
+                        .child(div().xs().fg(theme.label_muted).child(message)),
+                );
+            if needs_init {
+                card = card.child(
+                    secondary_button(&theme, "Initialize LFS", Some("download"))
+                        .id("initialize-lfs")
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.initialize_lfs_for_repo(&repo_id, cx);
+                        })),
+                );
+            }
+            extras = extras.child(card);
+        }
+
+        extras
     }
 
     fn render_changes_tab(
@@ -763,6 +913,7 @@ impl VantageApp {
                                         .xs()
                                         .medium()
                                         .fg(theme.text_meta)
+                                        .when(crate::theme::link_underlines(), |d| d.underline())
                                         .hover(move |s| s.fg(theme.status_red).underline())
                                         .child("Cancel")
                                         .on_click(cx.listener(|this, _e, _w, cx| {
@@ -906,12 +1057,14 @@ impl VantageApp {
                                         .min_w(px(0.0))
                                         .h(px(HIT_TARGET_MIN))
                                         .cursor_pointer()
+                                        .when(crate::theme::link_underlines(), |d| d.underline())
                                         .hover(|s| s.underline())
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             let opening = this.expanded_file.as_deref()
                                                 != Some(path.as_str());
                                             this.expanded_file =
                                                 if opening { Some(path.clone()) } else { None };
+                                            this.line_selection = None;
                                             if opening {
                                                 this.request_file_preview(
                                                     preview_repo_id.clone(),
@@ -924,7 +1077,7 @@ impl VantageApp {
                                     if !directory.is_empty() {
                                         label = label.child(
                                             div()
-                                                .flex_shrink()
+                                                .flex_shrink_1()
                                                 .min_w(px(0.0))
                                                 .truncate()
                                                 .mono_xs()
@@ -932,16 +1085,43 @@ impl VantageApp {
                                                 .child(format!("{directory}/")),
                                         );
                                     }
-                                    label.child(
-                                        div()
-                                            .flex_shrink()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .xs()
-                                            .medium()
-                                            .fg(theme.text_app)
-                                            .child(name),
-                                    )
+                                    label
+                                        .child(
+                                            div()
+                                                .flex_shrink_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .xs()
+                                                .medium()
+                                                .fg(theme.text_app)
+                                                .child(name),
+                                        )
+                                        .when(file.lfs, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(theme.nav_active_bg)
+                                                    .xs()
+                                                    .fg(theme.text_meta)
+                                                    .child("LFS"),
+                                            )
+                                        })
+                                        .when(file.submodule, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(theme.nav_active_bg)
+                                                    .xs()
+                                                    .fg(theme.text_meta)
+                                                    .child("submodule"),
+                                            )
+                                        })
                                 }),
                         )
                         .child(
@@ -1009,6 +1189,42 @@ impl VantageApp {
                     .id(gpui::SharedString::from(format!("diff-{}", file.path)))
                     .overflow_x_scroll()
                     .mono_xs();
+
+                let preview_for_pointer = self
+                    .file_preview(&repo.id, file)
+                    .map(|preview| preview.lines.as_slice())
+                    .unwrap_or(file.diff_preview.as_slice());
+                let submodule_pointer = preview_is_submodule_pointer(preview_for_pointer);
+                let lfs_pointer = file.lfs || preview_is_lfs_pointer(preview_for_pointer);
+
+                if submodule_pointer {
+                    diff = diff.child(
+                        div()
+                            .debug_selector(|| "submodule-pointer-notice".to_string())
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .xs()
+                            .fg(theme.text_meta)
+                            .child(
+                                "Submodule pointer change — Git records only the submodule's \
+                                 commit here; its files live in the submodule, not in this \
+                                 repository.",
+                            ),
+                    );
+                } else if lfs_pointer {
+                    diff = diff.child(
+                        div()
+                            .debug_selector(|| "lfs-pointer-notice".to_string())
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .xs()
+                            .fg(theme.text_meta)
+                            .child(
+                                "Git LFS pointer file — the file's content is stored by Git LFS, \
+                                 so only this small pointer is committed here.",
+                            ),
+                    );
+                }
 
                 let empty_message =
                     |theme: &crate::theme::Theme| {
@@ -1082,7 +1298,13 @@ impl VantageApp {
             list = list.child(row);
         }
 
-        list
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .w_full()
+            .child(self.render_repo_extras(repo, cx))
+            .child(list)
     }
 
     /// Sticky commit footer: the message and its button.
@@ -1099,8 +1321,10 @@ impl VantageApp {
         let busy = running.is_some();
         let message_ready = !self.composer().message.value.trim().is_empty();
         let amending = self.composer().amending;
-        // Amending can be message-only, so files are optional there.
-        let can_commit = !busy && message_ready && (amending || staged > 0);
+        let allow_empty = self.composer().allow_empty;
+        // Amending can be message-only and an empty commit has no files, so
+        // both are valid without a staged path.
+        let can_commit = !busy && message_ready && (amending || staged > 0 || allow_empty);
 
         let label = if committing || amending && busy {
             if amending {
@@ -1117,7 +1341,11 @@ impl VantageApp {
                 "Amend commit".to_string()
             }
         } else if staged == 0 {
-            "Commit".to_string()
+            if allow_empty {
+                "Commit (empty)".to_string()
+            } else {
+                "Commit".to_string()
+            }
         } else if staged == 1 {
             "Commit 1 file".to_string()
         } else {
@@ -1185,6 +1413,8 @@ impl VantageApp {
                         crate::ui::AVATAR_SM,
                     )
                     .id("commit-author-avatar")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| this.open_author_prompt(cx)))
                     .tooltip(move |_window, cx| {
                         cx.new(|_| {
                             crate::ui::IdentityTooltip::new(theme, name.clone(), email.clone())
@@ -1226,7 +1456,7 @@ impl VantageApp {
             }
         };
 
-        div()
+        let bar = div()
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -1263,6 +1493,26 @@ impl VantageApp {
                     cx,
                 )),
             ))
+            // Co-authors, sign-off, empty commit, auto-push and the author.
+            .child(self.render_commit_extras(repo, window, cx));
+        if self.settings.skip_commit_hooks {
+            bar.child(
+                div()
+                    .id("commit-hooks-skipped")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon("alert-triangle", IconSize::Xs, theme.status_amber))
+                    .child(
+                        div()
+                            .xs()
+                            .fg(theme.status_amber)
+                            .child("Commit hooks are skipped (--no-verify) in Settings → Git"),
+                    ),
+            )
+        } else {
+            bar
+        }
     }
 
     fn render_undo_strip(
@@ -1331,7 +1581,11 @@ impl VantageApp {
 
     /// One commit, opened: a thin header, one scrolling row of files, and the
     /// patch filling whatever height is left.
-    fn render_commit_detail(&self, view: &crate::app::CommitView, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_commit_detail(
+        &self,
+        view: &crate::app::CommitView,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = self.theme;
 
         let back = div()
@@ -1380,7 +1634,7 @@ impl VantageApp {
                     .flex_shrink_0()
                     .child(view.sha.clone()),
             )
-            .when(!view.comparing, |d| {
+            .when(!view.comparing && !view.range, |d| {
                 d.child(crate::ui::avatar(
                     &theme,
                     &view.author,
@@ -1502,7 +1756,7 @@ impl VantageApp {
                     )
                     .child(
                         div()
-                            .flex_shrink()
+                            .flex_shrink_1()
                             .min_w(px(0.0))
                             .truncate()
                             .xs()
@@ -1535,6 +1789,8 @@ impl VantageApp {
             None if view.loading => {
                 let label = if view.comparing {
                     "Loading the comparison…"
+                } else if view.range {
+                    "Loading the changes…"
                 } else {
                     "Loading the commit…"
                 };
@@ -1550,6 +1806,8 @@ impl VantageApp {
             None if view.error.is_some() => {
                 let label = if view.comparing {
                     "Could not load this comparison"
+                } else if view.range {
+                    "Could not load these changes"
                 } else {
                     "Could not load this commit"
                 };
@@ -1569,7 +1827,11 @@ impl VantageApp {
                 .justify_center()
                 .xs()
                 .fg(theme.label_muted)
-                .child("This commit has no textual changes."),
+                .child(if view.range {
+                    "These commits have no textual changes."
+                } else {
+                    "This commit has no textual changes."
+                }),
         };
 
         div()
@@ -1644,6 +1906,7 @@ impl VantageApp {
                         .xs()
                         .medium()
                         .fg(theme.accent_text)
+                        .when(crate::theme::link_underlines(), |d| d.underline())
                         .hover(move |style| style.underline())
                         .child("Retry")
                         .on_click(cx.listener(|this, _e, _w, cx| this.retry_details(cx))),
@@ -1716,6 +1979,12 @@ impl VantageApp {
 
         for (index, commit) in repo.recent_commits.iter().enumerate() {
             let short_sha: String = commit.sha.chars().take(7).collect();
+            let selected = self.commit_is_selected(repo, &commit.full_sha);
+            let select_repo = repo.clone();
+            let select_sha = commit.full_sha.clone();
+            let toggle_repo = repo.clone();
+            let toggle_sha = commit.full_sha.clone();
+            let debug_sha = short_sha.clone();
             let message = crate::text::ellipsize(
                 cx,
                 &commit.message,
@@ -1726,29 +1995,28 @@ impl VantageApp {
             );
 
             let menu_repo = repo.id.clone();
-            let menu_short = commit.sha.clone();
-            let menu_subject = commit.message.clone();
-            let menu_body = commit.body.clone();
-            let can_amend = index == 0 && repo.commit_is_local_only(commit);
+            let menu_commit = commit.clone();
             list = list.child(
                 div()
                     .id(gpui::SharedString::from(format!("commit-{}", commit.sha)))
+                    .debug_selector(move || format!("inspector-commit-{debug_sha}"))
                     .flex()
                     .items_center()
                     .gap(px(12.0))
                     .px(px(16.0))
                     .py(px(12.0))
                     .w_full()
-                    .bg(theme.panel)
+                    .bg(if selected {
+                        theme.accent_soft
+                    } else {
+                        theme.panel
+                    })
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
                             this.open_commit_menu(
                                 &menu_repo,
-                                &menu_short,
-                                &menu_subject,
-                                &menu_body,
-                                can_amend,
+                                &menu_commit,
                                 f32::from(event.position.x),
                                 f32::from(event.position.y),
                                 cx,
@@ -1758,13 +2026,25 @@ impl VantageApp {
                     .when(index > 0, |d| d.border_t_1().border_color(theme.row_border))
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.row_hover_bg))
-                    .on_click(cx.listener({
-                        let open_repo = repo.clone();
-                        let open_commit = commit.clone();
-                        move |this, _e, _w, cx| {
-                            this.open_commit_view(&open_repo, &open_commit, cx);
-                        }
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                        this.select_commit(&select_repo, &select_sha, event.modifiers().shift, cx);
                     }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .flex_shrink_0()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _e, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_commit_selected(&toggle_repo, &toggle_sha, cx);
+                                }),
+                            )
+                            .child(checkbox(&theme, selected)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1915,7 +2195,11 @@ impl VantageApp {
             }
         }
 
-        list.into_any_element()
+        let mut container = div().flex().flex_col().w_full().gap(px(10.0));
+        if let Some(bar) = self.render_commit_selection_bar(repo, cx) {
+            container = container.child(bar);
+        }
+        container.child(list).into_any_element()
     }
 
     /// The branch list: every branch row carries its upstream, divergence and
@@ -2253,6 +2537,21 @@ impl VantageApp {
                         })
                         .into_any_element()
                     })
+                    .child(if can_pull {
+                        crate::ui::icon_button(
+                            &theme,
+                            "git-merge",
+                            "pull-rebase-selected",
+                            "Pull with rebase (⌘⌥P)",
+                        )
+                        .debug_selector(|| "pull-rebase-selected".to_string())
+                        .on_click(
+                            cx.listener(|this, _e, _w, cx| this.pull_selected_with_rebase(cx)),
+                        )
+                        .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
                     .child(if running == Some(RepoOp::Push) {
                         secondary_button_with(
                             &theme,
@@ -2421,7 +2720,7 @@ pub(crate) fn preview_row(theme: &Theme, line: &crate::model::PreviewLine) -> Di
                 .flex_shrink_0()
                 .text_center()
                 .fg(color)
-                .child(sign),
+                .when(crate::theme::diff_markers(), |d| d.child(sign)),
         )
         .child(div().flex_1().fg(color).child(line.text.clone()))
 }
@@ -2486,6 +2785,42 @@ fn sync_summary(repo: &crate::model::Repository) -> Option<String> {
     })
 }
 
+/// Whether a patch preview is only submodule commit pointers.
+pub(crate) fn preview_is_submodule_pointer(lines: &[crate::model::PreviewLine]) -> bool {
+    let mut saw_pointer = false;
+    for line in lines {
+        let text = line.text.trim_start_matches(['+', '-', ' ']).trim();
+        if text.is_empty() || text.starts_with("@@") {
+            continue;
+        }
+        if text.starts_with("Subproject commit ") {
+            saw_pointer = true;
+        } else {
+            return false;
+        }
+    }
+    saw_pointer
+}
+
+/// Whether a patch preview shows the text of an LFS pointer file.
+pub(crate) fn preview_is_lfs_pointer(lines: &[crate::model::PreviewLine]) -> bool {
+    let mut pointer_lines: Vec<&str> = Vec::new();
+    for line in lines {
+        if matches!(line.kind, crate::model::PreviewKind::Hunk) {
+            continue;
+        }
+        let text = line.text.trim_start_matches(['+', '-', ' ']).trim();
+        if text.is_empty() || text.starts_with("@@") {
+            continue;
+        }
+        pointer_lines.push(text);
+    }
+    if pointer_lines.is_empty() {
+        return false;
+    }
+    vantage_core::git::lfs::is_lfs_pointer_text(&pointer_lines.join("\n"))
+}
+
 /// A short, human relative time for tooltips ("4m ago", "2h ago").
 fn relative_ago(elapsed: std::time::Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -2505,6 +2840,47 @@ mod tests {
     use super::{relative_ago, shows_commit_bar, split_path};
     use crate::app::InspectorTab;
     use std::time::Duration;
+
+    #[test]
+    fn pointer_only_previews_are_recognised() {
+        use crate::model::{PreviewKind, PreviewLine};
+        let line = |text: &str| PreviewLine {
+            kind: PreviewKind::Context,
+            old_line: None,
+            new_line: None,
+            text: text.to_string(),
+        };
+        let submodule = vec![
+            line("-Subproject commit 1111111111111111111111111111111111111111"),
+            line("+Subproject commit 2222222222222222222222222222222222222222"),
+        ];
+        assert!(super::preview_is_submodule_pointer(&submodule));
+        assert!(!super::preview_is_lfs_pointer(&submodule));
+        assert!(!super::preview_is_submodule_pointer(&[line(
+            "+fn main() {}"
+        )]));
+
+        let lfs = vec![
+            line("+version https://git-lfs.github.com/spec/v1"),
+            line("+oid sha256:abc123"),
+            line("+size 42"),
+        ];
+        assert!(super::preview_is_lfs_pointer(&lfs));
+        assert!(!super::preview_is_submodule_pointer(&lfs));
+
+        let mut hunk = vec![PreviewLine {
+            kind: PreviewKind::Hunk,
+            old_line: None,
+            new_line: None,
+            text: "@@ -1,3 +1,3 @@".to_string(),
+        }];
+        hunk.extend(lfs.clone());
+        assert!(
+            super::preview_is_lfs_pointer(&hunk),
+            "the hunk header must not hide an LFS pointer preview"
+        );
+        assert!(!super::preview_is_submodule_pointer(&hunk));
+    }
 
     #[test]
     fn relative_fetch_times_stay_short() {

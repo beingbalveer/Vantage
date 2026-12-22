@@ -29,7 +29,7 @@ and `state.json` persistence. This crate adds the GPUI adapter:
 | `src/views/` | Sidebar, top bar, viewport (repository table / pending changes), inspector, add-repository modal and settings dialog. Each module only adds `impl VantageApp` methods. |
 | `src/ui/` | Design system: tokens, icons and spinner, buttons, single-line inputs, tabs, toggle, avatar, status chrome, text helpers and tooltips. |
 | `src/settings.rs` | Typed v2 preferences, legacy-theme import, validation and diagnostics. |
-| `src/watcher.rs` | `notify` watcher over repository roots; the app drains its dirty set on a timer and rescans only those roots. |
+| `src/watcher.rs` | `notify` watcher over repository roots and their Git metadata (HEAD, index, refs, operation markers); the app drains its dirty set on a timer, rescans only those roots and reports registration errors. |
 | `src/avatar_cache.rs` | GitHub profile photos downloaded with `curl` and cached beside `state.json`. |
 | `src/menu.rs` | Native application menu bar and shortcuts. |
 | `src/root.rs`, `src/chrome.rs` | Root entity for GPUI invalidation and the macOS window-drag helper. |
@@ -61,7 +61,7 @@ and `fetch`.
 * GPUI 0.2.2 does not re-layout nowrap text when a definite width arrives, so
   `src/text.rs` pre-fits commit subjects in the Commits tab. Other truncation
   uses GPUI's own `truncate` styling.
-* Watcher events under `.git` are ignored, so commits, ref changes or index
-  updates made by another program appear on window activation, manual refresh or
-  the next auto-fetch (when enabled) rather than immediately.
+* The watcher follows the Git metadata that moves HEAD, refs and the index, but
+  not every file under `.git`; anything it misses appears on window activation,
+  manual refresh or the next auto-fetch (enabled) rather than immediately.
 * Modal backdrops are a solid overlay colour, not a blurred backdrop.

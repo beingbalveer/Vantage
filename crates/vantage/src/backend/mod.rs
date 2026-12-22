@@ -21,16 +21,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use tokio::runtime::Runtime;
 use vantage_core::git::clone::{CloneProgress, CLONE_PROGRESS_EVENT};
+use vantage_core::git::config::{self, GitConfig};
+use vantage_core::git::identity::{self as git_identity, GitIdentity, IdentityScope};
+use vantage_core::git::lfs::{self, LfsInfo};
 use vantage_core::git::ops;
-pub use vantage_core::git::refs::BranchDeleteOutcome;
-use vantage_core::git::refs::{
-    checkout_branch, create_branch, delete_branch, has_upstream, is_commit_on_remote,
-    list_branches, merge_into_current, rename_branch, sync_fetch, sync_pull, sync_push,
-    PullStrategy,
+pub use vantage_core::git::ops::{
+    CherryPickOutcome, CherryPickTarget, ConflictEntry, ConflictSide,
 };
+use vantage_core::git::patch::SelectedLine;
+use vantage_core::git::refs::{
+    checkout_target, commit_exists, create_branch_with_changes, create_tag, delete_branch,
+    delete_tag, force_push_with_lease, has_upstream, list_branches, list_tags, merge_into_current,
+    prepare_squash_merge, push_all_tags, push_requires_force, push_tag, rebase_onto, rename_branch,
+    set_remote_url as set_origin_url, squash_merge, squash_merge_abort, squash_merge_continue,
+    sync_fetch, sync_pull, sync_push, DirtyAction, PullStrategy, RebaseOutcome, SquashMergePlan,
+    TagInfo,
+};
+pub use vantage_core::git::refs::{BranchDeleteOutcome, TagDeleteOutcome};
 use vantage_core::git::stash::{stash_drop, stash_pop, stash_push};
-use vantage_core::git::status::query_repo_overview;
+use vantage_core::git::status::query_repo_status_snapshot;
+use vantage_core::git::submodule;
+use vantage_core::git::worktrees::{self as worktree_ops, WorktreeBranchSource};
 use vantage_core::persist::{PersistedState, StateBackup, StatePersistence};
+use vantage_core::state::{BackupInfo, TrashEntry};
 use vantage_core::{repos, CancelToken, GitRunner, RepoEntry};
 
 use crate::model::{FileChangeStatus, PreviewLine, Repository};
@@ -52,6 +65,27 @@ pub(crate) fn now_seconds() -> i64 {
         Ok(elapsed) => elapsed.as_secs().min(i64::MAX as u64) as i64,
         Err(_) => 0,
     }
+}
+
+/// A timestamp as the current Date format preference wants it: the relative
+/// scale by default, or a local date and time.
+pub(crate) fn display_time_label(now: i64, then: i64) -> String {
+    match crate::settings::DateFormat::active() {
+        crate::settings::DateFormat::Relative => relative_time_label(now, then),
+        crate::settings::DateFormat::Absolute => absolute_time_label(then),
+    }
+}
+
+/// `2026-11-16 10:00` in the machine's local time zone.
+pub(crate) fn absolute_time_label(then: i64) -> String {
+    chrono::DateTime::from_timestamp(then, 0)
+        .map(|moment| {
+            moment
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| relative_time_label(then, then))
 }
 
 /// `just now` / `14m ago` / `3h ago` / `2d ago` / `1w ago` / `3mo ago` /
@@ -80,12 +114,18 @@ pub struct Backend {
     /// Private engine runtime: every `block_on` in this module runs on it.
     runtime: Runtime,
     runner: GitRunner,
+    /// System proxy detected at startup (Git config, then environment).
+    detected_proxy: Option<String>,
     /// Test-only persistence override. Production goes through the
     /// process-wide handle in [`vantage_core::repos`].
     persistence: Option<StatePersistence>,
     /// The startup load warning, kept until the UI can show it. Later loads
     /// only fill it when it is still empty, so a startup notice is not lost.
     state_warning: Mutex<Option<String>>,
+    /// Shell key the current hook environment overlay was loaded for.
+    /// `None` means no overlay is loaded; `Some(key)` caches a loaded or
+    /// failed attempt so every settings save does not re-run the shell.
+    hook_env_key: Mutex<Option<String>>,
 }
 
 /// What a batch add produced: the rows that joined the workspace and the paths
@@ -102,11 +142,14 @@ impl Backend {
 
     fn with_persistence(persistence: Option<StatePersistence>) -> Result<Self> {
         let runtime = Runtime::new().context("start the git worker runtime")?;
-        let backend = Self {
+        let runner = GitRunner::new();
+        let mut backend = Self {
             runtime,
-            runner: GitRunner::new(),
+            runner,
+            detected_proxy: None,
             persistence,
             state_warning: Mutex::new(None),
+            hook_env_key: Mutex::new(None),
         };
 
         let (_, warning) = backend.load_state();
@@ -115,7 +158,16 @@ impl Backend {
                 *slot = Some(warning);
             }
         }
+        let settings = backend.ui_settings();
+        backend.sync_hook_env(&settings);
         backend.migrate_legacy_groups();
+        let settings = UiSettings::from_state(&backend.state());
+        if settings.git_proxy.trim().is_empty() {
+            backend.detected_proxy = backend
+                .runtime
+                .block_on(config::detect_system_proxy(&backend.runner, None));
+        }
+        backend.apply_git_settings(&settings);
         Ok(backend)
     }
 
@@ -253,11 +305,53 @@ impl Backend {
         repos::scan_new_repositories(folder, &self.state())
     }
 
+    /// Id of the workspace entry for `path`, matched on the canonical path so
+    /// a symlink or a subdirectory resolves to the repository it belongs to.
+    pub fn known_repo_id(&self, path: &Path) -> Option<String> {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let known: Vec<(PathBuf, String)> = self
+            .state()
+            .repos
+            .iter()
+            .map(|repo| {
+                let stored = Path::new(&repo.path);
+                let real = std::fs::canonicalize(stored).unwrap_or_else(|_| stored.to_path_buf());
+                (real, repo.id.clone())
+            })
+            .collect();
+        // The path itself wins, then the closest folder containing it, so a
+        // path inside a repository opens that repository.
+        canon.ancestors().find_map(|candidate| {
+            known
+                .iter()
+                .find(|(real, _)| real == candidate)
+                .map(|(_, id)| id.clone())
+        })
+    }
+
+    /// Set or clear a repository's display alias. The folder on disk is never
+    /// renamed.
+    pub fn set_repo_alias(&self, repo_id: &str, alias: Option<String>) -> Result<()> {
+        let repo_id = repo_id.to_string();
+        self.update_now(move |state| repos::set_alias(state, &repo_id, alias.as_deref()))
+    }
+
+    /// Record that `repo_id` was opened, feeding the Recent sort. Debounced:
+    /// opening a repository is a frequent, low-priority preference change.
+    pub fn touch_repo_opened(&self, repo_id: &str) -> Result<()> {
+        let repo_id = repo_id.to_string();
+        self.update_debounced(move |state| {
+            repos::touch_opened(state, &repo_id);
+            Ok(())
+        })
+    }
+
     /// `git fetch --prune` for one repo. The caller re-scans the workspace once
     /// this returns.
     pub fn fetch(&self, repo_id: &str) -> Result<()> {
         let path = self.known_path(repo_id)?;
         self.runtime.block_on(sync_fetch(&self.runner, &path))?;
+        self.maybe_update_submodules(&path)?;
         Ok(())
     }
 
@@ -267,6 +361,7 @@ impl Backend {
         let path = self.known_path(repo_id)?;
         self.runtime
             .block_on(sync_pull(&self.runner, &path, None, strategy))?;
+        self.maybe_update_submodules(&path)?;
         Ok(())
     }
 
@@ -329,23 +424,118 @@ impl Backend {
     /// by the background writer instead of rewriting the whole state file on
     /// every event. Call [`Backend::flush_state`] before quitting.
     pub fn set_ui_settings(&self, settings: &UiSettings) -> Result<()> {
+        self.sync_hook_env(settings);
         let settings = settings.clone();
-        repos::update_state_debounced(move |state| {
+        self.apply_git_settings(&settings);
+        self.update_debounced(move |state| {
             sets_ui_settings_in(state, &settings)
                 .map_err(|error| vantage_core::AppError::other(error.to_string()))
         })
         .context("save Vantage settings")
     }
 
+    /// Push proxy/credential settings into the shared Git runner.
+    fn apply_git_settings(&self, settings: &UiSettings) {
+        self.runner
+            .configure_git(build_git_config(settings, self.detected_proxy.clone()));
+    }
+
+    /// Run `git submodule update --init --recursive` after sync when enabled.
+    fn maybe_update_submodules(&self, repo_path: &Path) -> Result<()> {
+        if !self.ui_settings().update_submodules_on_sync {
+            return Ok(());
+        }
+        if !submodule::has_submodules(repo_path) {
+            return Ok(());
+        }
+        self.runtime
+            .block_on(submodule::update_submodules(&self.runner, repo_path))?;
+        Ok(())
+    }
+
+    /// LFS availability, usage and initialization for one repository.
+    pub fn lfs_status(&self, repo_id: &str) -> Result<LfsInfo> {
+        let path = self.known_path(repo_id)?;
+        Ok(self.runtime.block_on(lfs::lfs_status(&self.runner, &path)))
+    }
+
+    /// `git lfs install --local` followed by `git lfs pull`.
+    pub fn initialize_lfs(&self, repo_id: &str) -> Result<()> {
+        let path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(lfs::initialize(&self.runner, &path))?;
+        Ok(())
+    }
+
+    /// `git submodule update --init --recursive` on demand.
+    pub fn update_submodules(&self, repo_id: &str) -> Result<()> {
+        let path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(submodule::update_submodules(&self.runner, &path))?;
+        Ok(())
+    }
+
+    /// Load or clear the login-shell environment overlay according to the
+    /// current preferences. Loading happens at most once per shell choice;
+    /// failure falls back to Git's inherited environment.
+    fn sync_hook_env(&self, settings: &UiSettings) {
+        if !settings.load_shell_env {
+            let mut key = self
+                .hook_env_key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if key.take().is_some() {
+                self.runner.set_hook_env(Vec::new());
+            }
+            return;
+        }
+        let shell = vantage_core::shell_env::resolve_shell(Some(&settings.shell_path));
+        {
+            let key = self
+                .hook_env_key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if key.as_deref() == Some(shell.as_str()) {
+                return;
+            }
+        }
+        match vantage_core::shell_env::load_login_shell_env(
+            &shell,
+            std::time::Duration::from_secs(3),
+        ) {
+            Ok(vars) => self.runner.set_hook_env(vars),
+            Err(error) => {
+                eprintln!("vantage: could not load the shell environment from '{shell}': {error}");
+                self.runner.set_hook_env(Vec::new());
+            }
+        }
+        let mut key = self
+            .hook_env_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *key = Some(shell);
+    }
+
+    /// The login-shell overlay currently applied to Git children.
+    pub fn hook_env(&self) -> Vec<(String, String)> {
+        self.runner.hook_env()
+    }
+
     /// Wait for queued preference writes to reach disk.
     pub fn flush_state(&self) -> Result<()> {
-        repos::flush_state().context("flush the workspace state")
+        match &self.persistence {
+            Some(persistence) => persistence.flush().context("flush the workspace state"),
+            None => repos::flush_state().context("flush the workspace state"),
+        }
     }
 
     /// The oldest asynchronous persistence problem, if any. The UI polls this
     /// so a failed debounced write still becomes a visible toast.
     pub fn take_state_notice(&self) -> Option<String> {
-        repos::take_state_notice()
+        match &self.persistence {
+            Some(persistence) => persistence.take_notice(),
+            None => repos::take_state_notice(),
+        }
     }
 
     /// Absolute path of the workspace state file, from the cached handle.
@@ -372,12 +562,72 @@ impl Backend {
         }
     }
 
-    /// Check out `branch` in one repo. The caller re-reads the row with
-    /// [`Backend::refresh`] once this returns.
-    pub fn checkout(&self, repo_id: &str, branch: &str) -> Result<()> {
+    /// Check out `branch`, applying `dirty_action` to any uncommitted changes.
+    /// Reports whether a stash was left behind or changes were carried along.
+    pub fn checkout_with(
+        &self,
+        repo_id: &str,
+        branch: &str,
+        dirty_action: DirtyAction,
+        include_untracked: bool,
+    ) -> Result<vantage_core::state::CheckoutResult> {
+        let path = self.known_path(repo_id)?;
+        Ok(self.runtime.block_on(checkout_target(
+            &self.runner,
+            &path,
+            branch,
+            dirty_action,
+            None,
+            include_untracked,
+        ))?)
+    }
+
+    /// Check out a commit directly, leaving HEAD detached at it.
+    pub fn checkout_commit(&self, repo_id: &str, sha: &str) -> Result<()> {
         let path = self.known_path(repo_id)?;
         self.runtime
-            .block_on(checkout_branch(&self.runner, &path, branch))?;
+            .block_on(ops::checkout_commit(&self.runner, &path, sha))?;
+        Ok(())
+    }
+
+    /// Whether `sha` still resolves to a commit in one repository. Commit
+    /// prompts re-check it before writing, since history can move while a
+    /// dialog is open.
+    pub fn commit_exists(&self, repo_id: &str, sha: &str) -> Result<bool> {
+        let path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(commit_exists(&self.runner, &path, sha))
+            .map_err(Into::into)
+    }
+
+    /// Check out `branch`, optionally stashing a dirty working tree first.
+    ///
+    /// `dirty_action` follows the engine: `Some("stash")` parks changes (with
+    /// `include_untracked` respected) and then switches; `Some("bring")`
+    /// re-applies them on the new branch. `None` is a plain checkout, so a
+    /// dirty-tree refusal comes back as a typed `Dirty` error.
+    pub fn checkout_with_dirty_action(
+        &self,
+        repo_id: &str,
+        branch: &str,
+        dirty_action: Option<&str>,
+        stash_message: Option<&str>,
+        include_untracked: bool,
+    ) -> Result<()> {
+        let path = self.known_path(repo_id)?;
+        let action = dirty_action
+            .map(DirtyAction::parse)
+            .unwrap_or(DirtyAction::Bring);
+        self.runtime
+            .block_on(checkout_target(
+                &self.runner,
+                &path,
+                branch,
+                action,
+                stash_message,
+                include_untracked,
+            ))
+            .map(|_| ())?;
         Ok(())
     }
 
@@ -393,17 +643,27 @@ impl Backend {
             .map_err(Into::into)
     }
 
-    /// Create `name` at `start_point` and check it out.
-    pub fn create_branch(&self, repo_id: &str, name: &str, start_point: &str) -> Result<()> {
+    /// Create `name` at `start_point`, check it out, and apply `dirty_action`
+    /// to any uncommitted changes in the working tree.
+    pub fn create_branch_with(
+        &self,
+        repo_id: &str,
+        name: &str,
+        start_point: &str,
+        dirty_action: DirtyAction,
+        include_untracked: bool,
+    ) -> Result<vantage_core::state::CheckoutResult> {
         let repo_path = self.known_path(repo_id)?;
-        self.runtime.block_on(create_branch(
+        Ok(self.runtime.block_on(create_branch_with_changes(
             &self.runner,
             &repo_path,
             name,
             Some(start_point),
             true,
-        ))?;
-        Ok(())
+            dirty_action,
+            None,
+            include_untracked,
+        ))?)
     }
 
     /// Rename the current branch.
@@ -427,6 +687,105 @@ impl Backend {
         Ok(self
             .runtime
             .block_on(delete_branch(&self.runner, &repo_path, name, force))?)
+    }
+
+    /// Every local tag, freshly read from git for one repository.
+    ///
+    /// Tag prompts use this to confirm the tag they were opened on still
+    /// exists before writing, and to reject a duplicate name.
+    pub fn tags(&self, repo_id: &str) -> Result<Vec<TagInfo>> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(list_tags(&self.runner, &repo_path))
+            .map_err(Into::into)
+    }
+
+    /// Create a tag at `target` (HEAD when empty), annotated only when a
+    /// message is given. Invalid or duplicate names surface git's own error.
+    pub fn create_tag(
+        &self,
+        repo_id: &str,
+        name: &str,
+        target: Option<&str>,
+        annotated: bool,
+        message: Option<&str>,
+    ) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(create_tag(
+            &self.runner,
+            &repo_path,
+            name,
+            target,
+            annotated,
+            message,
+        ))?;
+        Ok(())
+    }
+
+    // ---- worktrees -------------------------------------------------------
+
+    /// Create a worktree at `path` and return its canonical path.
+    pub fn create_worktree(
+        &self,
+        repo_id: &str,
+        path: &str,
+        source: &WorktreeBranchSource,
+    ) -> Result<String> {
+        let repo_path = self.known_path(repo_id)?;
+        let created = self.runtime.block_on(worktree_ops::add_worktree(
+            &self.runner,
+            &repo_path,
+            Path::new(path),
+            source,
+        ))?;
+        Ok(created.to_string_lossy().to_string())
+    }
+
+    /// Remove a worktree. A dirty checkout is refused (`Dirty`) unless
+    /// `force` is set; the UI asks for that second confirmation.
+    pub fn remove_worktree(&self, repo_id: &str, path: &str, force: bool) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(worktree_ops::remove_worktree(
+            &self.runner,
+            &repo_path,
+            Path::new(path),
+            force,
+        ))?;
+        Ok(())
+    }
+
+    /// Push one tag to `origin` by its fully-qualified refspec.
+    pub fn push_tag(&self, repo_id: &str, name: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(push_tag(&self.runner, &repo_path, name))?;
+        Ok(())
+    }
+
+    /// Push every local tag to `origin`.
+    pub fn push_all_tags(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(push_all_tags(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Delete a local tag. When it is still on `origin`, the first attempt
+    /// returns [`TagDeleteOutcome::ExistsOnRemote`] and nothing is deleted.
+    pub fn delete_tag(&self, repo_id: &str, name: &str, force: bool) -> Result<TagDeleteOutcome> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(delete_tag(&self.runner, &repo_path, name, force))?)
+    }
+
+    /// Drop metadata for worktrees whose folders are gone; returns what git
+    /// reported removing.
+    pub fn prune_worktrees(&self, repo_id: &str) -> Result<Vec<String>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(worktree_ops::prune_worktrees(&self.runner, &repo_path))?)
     }
 
     /// Create a fresh repository under `parent` and register it.
@@ -487,7 +846,7 @@ impl Backend {
         name: Option<&str>,
         cancel: &CancelToken,
         on_progress: impl Fn(String) + Send + Sync + 'static,
-    ) -> Result<()> {
+    ) -> Result<Repository> {
         let sink = vantage_core::Sink::new(move |event, payload| {
             if event != CLONE_PROGRESS_EVENT {
                 return;
@@ -508,8 +867,8 @@ impl Backend {
                 None,
                 Some(cancel),
             ))?;
-        self.add_repo(&path)?;
-        Ok(())
+        let repository = self.add_repo(&path)?;
+        Ok(repository)
     }
 
     /// Add one repository-relative path to `.gitignore`.
@@ -576,6 +935,39 @@ impl Backend {
         )?)
     }
 
+    /// Combined diff for an inclusive oldest..newest commit range.
+    pub fn commit_range(
+        &self,
+        repo_id: &str,
+        oldest: &str,
+        newest: &str,
+    ) -> Result<Vec<crate::model::CommitFile>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(details::commit_range_files(
+            &self.runtime,
+            &self.runner,
+            &repo_path,
+            oldest,
+            newest,
+        )?)
+    }
+
+    /// Cherry-pick commits onto the current branch, another branch, or a new
+    /// branch. A conflict is returned as an outcome with `conflicted = true`
+    /// and the operation left in progress for Continue/Abort.
+    pub fn cherry_pick(
+        &self,
+        repo_id: &str,
+        shas: &[String],
+        target: CherryPickTarget,
+    ) -> Result<CherryPickOutcome> {
+        let repo_path = self.known_path(repo_id)?;
+        let shas = shas.to_vec();
+        Ok(self
+            .runtime
+            .block_on(ops::cherry_pick(&self.runner, &repo_path, &shas, target))?)
+    }
+
     /// Merge `target` into the checked-out branch. Returns whether git stopped
     /// on conflicts, in which case the tree is left for the user to resolve.
     pub fn merge(&self, repo_id: &str, target: &str) -> Result<bool> {
@@ -584,6 +976,71 @@ impl Backend {
             self.runtime
                 .block_on(merge_into_current(&self.runner, &repo_path, target))?;
         Ok(outcome.conflicted)
+    }
+
+    /// Replay the current branch's commits on top of `target`.
+    ///
+    /// Returns whether the rebase paused on conflicts and whether the rewritten
+    /// branch now needs a force push. A paused rebase is finished with
+    /// [`Backend::continue_operation`] or abandoned with
+    /// [`Backend::abort_operation`].
+    pub fn rebase(&self, repo_id: &str, target: &str) -> Result<RebaseOutcome> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(rebase_onto(&self.runner, &repo_path, target))?)
+    }
+
+    /// What a squash merge of `branch` into the current branch would fold:
+    /// the commit count and the prepared commit message.
+    pub fn squash_merge_plan(&self, repo_id: &str, branch: &str) -> Result<SquashMergePlan> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(prepare_squash_merge(&self.runner, &repo_path, branch))?)
+    }
+
+    /// Squash `branch` into the current branch and commit the result with
+    /// `message`. Returns whether git stopped on conflicts.
+    pub fn squash_merge(&self, repo_id: &str, branch: &str, message: &str) -> Result<bool> {
+        let repo_path = self.known_path(repo_id)?;
+        let outcome =
+            self.runtime
+                .block_on(squash_merge(&self.runner, &repo_path, branch, message))?;
+        Ok(outcome.conflicted)
+    }
+
+    /// Commit a resolved squash merge with its prepared message.
+    pub fn squash_merge_continue(&self, repo_id: &str, message: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(squash_merge_continue(&self.runner, &repo_path, message))?;
+        Ok(())
+    }
+
+    /// Abandon a conflicted squash merge, restoring the branch to HEAD.
+    pub fn squash_merge_abort(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(squash_merge_abort(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Force push the current branch with `--force-with-lease`.
+    pub fn force_push(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(force_push_with_lease(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Whether the current branch's upstream has commits it lacks, which is
+    /// when a normal push is rejected after a history rewrite.
+    pub fn push_needs_force(&self, repo_id: &str) -> Result<bool> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(push_requires_force(&self.runner, &repo_path))?)
     }
 
     /// Fetch, then merge `origin/<default>` into the current branch.
@@ -600,6 +1057,40 @@ impl Backend {
             &format!("origin/{default}"),
         ))?;
         Ok(outcome.conflicted)
+    }
+
+    /// Every unmerged path in the repository, with the index stages git
+    /// recorded for it (base/ours/theirs). Drives the conflict dialog.
+    pub fn conflicts(&self, repo_id: &str) -> Result<Vec<ConflictEntry>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(ops::conflict_entries(&self.runner, &repo_path))?)
+    }
+
+    /// Resolve one conflicted path by taking `side`'s version and staging it.
+    /// A deletion conflict removes the file instead.
+    pub fn resolve_conflict(&self, repo_id: &str, path: &str, side: ConflictSide) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::resolve_conflict(&self.runner, &repo_path, path, side))?;
+        Ok(())
+    }
+
+    /// Finish the in-progress merge/rebase/cherry-pick/revert/am.
+    pub fn continue_operation(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::continue_operation(&self.runner, &repo_path))?;
+        Ok(())
+    }
+
+    /// Abandon the in-progress merge/rebase/cherry-pick/revert/am.
+    pub fn abort_operation(&self, repo_id: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::abort_operation(&self.runner, &repo_path))?;
+        Ok(())
     }
 
     /// The browser page for the repository's `origin`, when it is a hosted one.
@@ -620,6 +1111,54 @@ impl Backend {
             None => url,
         };
         Ok(Some(page))
+    }
+
+    /// Global and (when a repository is given) repository-local Git identity.
+    pub fn read_identity(&self, repo_id: Option<&str>) -> Result<GitIdentity> {
+        let path = repo_id.map(|id| self.known_path(id)).transpose()?;
+        self.runtime
+            .block_on(git_identity::read_identity(&self.runner, path.as_deref()))
+            .map_err(Into::into)
+    }
+
+    /// Write `user.name` / `user.email` at the chosen scope. `None` clears the
+    /// key, which for the repository scope restores the global value.
+    pub fn write_identity(
+        &self,
+        repo_id: Option<&str>,
+        scope: IdentityScope,
+        name: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<()> {
+        let path = repo_id.map(|id| self.known_path(id)).transpose()?;
+        self.runtime
+            .block_on(git_identity::write_identity(
+                &self.runner,
+                path.as_deref(),
+                scope,
+                name,
+                email,
+            ))
+            .map_err(Into::into)
+    }
+
+    /// The `origin` URL for a repository, if it has one.
+    pub fn remote_url(&self, repo_id: &str) -> Result<Option<String>> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(vantage_core::git::refs::get_remote_url(
+                &self.runner,
+                &repo_path,
+            ))?)
+    }
+
+    /// Add or replace the `origin` URL for a repository.
+    pub fn set_remote_url(&self, repo_id: &str, url: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(set_origin_url(&self.runner, &repo_path, url))?;
+        Ok(())
     }
 
     /// Create a commit that undoes `sha`, leaving history intact.
@@ -673,6 +1212,7 @@ impl Backend {
         staged: bool,
         status: FileChangeStatus,
         orig_path: Option<&str>,
+        options: crate::model::DiffOptions,
     ) -> Result<(Vec<PreviewLine>, bool)> {
         let repo_path = self.known_path(repo_id)?;
         details::file_preview(
@@ -683,6 +1223,7 @@ impl Backend {
             staged,
             status,
             orig_path,
+            options,
         )
     }
 
@@ -697,6 +1238,7 @@ impl Backend {
         paths: &[String],
         summary: &str,
         body: Option<&str>,
+        no_verify: bool,
     ) -> Result<String> {
         let repo_path = self.known_path(repo_id)?;
         let summary = summary.to_string();
@@ -704,7 +1246,16 @@ impl Backend {
         let paths = paths.to_vec();
         let amended = self.runtime.block_on(async {
             ops::stage_paths(&self.runner, &repo_path, &paths).await?;
-            ops::amend_commit(&self.runner, &repo_path, &paths, &summary, body.as_deref()).await
+            ops::amend_commit_with_options(
+                &self.runner,
+                &repo_path,
+                &paths,
+                &summary,
+                body.as_deref(),
+                None,
+                no_verify,
+            )
+            .await
         })?;
         Ok(amended.short)
     }
@@ -722,13 +1273,24 @@ impl Backend {
 
     /// Put the working tree aside under a message.
     pub fn stash_all(&self, repo_id: &str, message: Option<&str>) -> Result<()> {
+        self.stash_workspace(repo_id, message, true)
+    }
+
+    /// Stash uncommitted changes, optionally including untracked files.
+    /// Nothing to stash is not an error.
+    pub fn stash_workspace(
+        &self,
+        repo_id: &str,
+        message: Option<&str>,
+        include_untracked: bool,
+    ) -> Result<()> {
         let repo_path = self.known_path(repo_id)?;
         let message = message.map(str::to_string);
         self.runtime.block_on(stash_push(
             &self.runner,
             &repo_path,
             message.as_deref(),
-            true,
+            include_untracked,
         ))?;
         Ok(())
     }
@@ -751,25 +1313,140 @@ impl Backend {
         Ok(())
     }
 
+    /// Backup refs and trash entries that can be recovered for one repository.
+    pub fn recovery(&self, repo_id: &str) -> Result<(Vec<BackupInfo>, Vec<TrashEntry>)> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(async {
+            let backups = ops::list_backups(&self.runner, &repo_path).await?;
+            let trash = ops::list_trash(&self.runner, &repo_path).await?;
+            Ok((backups, trash))
+        })
+    }
+
+    /// Restore one backup ref / trash snapshot. History backups require a
+    /// clean tree; discards restore only the paths they captured.
+    pub fn restore_backup(&self, repo_id: &str, backup_ref: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::restore_backup(&self.runner, &repo_path, backup_ref))?;
+        Ok(())
+    }
+
+    /// Delete one backup ref, its metadata and any trash it owns.
+    pub fn delete_backup(&self, repo_id: &str, backup_ref: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(ops::delete_backup(&self.runner, &repo_path, backup_ref))?;
+        Ok(())
+    }
+
+    /// Prune backups older than 30 days; returns how many were removed.
+    pub fn prune_backups(&self, repo_id: &str) -> Result<usize> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(ops::prune_old_backups(&self.runner, &repo_path)))
+    }
+
+    /// Move one trashed untracked file back to its repository path.
+    pub fn restore_trash(
+        &self,
+        repo_id: &str,
+        trash_id: &str,
+        original_path: &str,
+        overwrite: bool,
+    ) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(ops::restore_trash(
+            &self.runner,
+            &repo_path,
+            trash_id,
+            original_path,
+            overwrite,
+        ))?;
+        Ok(())
+    }
+
+    /// Permanently delete one trashed untracked file.
+    pub fn delete_trash(&self, repo_id: &str, trash_id: &str, original_path: &str) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime.block_on(ops::delete_trash(
+            &self.runner,
+            &repo_path,
+            trash_id,
+            original_path,
+        ))?;
+        Ok(())
+    }
+
+    /// Folder that holds this repository's trashed untracked files.
+    pub fn trash_dir(&self, repo_id: &str) -> Result<PathBuf> {
+        let repo_path = self.known_path(repo_id)?;
+        let git_dir = self
+            .runtime
+            .block_on(ops::get_real_git_dir(&self.runner, &repo_path))?;
+        let trash = git_dir.join("vantage-trash");
+        std::fs::create_dir_all(&trash).context("create the trash folder")?;
+        Ok(trash)
+    }
+
     /// Undo the tip commit of a repository, keeping its changes staged.
     ///
-    /// Refuses when the commit is already on a remote branch: undoing it there
-    /// would rewrite published history. The engine also writes a backup ref
-    /// before resetting, so the commit is never silently lost.
+    /// The engine refuses when the commit is already on a remote branch
+    /// (undoing it there would rewrite published history) and writes a backup
+    /// ref before resetting, so the commit is never silently lost.
     pub fn undo_commit(&self, repo_id: &str) -> Result<()> {
         let repo_path = self.known_path(repo_id)?;
-        let pushed =
-            self.runtime
-                .block_on(is_commit_on_remote(&self.runner, &repo_path, "HEAD"))?;
-        if pushed {
-            return Err(anyhow!(
-                "This commit is already on the remote. Undoing it would rewrite \
-                 published history — revert it instead."
-            ));
-        }
         self.runtime
             .block_on(ops::undo_last_commit(&self.runner, &repo_path))?;
         Ok(())
+    }
+
+    /// Squash every commit from HEAD back through `up_to` (inclusive) into one
+    /// commit with the given message. Returns the new commit's short SHA.
+    ///
+    /// The engine refuses dirty trees, in-progress operations, merge commits,
+    /// the initial commit, published commits and non-linear ranges.
+    pub fn squash_commits(
+        &self,
+        repo_id: &str,
+        up_to: &str,
+        summary: &str,
+        body: Option<&str>,
+    ) -> Result<String> {
+        let repo_path = self.known_path(repo_id)?;
+        let up_to = up_to.to_string();
+        let summary = summary.to_string();
+        let body = body
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let squashed = self.runtime.block_on(ops::squash_commits(
+            &self.runner,
+            &repo_path,
+            &up_to,
+            &summary,
+            body.as_deref(),
+        ))?;
+        Ok(squashed.short)
+    }
+
+    /// Move one local commit one place up (newer) or down (older) in the
+    /// current branch's linear history. Returns the new tip's short SHA.
+    ///
+    /// Runs a non-interactive `git rebase -i` sequence edit; conflicts abort
+    /// and restore the original history.
+    pub fn move_commit(&self, repo_id: &str, sha: &str, up: bool) -> Result<String> {
+        let repo_path = self.known_path(repo_id)?;
+        let direction = if up {
+            ops::MoveDirection::Up
+        } else {
+            ops::MoveDirection::Down
+        };
+        let moved =
+            self.runtime
+                .block_on(ops::move_commit(&self.runner, &repo_path, sha, direction))?;
+        Ok(moved.short)
     }
 
     /// Stage or unstage every path in one repository, in a single git call.
@@ -810,40 +1487,87 @@ impl Backend {
         })
     }
 
-    /// Commit `paths` with `summary` as the message, using the repository's own
-    /// git identity.
+    /// Commit with the composer's extras: co-authors, trailer lines
+    /// (`Signed-off-by` and friends) and the empty-commit opt-in.
     ///
-    /// Returns the short SHA so the UI can name the commit it just created. The
-    /// engine does the staging, identity validation and conflict checks; this
-    /// adapter only moves the call off the UI thread.
-    pub fn commit(
+    /// Returns the short SHA so the UI can name the commit it just created.
+    /// The engine does the staging, identity validation and conflict checks;
+    /// this adapter only moves the call off the UI thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_extended(
         &self,
         repo_id: &str,
         paths: &[String],
         summary: &str,
         body: Option<&str>,
+        co_authors: &[String],
+        trailers: &[String],
+        allow_empty: bool,
+        no_verify: bool,
     ) -> Result<String> {
         let repo_path = self.known_path(repo_id)?;
         let summary = summary.to_string();
         let body = body.map(str::to_string);
         let paths = paths.to_vec();
+        let co_authors = co_authors.to_vec();
+        let extras = ops::CommitExtras {
+            trailers: trailers.to_vec(),
+            allow_empty,
+        };
         let committed = self.runtime.block_on(async {
             // Assert the index from the caller's list before committing. Each
             // tick stage runs as its own git process, so one can still be in
             // flight when the commit starts; without this the engine would see
             // that path as unselected and silently leave it behind.
-            ops::stage_paths(&self.runner, &repo_path, &paths).await?;
-            ops::commit(
+            if !paths.is_empty() {
+                ops::stage_paths(&self.runner, &repo_path, &paths).await?;
+            }
+            ops::commit_with_options_and_extras(
                 &self.runner,
                 &repo_path,
                 &paths,
                 &summary,
                 body.as_deref(),
-                &[],
+                &co_authors,
+                None,
+                &extras,
+                no_verify,
             )
             .await
         })?;
         Ok(committed.short)
+    }
+
+    /// Effective Git identity for one repository, with the config layer each
+    /// value came from (repo, global, system or unset).
+    pub fn identity(&self, repo_id: &str) -> Result<vantage_core::git::identity::GitIdentity> {
+        let repo_path = self.known_path(repo_id)?;
+        Ok(self
+            .runtime
+            .block_on(vantage_core::git::identity::read_identity(
+                &self.runner,
+                Some(&repo_path),
+            ))?)
+    }
+
+    /// Set (or clear, with `None`) the repository-local `user.name` and
+    /// `user.email`. The global identity is never touched.
+    pub fn set_repo_identity(
+        &self,
+        repo_id: &str,
+        name: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        self.runtime
+            .block_on(vantage_core::git::identity::write_identity(
+                &self.runner,
+                Some(&repo_path),
+                vantage_core::git::identity::IdentityScope::Repo,
+                name,
+                email,
+            ))?;
+        Ok(())
     }
 
     /// Stage or unstage one file, addressed by its repository-relative path.
@@ -863,6 +1587,33 @@ impl Backend {
                 repo_path.display()
             )
         })
+    }
+
+    /// Stage, unstage or discard selected lines of one file.
+    ///
+    /// The engine re-reads the authoritative diff for the tree being changed,
+    /// verifies every selected line still matches, and applies the synthesized
+    /// patch atomically: a failure changes nothing. A line-level discard keeps
+    /// a backup ref, exactly like a whole-file discard.
+    pub fn partial_lines(
+        &self,
+        repo_id: &str,
+        path: &str,
+        selection: &[SelectedLine],
+        action: ops::PartialAction,
+    ) -> Result<()> {
+        let repo_path = self.known_path(repo_id)?;
+        let result = self.runtime.block_on(ops::partial_lines(
+            &self.runner,
+            &repo_path,
+            path,
+            selection,
+            action,
+            false,
+        ));
+        result
+            .map(|_| ())
+            .with_context(|| format!("update the selected lines of `{path}`"))
     }
 
     /// Vantage groups live in `PersistedState.extra` under [`EXTRA_KEY`]:
@@ -936,6 +1687,20 @@ impl Backend {
         }
     }
 
+    /// Apply a low-priority mutation through the same persistence handle as
+    /// [`Backend::update_now`], coalesced with nearby writes.
+    fn update_debounced<F>(&self, update: F) -> Result<()>
+    where
+        F: FnOnce(&mut PersistedState) -> Result<(), vantage_core::AppError> + Send + 'static,
+    {
+        match &self.persistence {
+            Some(persistence) => persistence
+                .update_debounced(update)
+                .context("save the workspace state"),
+            None => repos::update_state_debounced(update).context("save the workspace state"),
+        }
+    }
+
     /// Move grouping settings written under the pre-rename key to
     /// [`EXTRA_KEY`], once, at startup.
     ///
@@ -968,13 +1733,25 @@ impl Backend {
     /// The status is queried for the real checked-out HEAD (`None` for both
     /// target branch and marker): Vantage shows the working tree, not the
     /// tracked branch Vantage's panes may be pinned to.
+    ///
+    /// This uses the full snapshot rather than [`query_repo_overview`]: the
+    /// row now carries an in-progress merge/rebase/cherry-pick/revert, which
+    /// the operation banner and the commit guard read.
+    ///
+    /// [`query_repo_overview`]: vantage_core::git::status::query_repo_overview
     fn map_entry(&self, entry: &RepoEntry, group: String) -> Result<Repository, String> {
         let path = PathBuf::from(&entry.path);
-        let snapshot = self
-            .runtime
-            .block_on(query_repo_overview(&self.runner, &entry.id, &path));
+        // The full snapshot includes the in-progress operation marker, which
+        // drives the merge/cherry-pick Continue/Abort banner.
+        let snapshot = self.runtime.block_on(query_repo_status_snapshot(
+            &self.runner,
+            &entry.id,
+            &path,
+            None,
+            None,
+        ));
         if let Some(error) = snapshot.status.error.as_deref() {
-            return Err(format!("{}: {error}", entry.name));
+            return Err(format!("{}: {error}", entry.display_name()));
         }
         Ok(repo_map::map_repo(
             &self.runtime,
@@ -1101,6 +1878,20 @@ fn sets_groups_in(
     state.extra.remove(LEGACY_EXTRA_KEY);
 }
 
+/// Build the Git overrides persisted in settings. An explicit proxy wins over
+/// the detected system proxy; the credential helper is only set when enabled.
+fn build_git_config(settings: &UiSettings, detected_proxy: Option<String>) -> GitConfig {
+    let proxy = config::sanitize_proxy(&settings.git_proxy)
+        .or_else(|| detected_proxy.as_deref().and_then(config::sanitize_proxy));
+    let credential_helper = settings
+        .use_git_credential_manager
+        .then(|| "manager".to_string());
+    GitConfig {
+        proxy,
+        credential_helper,
+    }
+}
+
 /// Store the v2 preferences inside the shared `vantage` object, preserving
 /// groups, assignments and any future keys.
 fn sets_ui_settings_in(state: &mut PersistedState, settings: &UiSettings) -> Result<()> {
@@ -1167,6 +1958,67 @@ fn groups_section_is_empty(section: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_and_remote_round_trip_for_a_workspace_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let backend = Backend::with_state_path(dir.path().join("state.json")).unwrap();
+        backend
+            .runtime
+            .block_on(backend.runner.run_write(&repo_path, &["init"], 10))
+            .unwrap();
+        let repo = backend.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let id = repo.id;
+
+        // Repository scope only: the test must never rewrite the machine's
+        // global git identity.
+        backend
+            .write_identity(
+                Some(&id),
+                IdentityScope::Repo,
+                Some("Temp Author"),
+                Some("temp@example.com"),
+            )
+            .unwrap();
+        let identity = backend.read_identity(Some(&id)).unwrap();
+        assert_eq!(identity.local_name.as_deref(), Some("Temp Author"));
+        assert_eq!(identity.local_email.as_deref(), Some("temp@example.com"));
+        assert_eq!(identity.name_source, "repo");
+
+        assert_eq!(backend.remote_url(&id).unwrap(), None);
+        backend
+            .set_remote_url(&id, "https://example.com/owner/repo.git")
+            .unwrap();
+        assert_eq!(
+            backend.remote_url(&id).unwrap(),
+            Some("https://example.com/owner/repo.git".to_string())
+        );
+        assert!(
+            backend.set_remote_url(&id, "").is_err(),
+            "an empty URL must be refused"
+        );
+        assert_eq!(
+            backend.remote_url(&id).unwrap(),
+            Some("https://example.com/owner/repo.git".to_string())
+        );
+
+        backend
+            .write_identity(Some(&id), IdentityScope::Repo, None, None)
+            .unwrap();
+        assert_eq!(backend.read_identity(Some(&id)).unwrap().local_name, None);
+    }
+
+    #[test]
+    fn absolute_time_label_is_a_readable_local_stamp() {
+        // 2023-11-14T22:13:20Z; the local date may shift a few hours either
+        // way, but never out of the year.
+        let label = absolute_time_label(1_700_000_000);
+        assert!(label.starts_with("2023-"), "{label}");
+        assert_eq!(label.len(), "2023-11-14 22:13".len(), "{label}");
+        assert!(label.contains(':'), "{label}");
+    }
 
     #[test]
     fn groups_round_trip_through_the_state_extra() {
@@ -1313,6 +2165,8 @@ mod tests {
         let mut state = PersistedState::default();
         let settings = UiSettings {
             theme: crate::settings::ThemeChoice::Dark,
+            diff_ignore_whitespace: true,
+            diff_context: crate::model::DiffContext::WholeFile,
             ..UiSettings::default()
         };
         sets_ui_settings_in(&mut state, &settings).unwrap();
@@ -1326,6 +2180,11 @@ mod tests {
         assert_eq!(groups_from(&state).0, ["SE".to_string()]);
         let loaded = UiSettings::from_state(&state);
         assert_eq!(loaded.theme, crate::settings::ThemeChoice::Dark);
+        assert!(
+            loaded.diff_ignore_whitespace,
+            "diff controls survive a write and reload"
+        );
+        assert_eq!(loaded.diff_context, crate::model::DiffContext::WholeFile);
     }
 
     #[test]
@@ -1464,6 +2323,159 @@ mod tests {
         );
     }
 
+    struct TempGitRepo {
+        path: PathBuf,
+    }
+
+    impl TempGitRepo {
+        fn new(name: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "vantage_backend_git_{name}_{}_{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            let repo = Self { path };
+            repo.git(&["init", "-b", "main"]);
+            repo.git(&["config", "user.name", "Vantage Test"]);
+            repo.git(&["config", "user.email", "vantage@test.local"]);
+            repo.git(&["config", "commit.gpgsign", "false"]);
+            // Keep the fixture hermetic when the machine sets a global
+            // `core.hooksPath` for its own repositories.
+            repo.git(&["config", "core.hooksPath", ".git/hooks"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let (ok, stdout, stderr) = self.git_try(args);
+            assert!(ok, "git {args:?} failed: {stderr}");
+            stdout
+        }
+
+        fn git_try(&self, args: &[&str]) -> (bool, String, String) {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&self.path)
+                .output()
+                .expect("git runs");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            )
+        }
+
+        fn commit(&self, file: &str, contents: &str, message: &str) -> String {
+            std::fs::write(self.path.join(file), contents).unwrap();
+            self.git(&["add", file]);
+            self.git(&["commit", "-m", message]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn temp_backend(name: &str) -> (Backend, PathBuf) {
+        let dir = temp_state_dir(name);
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        (backend, dir)
+    }
+
+    #[test]
+    fn checkout_commit_detaches_and_checkout_returns() {
+        let repo = TempGitRepo::new("checkout");
+        let first = repo.commit("a.txt", "one\n", "first");
+        repo.commit("a.txt", "two\n", "second");
+
+        let (backend, state) = temp_backend("checkout");
+        let row = backend.add_repo(repo.path.to_str().unwrap()).unwrap();
+
+        backend.checkout_commit(&row.id, &first).unwrap();
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), first);
+        let (ok, _, _) = repo.git_try(&["symbolic-ref", "-q", "HEAD"]);
+        assert!(!ok, "checkout_commit leaves HEAD detached");
+        assert_eq!(
+            std::fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert!(backend.commit_exists(&row.id, &first).unwrap());
+        assert!(
+            !backend
+                .commit_exists(&row.id, "0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            "a SHA outside the repository must not exist"
+        );
+
+        backend
+            .checkout_with(&row.id, "main", DirtyAction::Bring, false)
+            .unwrap();
+        assert_eq!(repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert_eq!(
+            std::fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "two\n"
+        );
+
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn undo_commit_refuses_pushed_tips_and_undoes_local_ones() {
+        let repo = TempGitRepo::new("undo");
+        repo.commit("a.txt", "one\n", "first");
+        let second = repo.commit("a.txt", "two\n", "second");
+
+        let bare = repo.path.with_file_name(format!(
+            "{}-bare",
+            repo.path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&bare).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        repo.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.git(&["push", "-u", "origin", "main"]);
+
+        let (backend, state) = temp_backend("undo");
+        let row = backend.add_repo(repo.path.to_str().unwrap()).unwrap();
+
+        let error = backend
+            .undo_commit(&row.id)
+            .expect_err("a published tip must not be undone");
+        assert!(
+            error.to_string().contains("already on the remote"),
+            "{error:#}"
+        );
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]),
+            second,
+            "the refused undo leaves the tip alone"
+        );
+
+        repo.commit("a.txt", "three\n", "third");
+        backend
+            .undo_commit(&row.id)
+            .expect("a local tip can be undone");
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), second);
+        let status = repo.git(&["status", "--porcelain"]);
+        assert!(
+            status.contains("M  a.txt"),
+            "the undone change is staged again: {status}"
+        );
+
+        std::fs::remove_dir_all(&bare).ok();
+        std::fs::remove_dir_all(&state).ok();
+    }
+
     fn temp_state_dir(name: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1501,6 +2513,49 @@ mod tests {
     }
 
     #[test]
+    fn git_overrides_follow_proxy_and_credential_settings() {
+        let settings = UiSettings {
+            git_proxy: " http://proxy.local:8080 ".to_string(),
+            use_git_credential_manager: true,
+            ..UiSettings::default()
+        };
+        let config = build_git_config(&settings, Some("http://system:1".to_string()));
+        assert_eq!(config.proxy.as_deref(), Some("http://proxy.local:8080"));
+        assert_eq!(config.credential_helper.as_deref(), Some("manager"));
+
+        let defaults = UiSettings::default();
+        let config = build_git_config(&defaults, Some("http://system:1".to_string()));
+        assert_eq!(
+            config.proxy.as_deref(),
+            Some("http://system:1"),
+            "an empty setting falls back to the detected system proxy"
+        );
+        assert_eq!(config.credential_helper, None);
+        assert!(
+            !defaults.update_submodules_on_sync,
+            "submodule updates on sync stay opt-in"
+        );
+    }
+
+    #[test]
+    fn saving_git_settings_reconfigures_the_runner() {
+        let dir = temp_state_dir("git_config_runner");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let settings = UiSettings {
+            git_proxy: "http://proxy.local:9999".to_string(),
+            use_git_credential_manager: true,
+            ..UiSettings::default()
+        };
+        backend.set_ui_settings(&settings).unwrap();
+
+        let config = backend.runner.git_config();
+        assert_eq!(config.proxy.as_deref(), Some("http://proxy.local:9999"));
+        assert_eq!(config.credential_helper.as_deref(), Some("manager"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn set_groups_reports_a_failed_state_write() {
         let dir = temp_state_dir("failed_save");
         let blocker = dir.join("not-a-directory");
@@ -1516,5 +2571,129 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_repository_mid_merge_carries_its_operation() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| !out.status.success())
+            .unwrap_or(true)
+        {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+
+        let dir = temp_state_dir("operation");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Vantage Test"]);
+        git(&["config", "user.email", "vantage@test.local"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("shared.txt"), "feature\n").unwrap();
+        git(&["commit", "-q", "-am", "feature"]);
+        git(&["checkout", "-q", "main"]);
+        std::fs::write(repo.join("shared.txt"), "main\n").unwrap();
+        git(&["commit", "-q", "-am", "main"]);
+
+        // Leave the repository paused on a merge conflict (MERGE_HEAD exists).
+        let merge = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["merge", "feature"])
+            .output()
+            .expect("run git");
+        assert!(!merge.status.success(), "the merge must conflict");
+
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let mapped = backend.add_repo(repo.to_str().unwrap()).unwrap();
+        assert_eq!(
+            mapped.operation,
+            Some(vantage_core::state::OperationKind::Merge),
+            "the row must carry the in-progress merge for the banner"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn known_repo_id_resolves_a_subdirectory_to_its_repository() {
+        let dir = temp_state_dir("known_repo");
+        let repo = dir.join("alpha");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let path = dir.join("state.json");
+        let state = PersistedState {
+            repos: vec![RepoEntry {
+                id: "repo-1".to_string(),
+                path: repo.to_string_lossy().to_string(),
+                name: "alpha".to_string(),
+                alias: None,
+                branch: None,
+                pinned: false,
+                order: 1,
+                marker: None,
+                notes: Vec::new(),
+                last_opened_at: None,
+            }],
+            ..PersistedState::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+        let backend = Backend::with_state_path(path).unwrap();
+
+        assert_eq!(backend.known_repo_id(&repo).as_deref(), Some("repo-1"));
+        assert_eq!(
+            backend.known_repo_id(&repo.join("src")).as_deref(),
+            Some("repo-1"),
+            "a folder inside a repository opens that repository"
+        );
+        assert_eq!(backend.known_repo_id(&dir), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_env_overlay_loads_once_and_clears_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::with_state_path(dir.path().join("state.json")).unwrap();
+        assert!(backend.hook_env().is_empty(), "off by default");
+
+        let mut settings = UiSettings {
+            load_shell_env: true,
+            shell_path: "/bin/sh".to_string(),
+            ..UiSettings::default()
+        };
+        backend.sync_hook_env(&settings);
+        let loaded = backend.hook_env();
+        assert!(
+            loaded.iter().any(|(key, _)| key == "PATH"),
+            "expected PATH from /bin/sh in the loaded overlay"
+        );
+
+        settings.load_shell_env = false;
+        backend.sync_hook_env(&settings);
+        assert!(
+            backend.hook_env().is_empty(),
+            "disabling must clear the overlay"
+        );
     }
 }

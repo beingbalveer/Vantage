@@ -13,8 +13,7 @@ crates/
 │       ├── repos.rs     repository inventory and workspace state load/save
 │       ├── persist.rs   state-file location, atomic writes, corruption recovery
 │       ├── state.rs     persisted schema and shared status/commit types
-│       ├── watch.rs     engine-level watcher/auto-fetch helpers (not used by the GPUI app)
-│       └── …            detect, triage, events, error
+│       └── …            detect, events, error, shell_env
 └── vantage/             GPUI desktop application
     ├── assets/          bundled fonts, Lucide icons and the Vantage mark
     └── src/
@@ -22,10 +21,10 @@ crates/
         ├── app.rs       VantageApp state, actions, root render and modals
         ├── root.rs      window root that renders VantageApp as a child entity
         ├── backend/     engine adapter, repository mapping and detail queries
-        ├── views/       sidebar, top bar, viewport, inspector and modals
+        ├── views/       dashboard, workbench, rail, drawer, status bar, inspector and modals
         ├── ui/          design system primitives
         ├── settings.rs  typed v2 preferences and diagnostics
-        ├── watcher.rs   working-tree watcher
+        ├── watcher.rs   working-tree and Git-metadata watcher
         ├── model.rs     UI view model
         ├── theme.rs     light and dark palettes, fonts and type scale
         ├── icons.rs     embedded SVG/PNG asset source
@@ -50,6 +49,11 @@ composes the pieces. No view reaches into another view module directly.
 
 | Module | Role |
 |---|---|
+| `views/dashboard.rs` | Overview page: header search, group filter row, live summary and repository tile grid. It also paints the repository drawer shell. |
+| `views/workbench.rs` | Full-screen repository view: toolbar, section tabs, changes/diff, commits, branches and pull requests. |
+| `views/rail.rs` | 48 px activity rail with the three destinations and the Settings entry. |
+| `views/repo_drawer.rs` | Repository detail drawer over the overview: header, sync banner, commits, local changes, commit composer and actions. |
+| `views/status_bar.rs` | 24 px window status bar: workspace health, fetch freshness and build version. |
 | `views/viewport.rs` | Scroll shell, section switch (`Overview`/`Attention` show the table, `Changes` shows pending changes), empty state and scan-error banner. |
 | `views/repo_table.rs` | Repository list grouped by workspace, with the summary filter strip, row status/sync cells and sort order. |
 | `views/pending_changes.rs` | Cross-repository changed-file list with per-repo totals. |
@@ -127,10 +131,12 @@ instead of hand-rolling it; helpers that only one view uses stay beside that vie
 - Each scanned repository root is watched recursively. Events are collected on
   notify's own thread into a shared set; the render thread only drains that set
   on its timer, so it does not wait on filesystem events.
-- The callback accepts create, modify and remove events. Any event whose path
-  contains a `.git` component is ignored; this covers both the `.git` directory
-  and the `.git` file used by worktrees and submodules, and prevents Vantage's
-  own status calls (which refresh the index) from marking the repository dirty.
+- The callback accepts create, modify and remove events. Working-tree paths
+  under VCS internals are ignored, while a curated set of Git metadata paths is
+  matched first: `HEAD`, `index`, `packed-refs`, fetch and operation markers,
+  and anything under `refs/` or `worktrees/`. This covers both the `.git`
+  directory and the `.git` file used by worktrees and submodules, while object
+  and reflog writes stay ignored.
 - A changed path is mapped back to the watched root that contains it, and that
   root is added to the dirty set.
 - `VantageApp` polls the dirty set every 700 ms, drains it and calls
@@ -146,14 +152,16 @@ instead of hand-rolling it; helpers that only one view uses stay beside that vie
 
 Limits worth knowing:
 
-- Changes made under `.git` by another program (commits, refs, index updates)
-  do not wake the watcher. They appear on window activation, a manual refresh,
-  or the next auto-fetch.
+- Git metadata is matched selectively: commits, ref moves and index updates
+  wake the watcher, but other writes under `.git` (objects, logs) do not.
+  Anything missed appears on window activation, a manual refresh, or the next
+  auto-fetch.
 - `notify` is the platform backend; directory event semantics differ by OS.
   Vantage only depends on "some path under this root changed".
-- Watch registration errors are ignored. A root that does not exist yet is
-  skipped, and if the watcher cannot be created the app still scans on demand
-  and on activation.
+- Watch registration errors are collected and shown as a toast (for example an
+  exhausted inotify limit); a root that does not exist yet is skipped. If the
+  watcher cannot be created at all, the app still scans on demand and on
+  activation.
 
 ## State
 
@@ -245,12 +253,12 @@ repository; avatar images and workspace state are the app's other writes.
 | Workspace | Add validates a work tree with Git, then persists it. New repository runs `git init -b <defaultBranch>` and optionally seeds `.gitignore`. Clone runs `git clone` and registers the result. Forget removes the entry only; the folder and history stay. |
 | Staging | Stage or unstage one path, or the whole list, with literal pathspecs. Stage-all is one Git call, not a loop. |
 | Commit | Only ticked paths are committed. The backend stages that exact list, then `git commit --only -- <paths>`; core checks for unresolved conflicts and a usable commit identity first. A failure leaves the message in place for a retry. Success records the short SHA for the Undo strip. |
-| Amend | Rewrites the tip: selected paths are staged, a backup ref is written, then `git commit --amend --only -- <paths>`. The app sends the typed subject; the commit body is not currently passed. Core refuses while a merge, rebase, cherry-pick or revert is in progress. |
+| Amend | Rewrites the tip: selected paths are staged, a backup ref is written, then `git commit --amend --only -- <paths>`. The app sends the typed subject and body: an untouched description keeps HEAD's body, an explicitly empty one clears it, and edited text replaces it. A ticked file is optional, so a message-only amend works. Core refuses while a merge, rebase, cherry-pick or revert is in progress. |
 | Undo | The strip is offered while the row reports unpushed commits (`ahead_count > 0`). The session record makes it appear immediately after committing, before the row list catches up. The backend refuses a commit that is already on a remote; core writes a backup ref, then runs `git reset --soft HEAD~1`, leaving its changes staged. |
 | Reset | Confirmed first, then the branch tip moves to a commit with `git reset --hard <sha>`. The backend refuses when the working tree is dirty; a backup ref of the old `HEAD` is written first. |
 | Discard | One file or every changed path. Tracked changes are backed up as a stash and restored with `git checkout HEAD --`; untracked files are moved to `<git-dir>/vantage-trash/<id>`. |
 | Stash | Stash all changes including untracked files with `git stash push -u`. The stash dialog lists entries and can pop or drop one; the repository menu can also pop the newest. |
-| Branches | Check out an existing branch; create at a start point and check it out; rename; delete with the non-forcing `git branch -d`, so Git refuses unmerged work. |
+| Branches | Check out an existing branch; create at a start point and check it out; rename; delete with `git branch -d`, and when Git refuses unmerged work the UI explains it and offers a forced `-D` after a second confirmation. |
 | Sync | Fetch (`--prune`), pull with the configured fast-forward/merge/rebase strategy, push (publishing with `--set-upstream` when the branch tracks nothing), merge another branch, fetch and merge `origin/<default>`, and revert a commit as a new commit. |
 
 Destructive and history-rewriting operations write recovery data inside the

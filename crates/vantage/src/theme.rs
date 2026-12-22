@@ -10,8 +10,15 @@
 //! The legacy Tailwind v4 palette constants below are kept for compatibility;
 //! the `DESIGN_*` block holds the new screen tokens.
 
+// A design-token catalogue: several tokens and struct fields exist for
+// upcoming screens and are read only by design references, not code.
+// The palette deliberately keeps the whole design-token set even where a
+// screen does not use a token yet; a newer compiler's dead-code analysis must
+// not turn the design system into a warning.
+#![allow(dead_code)]
+
 use gpui::{px, rgb, FontWeight, Pixels, Rgba};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const FONT_SANS: &str = "Public Sans";
 /// The design uses Geist for sans, display, headline, title, body and label;
@@ -272,6 +279,28 @@ pub fn font_sizes() -> FontSizes {
     }
 }
 
+static LINK_UNDERLINES: AtomicBool = AtomicBool::new(false);
+static DIFF_MARKERS: AtomicBool = AtomicBool::new(true);
+
+/// Install the display choices that every view reads while painting.
+///
+/// High contrast is not here: it changes the palette itself, so
+/// [`Theme::with_high_contrast`] applies it when the theme is built.
+pub fn set_display_preferences(link_underlines: bool, diff_markers: bool) {
+    LINK_UNDERLINES.store(link_underlines, Ordering::Relaxed);
+    DIFF_MARKERS.store(diff_markers, Ordering::Relaxed);
+}
+
+/// Whether link-like text is always underlined instead of only on hover.
+pub fn link_underlines() -> bool {
+    LINK_UNDERLINES.load(Ordering::Relaxed)
+}
+
+/// Whether diff rows paint their `+` / `-` gutter marker.
+pub fn diff_markers() -> bool {
+    DIFF_MARKERS.load(Ordering::Relaxed)
+}
+
 /// Scale a font size for one text area using the active settings.
 pub fn scale_size(base: f32, area: TextArea) -> f32 {
     font_sizes().size(base, area)
@@ -429,6 +458,11 @@ pub struct RepoglanceTokens {
     pub diff_add_bg: Rgba,
     pub diff_del_fg: Rgba,
     pub diff_del_bg: Rgba,
+    pub syntax_keyword: Rgba,
+    pub syntax_string: Rgba,
+    pub syntax_number: Rgba,
+    pub syntax_comment: Rgba,
+    pub syntax_type: Rgba,
     pub status_mod_fg: Rgba,
     pub status_mod_bg: Rgba,
     pub status_add_fg: Rgba,
@@ -511,6 +545,11 @@ impl RepoglanceTokens {
             diff_add_bg: rgb(0xdcfce7),
             diff_del_fg: rgb(0xb91c1c),
             diff_del_bg: rgb(0xfee2e2),
+            syntax_keyword: rgb(0x6d28d9),
+            syntax_string: rgb(0x0f766e),
+            syntax_number: rgb(0xb45309),
+            syntax_comment: rgb(0x526071),
+            syntax_type: rgb(0x1d4ed8),
             status_mod_fg: rgb(0x92400e),
             status_mod_bg: rgb(0xfef3c7),
             status_add_fg: rgb(0x166534),
@@ -593,6 +632,11 @@ impl RepoglanceTokens {
             diff_add_bg: rgb(0x17301c),
             diff_del_fg: rgb(0xff9a90),
             diff_del_bg: rgb(0x3e201e),
+            syntax_keyword: rgb(0xc7a8ff),
+            syntax_string: rgb(0xa5d6a7),
+            syntax_number: rgb(0xf0b67f),
+            syntax_comment: rgb(0x9aa0a6),
+            syntax_type: rgb(0x8ab4ff),
             status_mod_fg: rgb(0xffc766),
             status_mod_bg: rgb(0x3a2f12),
             status_add_fg: rgb(0x7be08f),
@@ -600,6 +644,40 @@ impl RepoglanceTokens {
             status_del_fg: rgb(0xff9a90),
             status_del_bg: rgb(0x3e201e),
         }
+    }
+
+    /// A stronger-edge palette for the High contrast switch: borders and
+    /// secondary text move up the ladder while surfaces keep their identity,
+    /// so layout and status hues still read the same.
+    pub fn high_contrast(mut self, dark: bool) -> Self {
+        if !dark {
+            self.line = alpha(rgb(0x000000), 0.28);
+            self.sel = alpha(rgb(0x000000), 0.16);
+            self.hover = alpha(rgb(0x000000), 0.10);
+            self.muted = rgb(0x3c3c42);
+            self.text2 = rgb(0x26262a);
+            self.border_subtle = rgb(0xb8c2cf);
+            self.border_default = rgb(0x8fa0b3);
+            self.border_hover = rgb(0x64748b);
+            self.border_control = rgb(0x4b5a6e);
+            self.text_muted = rgb(0x3b4757);
+            self.text_secondary = rgb(0x334155);
+            self.text_placeholder = rgb(0x475569);
+        } else {
+            self.line = alpha(rgb(0xffffff), 0.30);
+            self.sel = alpha(rgb(0xffffff), 0.20);
+            self.hover = alpha(rgb(0xffffff), 0.12);
+            self.muted = rgb(0xc7c7cc);
+            self.text2 = rgb(0xebebef);
+            self.border_subtle = alpha(rgb(0xffffff), 0.30);
+            self.border_default = alpha(rgb(0xffffff), 0.40);
+            self.border_hover = alpha(rgb(0xffffff), 0.52);
+            self.border_control = alpha(rgb(0xffffff), 0.62);
+            self.text_muted = rgb(0xc7c7cc);
+            self.text_secondary = rgb(0xebebef);
+            self.text_placeholder = rgb(0xc7c7cc);
+        }
+        self
     }
 }
 
@@ -611,6 +689,7 @@ pub struct Theme {
     pub is_dark: bool,
 
     /// Repository tiles dashboard palette.
+    #[allow(dead_code)]
     pub tiles: TilesTokens,
 
     /// RepoGlance Overview v2 foundation tokens.
@@ -626,14 +705,16 @@ pub struct Theme {
     pub border_strong: Rgba, // border-slate-300       / dark:border-slate-700
 
     // Sidebar navigation
-    pub nav_active_bg: Rgba,   // bg-slate-100        / dark:bg-slate-800
+    pub nav_active_bg: Rgba, // bg-slate-100        / dark:bg-slate-800
+    #[allow(dead_code)]
     pub nav_active_text: Rgba, // text-slate-900      / dark:text-slate-100
-    pub nav_idle_text: Rgba,   // text-slate-550      / dark:text-slate-400
-    pub nav_hover_bg: Rgba,    // hover:bg-slate-50   / dark:hover:bg-slate-800/50
-    pub nav_hover_text: Rgba,  // hover:text-slate-900 / dark:hover:text-slate-100
-    pub icon_idle: Rgba,       // text-slate-400      / dark:text-slate-500
-    pub label_muted: Rgba,     // text-slate-550      / dark:text-slate-300
-    pub subtle_bg: Rgba,       // bg-slate-50         / dark:bg-slate-800/70
+    pub nav_idle_text: Rgba, // text-slate-550      / dark:text-slate-400
+    pub nav_hover_bg: Rgba,  // hover:bg-slate-50   / dark:hover:bg-slate-800/50
+    #[allow(dead_code)]
+    pub nav_hover_text: Rgba, // hover:text-slate-900 / dark:hover:text-slate-100
+    pub icon_idle: Rgba,     // text-slate-400      / dark:text-slate-500
+    pub label_muted: Rgba,   // text-slate-550      / dark:text-slate-300
+    pub subtle_bg: Rgba,     // bg-slate-50         / dark:bg-slate-800/70
 
     // Accent
     pub accent: Rgba,      // text-blue-600 / blue-400
@@ -641,17 +722,21 @@ pub struct Theme {
     pub accent_soft: Rgba, // bg-blue-50/60 / bg-blue-950/30
 
     // Buttons
-    pub primary_bg: Rgba,         // bg-slate-900   / dark:bg-blue-600
-    pub primary_bg_hover: Rgba,   // bg-slate-800   / dark:bg-blue-500
-    pub primary_text: Rgba,       // text-white
-    pub secondary_bg: Rgba,       // bg-white       / dark:bg-slate-800
+    pub primary_bg: Rgba,       // bg-slate-900   / dark:bg-blue-600
+    pub primary_bg_hover: Rgba, // bg-slate-800   / dark:bg-blue-500
+    pub primary_text: Rgba,     // text-white
+    #[allow(dead_code)]
+    pub secondary_bg: Rgba, // bg-white       / dark:bg-slate-800
+    #[allow(dead_code)]
     pub secondary_bg_hover: Rgba, // bg-slate-50    / dark:bg-slate-700
-    pub secondary_border: Rgba,   // border-slate-200 / dark:border-slate-700
-    pub secondary_text: Rgba,     // text-slate-700 / dark:text-slate-200
+    #[allow(dead_code)]
+    pub secondary_border: Rgba, // border-slate-200 / dark:border-slate-700
+    pub secondary_text: Rgba,   // text-slate-700 / dark:text-slate-200
     /// Face and label of a button that cannot run. Disabled controls are exempt
     /// from WCAG 1.4.3, but a disabled button still shows its word, so the pair
     /// is measured: it clears AA in both appearances and reads as unavailable
     /// rather than merely faded.
+    #[allow(dead_code)]
     pub disabled_bg: Rgba,
     pub disabled_text: Rgba,
 
@@ -680,10 +765,14 @@ pub struct Theme {
     pub del_text: Rgba,     // text-red-700     / dark:text-red-400
 
     // Form fields
-    pub field_bg: Rgba,     // bg-slate-50    / dark:bg-slate-950
+    #[allow(dead_code)]
+    pub field_bg: Rgba, // bg-slate-50    / dark:bg-slate-950
+    #[allow(dead_code)]
     pub field_border: Rgba, // border-slate-200 / dark:border-slate-700
-    pub field_text: Rgba,   // text-slate-900 / dark:text-slate-100
-    pub placeholder: Rgba,  // placeholder:text-slate-400
+    #[allow(dead_code)]
+    pub field_text: Rgba, // text-slate-900 / dark:text-slate-100
+    #[allow(dead_code)]
+    pub placeholder: Rgba, // placeholder:text-slate-400
 
     // Diff block: background, gutter, and the three line kinds.
     pub diff_bg: Rgba,
@@ -693,10 +782,12 @@ pub struct Theme {
     pub diff_hunk: Rgba,
 
     // Overlays
-    pub overlay: Rgba,      // bg-slate-950/35 … /40
+    #[allow(dead_code)]
+    pub overlay: Rgba, // bg-slate-950/35 … /40
     pub error_bg: Rgba,     // bg-red-50 / dark:bg-red-950/40
     pub error_border: Rgba, // border-red-200 / dark:border-red-900
     pub error_text: Rgba,   // text-red-700 / dark:text-red-400
+    #[allow(dead_code)]
     pub selection_handle: Rgba,
     /// Visible keyboard-focus ring. Non-text UI needs 3:1; this pair is well
     /// above that in both appearances.
@@ -908,6 +999,41 @@ impl Theme {
             focus_ring: rgb(DESIGN_SKY_400),
         }
     }
+
+    /// Apply the High contrast preference to this palette.
+    ///
+    /// Only edges and secondary text are strengthened; surfaces, accents and
+    /// status pairs keep their meaning, so every view keeps its hierarchy and
+    /// only gains separation.
+    pub fn with_high_contrast(mut self) -> Self {
+        self.repoglance = self.repoglance.high_contrast(self.is_dark);
+        if self.is_dark {
+            self.divider = alpha(rgb(0xffffff), 0.30);
+            self.border_strong = alpha(rgb(0xffffff), 0.45);
+            self.row_border = alpha(rgb(0xffffff), 0.28);
+            self.field_border = alpha(rgb(0xffffff), 0.40);
+            self.secondary_border = alpha(rgb(0xffffff), 0.40);
+            self.text_meta = rgb(0xd4d4d8);
+            self.text_body = rgb(0xf4f4f5);
+            self.placeholder = rgb(0xd4d4d8);
+            self.label_muted = rgb(0xe4e4e7);
+            self.icon_idle = rgb(0xa1a1aa);
+            self.diff_meta = rgb(0xd4d4d8);
+        } else {
+            self.divider = rgb(0x94a3b8);
+            self.border_strong = rgb(0x64748b);
+            self.row_border = rgb(0xcbd5e1);
+            self.field_border = rgb(0x94a3b8);
+            self.secondary_border = rgb(0x94a3b8);
+            self.text_meta = rgb(0x3b4757);
+            self.text_body = rgb(0x334155);
+            self.placeholder = rgb(0x475569);
+            self.label_muted = rgb(0x334155);
+            self.icon_idle = rgb(0x475569);
+            self.diff_meta = rgb(0x334155);
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -1098,6 +1224,32 @@ mod tests {
                 theme.focus_ring,
                 theme.panel,
                 3.0,
+            );
+        }
+    }
+
+    #[test]
+    fn high_contrast_strengthens_edges_without_losing_aa() {
+        for (appearance, base) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let strong = base.with_high_contrast();
+            assert!(
+                contrast(strong.text_meta, strong.panel) >= contrast(base.text_meta, base.panel),
+                "{appearance} high contrast must not weaken secondary text"
+            );
+            assert_text_contrast(
+                &format!("{appearance} high-contrast text_meta on panel"),
+                strong.text_meta,
+                strong.panel,
+            );
+            assert_text_contrast(
+                &format!("{appearance} high-contrast repoglance muted on win"),
+                strong.repoglance.muted,
+                strong.repoglance.win,
+            );
+            let edge = |theme: Theme| contrast(theme.divider, theme.panel);
+            assert!(
+                edge(strong) >= edge(base),
+                "{appearance} high contrast must strengthen dividers"
             );
         }
     }

@@ -392,7 +392,7 @@ impl VantageApp {
                 this.select_repo(repo_id.clone(), cx);
                 // A row click makes the list the active keyboard context, so
                 // the following arrow keys belong to it.
-                this.focus_repo_list(window);
+                this.focus_repo_list(window, cx);
                 window.refresh();
             }))
             // Name first: it is what the eye looks for. When the list is
@@ -565,12 +565,12 @@ impl VantageApp {
                         // in one step, even when the value carried a selection.
                         "escape" => {
                             this.clear_repo_search(cx);
-                            this.focus_repo_list(window);
+                            this.focus_repo_list(window, cx);
                             cx.stop_propagation();
                         }
                         // Enter jumps into the results instead of submitting.
                         "enter" => {
-                            this.focus_repo_list(window);
+                            this.focus_repo_list(window, cx);
                             cx.stop_propagation();
                         }
                         _ => {}
@@ -719,7 +719,7 @@ impl VantageApp {
                 .hover(move |s| s.bg(hover_background).border_color(hover_border))
                 .when(focused, move |d| d.shadow(focus_ring(&theme)))
                 .on_click(cx.listener(move |this, _e, window, cx| {
-                    window.focus(&this.summary_filter_focus(filter));
+                    window.focus(&this.summary_filter_focus(filter), cx);
                     this.toggle_summary_filter(filter, cx);
                 }))
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
@@ -731,17 +731,17 @@ impl VantageApp {
                         "left" | "right" => {
                             let step = if event.keystroke.key == "left" { -1 } else { 1 };
                             let next = summary_neighbour(filter, step);
-                            window.focus(&this.summary_filter_focus(next));
+                            window.focus(&this.summary_filter_focus(next), cx);
                             cx.notify();
                             cx.stop_propagation();
                         }
                         "escape" => {
-                            this.focus_repo_list(window);
+                            this.focus_repo_list(window, cx);
                             cx.stop_propagation();
                         }
                         // Leave the strip downwards into the rows it filters.
                         "down" => {
-                            this.focus_repo_list(window);
+                            this.focus_repo_list(window, cx);
                             cx.stop_propagation();
                         }
                         _ => {}
