@@ -760,6 +760,8 @@ mod clone_progress_tests {
     #[tokio::test]
     async fn cancellation_kills_the_child_and_reports_cancelled() {
         let dir = temp_dir("cancel");
+        // Print one progress line and then block far longer than the timeout,
+        // so the child is guaranteed to still be running when cancel fires.
         let program = fake_git_program(
             &dir,
             "printf 'Receiving objects:  10%% (1/10)\\n' >&2\nexec sleep 30",
@@ -769,11 +771,13 @@ mod clone_progress_tests {
         let callback_cancel = cancel.clone();
         let started = Instant::now();
 
+        // Cancel on the first progress output. Matching on the full line text
+        // would race with the stderr pipe splitting the line across reads: a
+        // fragment such as "Receiving obj" never contains the marker, so the
+        // callback would never cancel and the call would only end by timeout.
         let result = runner
-            .run_streaming_stderr_cancellable(None, &["clone"], 5, Some(&cancel), |line| {
-                if line.contains("Receiving objects") {
-                    callback_cancel.cancel();
-                }
+            .run_streaming_stderr_cancellable(None, &["clone"], 5, Some(&cancel), |_line| {
+                callback_cancel.cancel();
             })
             .await;
 
@@ -781,7 +785,7 @@ mod clone_progress_tests {
             Ok(_) => panic!("cancelling a running clone must fail the call"),
             Err(error) => error,
         };
-        assert!(error.is_cancelled());
+        assert!(error.is_cancelled(), "expected Cancelled, got: {error:?}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "cancellation must not wait for the child to finish"

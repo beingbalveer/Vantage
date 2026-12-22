@@ -3135,10 +3135,17 @@ mod tests {
         // machine's GPG installation while still exercising `commit.gpgsign`.
         // Use `printf '%s\n'` (not `printf --`) so it behaves the same under
         // bash and dash on every Linux runner.
+        //
+        // Git writes the commit buffer to the signer's stdin. Drain it to EOF
+        // before exiting like a real gpg does: a signer that exits early can
+        // make git's write fail with EPIPE, which git reports as "gpg failed
+        // to sign the data" even though the signature was printed. That race
+        // is what made this test flaky on CI.
         let fake_gpg = repo.path.join("fake-gpg");
         fs::write(
             &fake_gpg,
             "#!/bin/sh\n\
+             cat >/dev/null\n\
              printf '%s\\n' '[GNUPG:] SIG_CREATED D 1 10 00 0 FAKEKEY' >&2\n\
              printf '%s\\n' '-----BEGIN PGP SIGNATURE-----' '' 'ZmFrZQ==' '-----END PGP SIGNATURE-----'\n\
              exit 0\n",
