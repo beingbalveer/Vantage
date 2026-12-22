@@ -146,9 +146,15 @@ instead of hand-rolling it; helpers that only one view uses stay beside that vie
   dirty set; if it is unchanged, the existing watches are kept.
 - Window activation also triggers a full refresh, throttled to one scan every
   two seconds. It is silent: the current rows stay on screen until the new
-  snapshot arrives. Auto-fetch is a separate 60-second timer that runs
-  `fetch_all` (at most four repositories at a time) when the configured interval
-  is due.
+  snapshot arrives. When auto-fetch is enabled (the default is every 5 minutes),
+  activation also starts a quiet catch-up fetch once the last automatic attempt
+  is at least 60 seconds old.
+- Auto-fetch is a separate 60-second timer that runs even while the window is
+  unfocused. It runs `fetch_all` (at most four repositories at a time) when the
+  configured interval is due. Fetch-on-launch is enabled by default and records
+  its attempt so a focus event does not immediately duplicate it. Only one
+  fetch-all batch (launch, focus or interval) can be in flight at a time, and
+  background refreshes rescan silently so they do not flash the scanning state.
 
 Limits worth knowing:
 
@@ -207,8 +213,8 @@ entries through `vantage_core::repos` and keeps its own data under the extra key
       "sort": "recent",
       "sidebarCollapsed": false,
       "sidebarWidth": 256.0,
-      "autoFetchMinutes": 0,
-      "fetchOnLaunch": false,
+      "autoFetchMinutes": 5,
+      "fetchOnLaunch": true,
       "pullStrategy": "fastForward",
       "defaultBranch": "main",
       "rememberWindow": true,
@@ -222,15 +228,18 @@ entries through `vantage_core::repos` and keeps its own data under the extra key
 
 - `groups` is the ordered group list and `assignments` maps repository ids to
   group names. A repository with no assignment is shown as `Ungrouped`.
-- The v2 preferences live under `vantage.settings`, version `1`. `theme` is
-  `system`, `light` or `dark`; `defaultView` is `overview`, `attention` or
-  `changes`; `sort` is `recent`, `name`, `changes` or `attention`;
-  `pullStrategy` is `fastForward`, `merge` or `rebase`.
+- The v2 preferences live under `vantage.settings`, currently version `4`.
+  `theme` is `system`, `light` or `dark`; `defaultView` is `overview`,
+  `attention` or `changes`; `sort` is `recent`, `name`, `changes` or
+  `attention`; `pullStrategy` is `fastForward`, `merge` or `rebase`.
 - Group writes merge into the `vantage` object so settings survive, and settings
   writes merge so groups survive. Any other key in that object is preserved.
 - The legacy top-level `settings`, `layout` and `windowBounds`, and per-repo
   `marker`/`notes`, are left untouched. On first run without a v2 object, only
-  the old theme choice is imported; auto-fetch stays off.
+  the old theme choice is imported; live refresh defaults (5-minute auto-fetch,
+  fetch on launch) apply. Version 4 migrates older saved settings once: a zero
+  auto-fetch interval becomes the 5-minute default and fetch-on-launch is
+  enabled; files saved as version 4 keep explicit Off choices.
 - State saved by a pre-rename build could carry groups and assignments under
   `extra["branchdeck"]`. `Backend::new` copies them once, then drops that key;
   group writes also remove it.
