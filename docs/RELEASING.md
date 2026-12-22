@@ -20,7 +20,7 @@ the tag-driven `.github/workflows/release.yml` workflow. See
    conventional commits since the previous release.
 4. When the release pull request is merged (auto-merge is enabled when
    possible), release-please creates the GitHub Release and pushes the tag
-   `vX.Y.Z`. The tag format matches the existing tags (`v0.6.0`, ...).
+   `vX.Y.Z`.
 5. The tag push (or the fallback dispatch described below) triggers
    `.github/workflows/release.yml`, which checks that the tag matches the
    workspace `Cargo.toml` version, builds both Apple slices, packages the

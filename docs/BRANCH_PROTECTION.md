@@ -156,9 +156,9 @@ head-branch deletion enabled.
 | Change | Path | Method |
 | --- | --- | --- |
 | Feature / fix | feature branch → PR → `staging` | Squash merge |
-| Promote staging | `staging` → PR → `main` | Merge commit |
-| Release | release-please PR → `main` | Auto-merge (merge or squash) |
-| Hotfix | hotfix branch → PR → `main` (and back-merge to `staging`) | Merge commit |
+| Promote staging | `staging` → PR → `main` | Merge commit (`scripts/promote.sh`) |
+| Release | release-please PR → `main` | Squash auto-merge (`gh pr merge --auto --squash`) |
+| Hotfix | hotfix branch → PR → `main` (and back-merge to `staging`) | Squash merge (`scripts/task-finish.sh`) |
 
 ## Rollback / disabling protection
 
