@@ -159,7 +159,7 @@ impl VantageApp {
                         .debug_selector(|| "add-repository".to_string())
                         .on_click(cx.listener(|this, _e, window, cx| {
                             this.open_add_modal(cx);
-                            window.focus(&this.field_focus(crate::app::FieldId::ModalPath));
+                            window.focus(&this.field_focus(crate::app::FieldId::ModalPath), cx);
                         })),
                     )
                     .child(

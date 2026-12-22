@@ -171,7 +171,7 @@ pub fn status_badges(
         .justify_end()
         .gap(px(gap))
         .min_w(px(0.0))
-        .flex_shrink();
+        .flex_shrink_1();
 
     for kind in status_kinds(uncommitted, ahead, behind, conflict) {
         let badge = badge(&theme, kind, density);

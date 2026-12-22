@@ -384,7 +384,7 @@ impl VantageApp {
 
         if !self.author_name_focus.is_focused(window) && !self.author_email_focus.is_focused(window)
         {
-            window.focus(&self.author_name_focus);
+            window.focus(&self.author_name_focus, cx);
         }
 
         let source = match &prompt.identity {

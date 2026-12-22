@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    deferred, div, point, prelude::*, px, rgba, BoxShadow, ClipboardItem, Context, FocusHandle,
-    IntoElement, KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, Window,
+    deferred, div, point, prelude::*, px, rgba, App, BoxShadow, ClipboardItem, Context,
+    FocusHandle, IntoElement, KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, Window,
     WindowAppearance,
 };
 
@@ -672,6 +672,7 @@ fn overlay_shadow(theme: &Theme) -> BoxShadow {
         offset: point(px(0.0), px(18.0)),
         blur_radius: px(48.0),
         spread_radius: px(0.0),
+        inset: false,
     }
 }
 
@@ -8917,7 +8918,7 @@ impl VantageApp {
             return div();
         };
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
 
         let mut list = div().flex().flex_col().gap(px(4.0)).w_full();
@@ -9081,7 +9082,7 @@ impl VantageApp {
             return div();
         };
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
 
         let repo = self.repos.iter().find(|repo| repo.id == dialog.repo_id);
@@ -9303,7 +9304,7 @@ impl VantageApp {
             return div();
         };
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
 
         let mut content = div().flex().flex_col().gap(px(10.0)).w_full();
@@ -9673,7 +9674,7 @@ impl VantageApp {
         let theme = self.theme;
         let t = theme.repoglance;
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.new_repo_name_focus);
+            window.focus(&self.new_repo_name_focus, cx);
         }
 
         let label = if self.is_creating_repo {
@@ -9788,7 +9789,7 @@ impl VantageApp {
             .as_ref()
             .is_some_and(vantage_core::CancelToken::is_cancelled);
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.clone_url_focus);
+            window.focus(&self.clone_url_focus, cx);
         }
 
         let label = if cancelling {
@@ -10120,7 +10121,7 @@ impl VantageApp {
             return div();
         };
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
 
         let stash_prompt = matches!(&prompt.action, ConfirmAction::StashAndContinue { .. });
@@ -10214,7 +10215,7 @@ impl VantageApp {
             return div();
         };
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
         let tracked = prompt.info.tracked_files.len();
         let detail = if tracked > 0 {
@@ -10287,10 +10288,10 @@ impl VantageApp {
         let new_branch = prompt.target == CherryPickTargetChoice::NewBranch;
         if new_branch {
             if !self.cherry_focus.is_focused(window) {
-                window.focus(&self.cherry_focus);
+                window.focus(&self.cherry_focus, cx);
             }
         } else if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
 
         let repo = self
@@ -10470,9 +10471,9 @@ impl VantageApp {
                         | BranchPromptKind::Rename { .. }
                 )
             ) {
-                window.focus(&self.branch_focus);
+                window.focus(&self.branch_focus, cx);
             } else {
-                window.focus(&self.modal_focus);
+                window.focus(&self.modal_focus, cx);
             }
         }
 
@@ -10602,9 +10603,9 @@ impl VantageApp {
                 self.tag_prompt.as_ref().map(|prompt| &prompt.kind),
                 Some(TagPromptKind::Create { .. })
             ) {
-                window.focus(&self.tag_name_focus);
+                window.focus(&self.tag_name_focus, cx);
             } else {
-                window.focus(&self.modal_focus);
+                window.focus(&self.modal_focus, cx);
             }
         }
 
@@ -10731,7 +10732,7 @@ impl VantageApp {
             return div().into_any_element();
         };
         if !self.alias_focus.is_focused(window) && !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.alias_focus);
+            window.focus(&self.alias_focus, cx);
         }
 
         let title = self
@@ -10814,7 +10815,7 @@ impl VantageApp {
             return div().into_any_element();
         };
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.worktree_branch_focus);
+            window.focus(&self.worktree_branch_focus, cx);
         }
 
         let repo = self
@@ -10982,7 +10983,7 @@ impl VantageApp {
             return div().into_any_element();
         };
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
 
         let repo = self
@@ -11183,7 +11184,7 @@ impl VantageApp {
             return div().into_any_element();
         };
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.squash_summary_focus);
+            window.focus(&self.squash_summary_focus, cx);
         }
         let title = format!("Squash {} commits?", prompt.count);
         let mut body = overlay_content()
@@ -11382,7 +11383,7 @@ impl VantageApp {
             &file.path,
             file.staged,
         )
-        .click(&lines, index, modifiers.shift, modifiers.secondary());
+        .click(&lines, index, modifiers.shift, modifiers.secondary(cx));
         cx.notify();
     }
 
@@ -12291,7 +12292,7 @@ impl VantageApp {
         };
         let release = release.clone();
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
         let current = crate::settings::current_version();
         let notes = if release.notes.is_empty() {
@@ -12402,6 +12403,7 @@ impl VantageApp {
             offset: point(px(0.0), px(8.0)),
             blur_radius: px(28.0),
             spread_radius: px(0.0),
+            inset: false,
         };
 
         let mut card = div()
@@ -12857,7 +12859,7 @@ impl VantageApp {
 
         if let Some(target) = self.pending_focus.take() {
             if self.focus_target_visible(target) {
-                window.focus(&self.focus_handle_for(target));
+                window.focus(&self.focus_handle_for(target), cx);
             }
         }
 
@@ -12869,7 +12871,7 @@ impl VantageApp {
                 FocusTarget::RepoList
             };
             if self.focus_target_visible(target) {
-                window.focus(&self.focus_handle_for(target));
+                window.focus(&self.focus_handle_for(target), cx);
             }
         }
 
@@ -12883,13 +12885,13 @@ impl VantageApp {
             }
             // The focused control left the tree, e.g. the dashboard list was
             // replaced by the workbench; hand focus to the new surface below.
-            window.blur();
+            window.blur(cx);
         }
 
         if self.workbench_open() {
-            window.focus(&self.workbench_focus);
+            window.focus(&self.workbench_focus, cx);
         } else if self.repo_list_visible() {
-            window.focus(&self.repo_list_focus);
+            window.focus(&self.repo_list_focus, cx);
             self.last_main_focus = Some(FocusTarget::RepoList);
         }
     }
@@ -12923,8 +12925,8 @@ impl VantageApp {
     }
 
     /// Give the list keyboard focus, e.g. after a row click.
-    pub fn focus_repo_list(&self, window: &mut Window) {
-        window.focus(&self.repo_list_focus);
+    pub fn focus_repo_list(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.repo_list_focus, cx);
     }
 
     /// The repository list's focus handle, so the list view can make it the
@@ -13015,14 +13017,14 @@ impl VantageApp {
 
     /// Tab and Shift+Tab move between the dialog's tab stops only. No field
     /// behind the dialog is a tab stop, so this cannot escape it.
-    pub fn focus_modal_tab_stop(&self, forward: bool, window: &mut Window) {
+    pub fn focus_modal_tab_stop(&self, forward: bool, window: &mut Window, cx: &mut App) {
         if !self.has_modal_open() {
             return;
         }
         if forward {
-            window.focus_next();
+            window.focus_next(cx);
         } else {
-            window.focus_prev();
+            window.focus_prev(cx);
         }
     }
 
@@ -13031,10 +13033,10 @@ impl VantageApp {
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         if event.keystroke.key == "tab" {
-            self.focus_modal_tab_stop(!event.keystroke.modifiers.shift, window);
+            self.focus_modal_tab_stop(!event.keystroke.modifiers.shift, window, cx);
         }
     }
 
@@ -13208,7 +13210,7 @@ impl VantageApp {
         // Tab walks the dialog's own fields; the window's tab stops outside it
         // are not tab stops while a dialog is open.
         if id.is_modal() && event.keystroke.key == "tab" {
-            self.focus_modal_tab_stop(!event.keystroke.modifiers.shift, window);
+            self.focus_modal_tab_stop(!event.keystroke.modifiers.shift, window, cx);
             return true;
         }
 
@@ -13230,9 +13232,9 @@ impl VantageApp {
             FieldKey::Cancel => {
                 self.cancel_field(id, cx);
                 if id == FieldId::RepoSearch {
-                    self.focus_repo_list(window);
+                    self.focus_repo_list(window, cx);
                 } else if matches!(id, FieldId::DiffSearch | FieldId::ChangesFilter) {
-                    window.focus(&self.workbench_focus);
+                    window.focus(&self.workbench_focus, cx);
                 }
                 true
             }
@@ -13399,7 +13401,7 @@ impl VantageApp {
                     // This press belongs to a text field, so the window-level
                     // handler must leave focus alone.
                     this.text_click_claimed = true;
-                    window.focus(&this.field_focus(id));
+                    window.focus(&this.field_focus(id), cx);
                     let state = this.field_state_mut(id);
                     if event.click_count >= 2 {
                         // No glyph metrics here, so a double-click selects the
@@ -13554,7 +13556,7 @@ impl Render for VantageApp {
                     if std::mem::take(&mut this.text_click_claimed) {
                         return;
                     }
-                    window.blur();
+                    window.blur(cx);
                     cx.notify();
                 }),
             )
@@ -16411,7 +16413,7 @@ mod tests {
 
         let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         assert!(
             cx.debug_bounds("state-recovery-banner").is_some(),
@@ -16442,7 +16444,7 @@ mod tests {
                 });
                 cx.notify();
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         assert!(
             cx.debug_bounds("lfs-prompt-card").is_some(),
@@ -16455,7 +16457,7 @@ mod tests {
 
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.dismiss_modal(cx));
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         assert!(cx.read(|cx| app.read(cx).lfs_prompt.is_none()));
         assert!(cx.debug_bounds("lfs-prompt-card").is_none());
@@ -16543,7 +16545,7 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         assert!(cx.update(|_window, cx| app.read(cx).update_dialog_open));
@@ -17223,7 +17225,7 @@ mod tests {
         draw(window);
 
         let focus = window.update(|_window, cx| app.read(cx).field_focus(FieldId::CoAuthor));
-        window.update(|window, _cx| window.focus(&focus));
+        window.update(|window, cx| window.focus(&focus, cx));
         draw(window);
 
         // An invalid entry is refused inline instead of being committed.
@@ -18009,7 +18011,7 @@ mod tests {
 
     fn draw(window: &mut VisualTestContext) {
         window.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
     }
 
@@ -18041,7 +18043,7 @@ mod tests {
         draw(window);
 
         let message = window.update(|_window, cx| app.read(cx).field_focus(FieldId::CommitMessage));
-        window.update(|window, _cx| window.focus(&message));
+        window.update(|window, cx| window.focus(&message, cx));
         draw(window);
         assert!(focused(window, &message), "the message field is focused");
 
@@ -19835,7 +19837,7 @@ mod tests {
         draw(window);
 
         let message = window.update(|_window, cx| app.read(cx).field_focus(FieldId::CommitMessage));
-        window.update(|window, _cx| window.focus(&message));
+        window.update(|window, cx| window.focus(&message, cx));
         draw(window);
         assert!(focused(window, &message));
 
@@ -19888,7 +19890,7 @@ mod tests {
         draw(window);
 
         let message = window.update(|_window, cx| app.read(cx).field_focus(FieldId::CommitMessage));
-        window.update(|window, _cx| window.focus(&message));
+        window.update(|window, cx| window.focus(&message, cx));
         draw(window);
 
         window.simulate_keystrokes("left left");
@@ -19911,11 +19913,11 @@ mod tests {
 
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_new_repo_modal(cx));
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         let bounds = cx
@@ -19984,11 +19986,11 @@ mod tests {
                     cx,
                 );
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         let prompt = cx.update(|_window, cx| app.read(cx).confirm.clone().expect("prompt"));
@@ -21049,11 +21051,11 @@ mod tests {
                 app.clone_progress = Some("Receiving objects: 42%".to_string());
                 cx.notify();
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         let button = cx

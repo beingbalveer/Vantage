@@ -27,8 +27,8 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use gpui::{
-    point, px, size, App, AppContext, Application, Bounds, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    point, px, size, App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions,
 };
 
 use crate::app::VantageApp;
@@ -127,19 +127,17 @@ fn apply_env_state(entity: &gpui::Entity<VantageApp>, cx: &mut App) {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(1600))
                 .await;
-            entity
-                .update(cx, |app, cx| {
-                    if let Some(repo) = app.repos.first().cloned() {
-                        let id = repo.id.clone();
-                        let file = repo.uncommitted_files.first().cloned();
-                        app.select_repo(id.clone(), cx);
-                        if let Some(file) = file {
-                            app.expanded_file = Some(file.path.clone());
-                            app.request_file_preview(id, &file, cx);
-                        }
+            entity.update(cx, |app, cx| {
+                if let Some(repo) = app.repos.first().cloned() {
+                    let id = repo.id.clone();
+                    let file = repo.uncommitted_files.first().cloned();
+                    app.select_repo(id.clone(), cx);
+                    if let Some(file) = file {
+                        app.expanded_file = Some(file.path.clone());
+                        app.request_file_preview(id, &file, cx);
                     }
-                })
-                .ok();
+                }
+            });
         })
         .detach();
     }
@@ -212,7 +210,7 @@ fn parse_launch_args(args: impl IntoIterator<Item = String>) -> LaunchArgs {
 fn main() {
     let args = parse_launch_args(std::env::args().skip(1));
     if args.print_fonts {
-        Application::headless().run(|cx: &mut App| {
+        gpui_platform::headless().run(|cx: &mut App| {
             register_fonts(cx);
             let mut names: Vec<String> = cx
                 .text_system()
@@ -233,25 +231,24 @@ fn main() {
         return;
     }
 
-    Application::new().with_assets(Assets).run(|cx: &mut App| {
-        // Unbundled binaries have no Info.plist icon; give the process the
-        // brand icon before the first window appears.
-        app_icon::install();
-        register_fonts(cx);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+    gpui_platform::application()
+        .with_assets(Assets)
+        .run(|cx: &mut App| {
+            // Unbundled binaries have no Info.plist icon; give the process the
+            // brand icon before the first window appears.
+            app_icon::install();
+            register_fonts(cx);
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        let (persisted, startup_warning) = vantage_core::repos::load_state();
-        let settings = UiSettings::from_state(&persisted);
-        let bounds = initial_window_bounds(&settings, cx);
-        let root: std::cell::RefCell<Option<gpui::Entity<VantageApp>>> =
-            std::cell::RefCell::new(None);
-        let _window = cx
-            .open_window(
+            let (persisted, startup_warning) = vantage_core::repos::load_state();
+            let settings = UiSettings::from_state(&persisted);
+            let bounds = initial_window_bounds(&settings, cx);
+            cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -275,25 +272,16 @@ fn main() {
                     app_id: Some("Vantage".to_string()),
                     ..Default::default()
                 },
-                |_window, cx| {
+                move |window, cx| {
                     let entity = match startup_warning {
                         Some(warning) => cx
                             .new(move |cx| VantageApp::new_with_startup_warning(cx, Some(warning))),
                         None => cx.new(VantageApp::new),
                     };
-                    *root.borrow_mut() = Some(entity.clone());
-                    cx.new(|_| root::RootView::new(entity))
-                },
-            )
-            .expect("open Vantage window");
 
-        if let Some(entity) = root.into_inner() {
-            menu::install(cx, entity.clone());
+                    menu::install(cx, entity.clone());
 
-            let appearance_entity = entity.clone();
-            _window
-                .update(cx, |_, window, cx| {
-                    appearance_entity.update(cx, |app, cx| {
+                    entity.update(cx, |app, cx| {
                         app.apply_theme(window.appearance());
                         cx.observe_window_appearance(window, |app, window, cx| {
                             app.on_appearance_changed(window, cx)
@@ -307,7 +295,7 @@ fn main() {
                         .detach();
                     });
 
-                    let bounds_entity = appearance_entity.clone();
+                    let bounds_entity = entity.clone();
                     window.on_window_should_close(cx, move |window, cx| {
                         let bounds = window.bounds();
                         let fullscreen = window.is_fullscreen();
@@ -317,23 +305,26 @@ fn main() {
                         });
                         true
                     });
-                })
-                .ok();
 
-            apply_env_state(&entity, cx);
-            let launch_paths = args.paths;
-            entity.update(cx, |app, cx| {
-                app.start_scan(cx);
-                app.start_auto_fetch(cx);
-                app.watch_state_notices(cx);
-                // `vantage <path>` opens that repository (adding it first when
-                // it is new). The scan above paints the existing list while
-                // the add runs in the background.
-                app.open_launch_paths(launch_paths, cx);
-            });
-        }
-        cx.activate(true);
-    });
+                    apply_env_state(&entity, cx);
+                    let launch_paths = args.paths;
+                    entity.update(cx, |app, cx| {
+                        app.start_scan(cx);
+                        app.start_auto_fetch(cx);
+                        app.watch_state_notices(cx);
+                        // `vantage <path>` opens that repository (adding it first when
+                        // it is new). The scan above paints the existing list while
+                        // the add runs in the background.
+                        app.open_launch_paths(launch_paths, cx);
+                    });
+
+                    cx.new(|_| root::RootView::new(entity))
+                },
+            )
+            .detach_and_log_err(cx);
+
+            cx.activate(true);
+        });
 }
 
 #[cfg(test)]

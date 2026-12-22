@@ -278,6 +278,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::separator(),
                 MenuItem::action("Quit Vantage", Quit),
             ],
+            disabled: false,
         },
         Menu {
             name: "File".into(),
@@ -297,6 +298,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
             ],
+            disabled: false,
         },
         Menu {
             name: "View".into(),
@@ -309,6 +311,7 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::action("Toggle Light/Dark Mode", ToggleTheme),
                 MenuItem::action("Toggle Full Screen", ToggleFullscreen),
             ],
+            disabled: false,
         },
         Menu {
             name: "Window".into(),
@@ -318,10 +321,12 @@ pub fn install(cx: &mut App, app: Entity<VantageApp>) {
                 MenuItem::separator(),
                 MenuItem::action("Bring All to Front", BringAllToFront),
             ],
+            disabled: false,
         },
         Menu {
             name: "Help".into(),
             items: vec![MenuItem::action("Vantage on GitHub", OpenRepository)],
+            disabled: false,
         },
     ]);
 }

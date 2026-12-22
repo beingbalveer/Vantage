@@ -185,7 +185,7 @@ impl VantageApp {
                     cx,
                     |this, _e, window, cx| {
                         this.open_add_modal(cx);
-                        window.focus(&this.field_focus(FieldId::ModalPath));
+                        window.focus(&this.field_focus(FieldId::ModalPath), cx);
                     },
                 )
                 .tooltip(label_tooltip(theme, "Add repository (⌘O)")),
@@ -317,8 +317,8 @@ impl VantageApp {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .flex_grow()
-            .flex_shrink()
+            .flex_grow_1()
+            .flex_shrink_1()
             .flex_basis(px(260.0))
             .min_w(px(0.0))
             .max_w(px(420.0))
@@ -354,7 +354,7 @@ impl VantageApp {
                     // This press belongs to a text field, so the window-level
                     // handler must leave focus alone.
                     this.text_click_claimed = true;
-                    window.focus(&this.field_focus(FieldId::RepoSearch));
+                    window.focus(&this.field_focus(FieldId::RepoSearch), cx);
                     let state = this.field_state_mut(FieldId::RepoSearch);
                     if event.click_count >= 2 {
                         state.select_all();
@@ -367,7 +367,7 @@ impl VantageApp {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 // Enter jumps into the results instead of submitting.
                 if event.keystroke.key == "enter" {
-                    this.focus_repo_list(window);
+                    this.focus_repo_list(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -761,6 +761,7 @@ impl VantageApp {
             offset: point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
             spread_radius: px(2.0),
+            inset: false,
         };
 
         div()
@@ -1240,6 +1241,7 @@ impl VantageApp {
             offset: point(px(-8.0), px(0.0)),
             blur_radius: px(32.0),
             spread_radius: px(0.0),
+            inset: false,
         };
 
         Some(
@@ -1964,7 +1966,7 @@ mod tests {
             });
         });
         window.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         let scroll = window
@@ -2229,7 +2231,7 @@ mod tests {
         });
         let draw = |window: &mut gpui::VisualTestContext| {
             window.update(|window, cx| {
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
             });
         };
         draw(window);

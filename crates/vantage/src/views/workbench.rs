@@ -1292,6 +1292,7 @@ impl VantageApp {
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
+            inset: false,
         };
         let mut button = div()
             .id("workbench-commit")
@@ -1630,7 +1631,7 @@ impl VantageApp {
                     .when(!directory.is_empty(), |d| {
                         d.child(
                             div()
-                                .flex_shrink()
+                                .flex_shrink_1()
                                 .min_w(px(0.0))
                                 .truncate()
                                 .fg(t.text_muted)
@@ -1909,6 +1910,7 @@ impl VantageApp {
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
+            inset: false,
         };
 
         div()
@@ -4161,6 +4163,7 @@ fn composer_field_style(field: Stateful<Div>, focused: bool, t: RepoglanceTokens
             offset: point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
             spread_radius: px(3.0),
+            inset: false,
         };
         field.shadow(vec![ring])
     } else {

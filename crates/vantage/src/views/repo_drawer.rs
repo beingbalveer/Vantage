@@ -350,7 +350,7 @@ impl VantageApp {
                     // This press belongs to the field, so the root handler
                     // must not blur it again.
                     this.text_click_claimed = true;
-                    window.focus(&this.field_focus(FieldId::CommitMessage));
+                    window.focus(&this.field_focus(FieldId::CommitMessage), cx);
                     this.field_state_mut(FieldId::CommitMessage).end();
                     cx.notify();
                 }),
