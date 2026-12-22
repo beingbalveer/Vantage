@@ -6,6 +6,7 @@
 use gpui::Rgba;
 
 /// Design radii: xs (Tailwind DEFAULT) 4, sm (md) 6, md (lg) 8, lg (xl) 12.
+#[allow(dead_code)]
 pub const RADIUS_XS: f32 = 4.0;
 /// Compact radius for fields, kbd keys and small chips (design `rounded-md`).
 pub const RADIUS_SM: f32 = 6.0;

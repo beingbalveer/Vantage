@@ -1,8 +1,10 @@
 pub mod clone;
 pub mod coauthors;
+pub mod config;
 pub mod diff;
 pub mod github;
 pub mod identity;
+pub mod lfs;
 pub mod log;
 pub mod ops;
 pub mod patch;
@@ -10,3 +12,5 @@ pub mod refs;
 pub mod runner;
 pub mod stash;
 pub mod status;
+pub mod submodule;
+pub mod worktrees;
