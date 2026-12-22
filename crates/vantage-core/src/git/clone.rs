@@ -161,6 +161,9 @@ pub fn validate_destination(state: &DestinationState) -> Result<(), AppError> {
 
 /// Map git's stderr into a friendly, actionable error.
 pub fn classify_clone_error(stderr: &str, url: &str) -> AppError {
+    if let Some(error) = crate::git::lfs::classify_lfs_error(stderr) {
+        return error;
+    }
     let lower = stderr.to_lowercase();
 
     if lower.contains("authentication failed")

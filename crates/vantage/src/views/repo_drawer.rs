@@ -472,6 +472,19 @@ impl VantageApp {
             )),
         );
 
+        let recover_id = repo.id.clone();
+        footer = footer.child(
+            drawer_chip(
+                t,
+                "repo-drawer-recover",
+                icon("rotate-ccw", 14.0, t.text2).into_any_element(),
+                "Recover",
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.open_recovery_modal(&recover_id, cx);
+            })),
+        );
+
         let terminal_id = repo.id.clone();
         footer = footer.child(
             drawer_chip(
@@ -747,6 +760,32 @@ fn drawer_file_row(t: RepoglanceTokens, file: &ChangedFile) -> Div {
                 .truncate()
                 .child(file.path.clone()),
         )
+        .when(file.lfs, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(t.surface_subtle)
+                    .text_size(px(10.5))
+                    .text_color(t.text_muted)
+                    .child("LFS"),
+            )
+        })
+        .when(file.submodule, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(t.surface_subtle)
+                    .text_size(px(10.5))
+                    .text_color(t.text_muted)
+                    .child("submodule"),
+            )
+        })
 }
 
 fn file_pair(t: &RepoglanceTokens, status: FileChangeStatus) -> StatusPair {
@@ -865,6 +904,7 @@ mod tests {
         Repository {
             id: "repo-1".to_string(),
             name: "vantage".to_string(),
+            alias: None,
             workspace: "Projects".to_string(),
             local_path: "/tmp/vantage".to_string(),
             head_sha: None,
@@ -873,15 +913,22 @@ mod tests {
             current_branch: "main".to_string(),
             author: None,
             sync_state: RepoSyncState::Clean,
+            operation: None,
             ahead_count: 0,
             behind_count: 0,
             has_upstream: true,
             is_detached: false,
             last_activity_label: "2m ago".to_string(),
             last_activity_minutes: 2,
+            last_opened_minutes: None,
             uncommitted_files: Vec::new(),
             branches: Vec::new(),
             recent_commits: Vec::new(),
+            tags: Vec::new(),
+            worktrees: Vec::new(),
+            uses_lfs: false,
+            lfs: None,
+            submodules: Vec::new(),
             local_only_commits: HashSet::new(),
         }
     }

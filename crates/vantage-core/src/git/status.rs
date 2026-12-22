@@ -77,13 +77,22 @@ pub fn parse_unmerged_ls_files(output: &[u8]) -> Vec<String> {
 
 /// Detect an in-progress repository operation from the resolved git directory.
 ///
-/// Uses the same marker files git itself creates:
-/// `.git/rebase-merge` / `.git/rebase-apply`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`,
-/// `REVERT_HEAD`. Rebase is checked first because a rebase can also carry a
-/// `CHERRY_PICK_HEAD` while replaying a commit.
+/// Uses the same marker files git itself creates: `.git/rebase-merge` /
+/// `.git/rebase-apply`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`. Rebase
+/// is checked first because a rebase can also carry a `CHERRY_PICK_HEAD` while
+/// replaying a commit. `rebase-apply` serves both `git rebase --apply` and
+/// `git am`; git writes `rebasing` for the former and `applying` for the
+/// latter, so the marker file tells them apart.
 pub fn detect_operation(git_dir: &Path) -> Option<OperationKind> {
-    if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+    if git_dir.join("rebase-merge").is_dir() {
         return Some(OperationKind::Rebase);
+    }
+    if git_dir.join("rebase-apply").is_dir() {
+        return Some(if git_dir.join("rebase-apply").join("applying").is_file() {
+            OperationKind::Am
+        } else {
+            OperationKind::Rebase
+        });
     }
     if git_dir.join("MERGE_HEAD").is_file() {
         return Some(OperationKind::Merge);
@@ -271,10 +280,11 @@ pub async fn query_repo_status(
 }
 
 /// Status for one checked-out working tree, with only what an overview row
-/// reads: branch, upstream, ahead/behind, changes and last activity.
+/// reads: branch, upstream, ahead/behind, changes, in-progress operation and
+/// last activity.
 ///
-/// Unlike [`query_repo_status_snapshot`] this skips the in-progress-operation
-/// probe and `FETCH_HEAD` timestamp, neither of which appears on the row.
+/// Unlike [`query_repo_status_snapshot`] this skips the `FETCH_HEAD`
+/// timestamp, which does not appear on the row.
 pub async fn query_repo_overview(
     runner: &GitRunner,
     repo_id: &str,
@@ -300,7 +310,7 @@ async fn query_repo_status_snapshot_inner(
     repo_path: &Path,
     target_branch: Option<&str>,
     marker_sha: Option<&str>,
-    include_operation: bool,
+    include_fetch_at: bool,
 ) -> RepoStatusSnapshot {
     if !repo_path.exists() {
         return status_snapshot_error(repo_id, target_branch, "Repository path does not exist");
@@ -378,19 +388,18 @@ async fn query_repo_status_snapshot_inner(
 
     // Determine last_activity_at
     let last_activity_at = get_last_activity(runner, repo_path, target_branch).await;
-    let last_fetched_at = if include_operation {
+    let last_fetched_at = if include_fetch_at {
         get_last_fetch_at(runner, repo_path).await
     } else {
         None
     };
 
-    let git_dir = if include_operation {
-        crate::git::ops::get_real_git_dir(runner, repo_path)
-            .await
-            .ok()
-    } else {
-        None
-    };
+    // The in-progress operation is row data: the workbench banner and the
+    // continue/abort controls need it from every scan, not only the full
+    // inspector snapshot.
+    let git_dir = crate::git::ops::get_real_git_dir(runner, repo_path)
+        .await
+        .ok();
     let operation = git_dir.as_deref().and_then(detect_operation);
 
     let is_checked_out = match target_branch {
@@ -715,6 +724,19 @@ mod tests {
         std::fs::create_dir_all(git_dir.join("rebase-merge")).unwrap();
         std::fs::write(git_dir.join("CHERRY_PICK_HEAD"), "abc").unwrap();
         assert_eq!(detect_operation(&git_dir), Some(OperationKind::Rebase));
+
+        // The apply backend is still a rebase; `git am` marks it `applying`.
+        std::fs::remove_dir_all(git_dir.join("rebase-merge")).unwrap();
+        std::fs::create_dir_all(git_dir.join("rebase-apply")).unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::Rebase));
+        std::fs::write(git_dir.join("rebase-apply/applying"), "").unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::Am));
+        std::fs::remove_dir_all(git_dir.join("rebase-apply")).unwrap();
+        std::fs::remove_file(git_dir.join("CHERRY_PICK_HEAD")).unwrap();
+
+        // A merge marker alone is a merge.
+        std::fs::write(git_dir.join("MERGE_HEAD"), "abc").unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::Merge));
 
         let _ = std::fs::remove_dir_all(&base);
     }
