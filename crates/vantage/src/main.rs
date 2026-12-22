@@ -12,16 +12,19 @@ mod icons;
 mod layout;
 mod menu;
 mod model;
+mod partial;
 mod path;
 mod root;
 mod settings;
 mod text;
 mod theme;
 mod ui;
+mod update_check;
 mod views;
 mod watcher;
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use gpui::{
     point, px, size, App, AppContext, Application, Bounds, TitlebarOptions,
@@ -163,8 +166,52 @@ fn visible_on_any_display(bounds: Bounds<gpui::Pixels>, cx: &App) -> bool {
         .any(|display| display.bounds().intersects(&bounds))
 }
 
+/// Command-line options this binary understands.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchArgs {
+    print_fonts: bool,
+    /// Repository folders to open at startup, in order.
+    paths: Vec<PathBuf>,
+}
+
+/// Parse argv without the program name.
+///
+/// Every non-flag argument is a repository path, `--` ends flag parsing, and
+/// unknown flags are ignored (the app is also launched by the OS with none).
+/// A leading `~/` is expanded here because the app later canonicalizes the
+/// path, which would not resolve a literal tilde.
+fn parse_launch_args(args: impl IntoIterator<Item = String>) -> LaunchArgs {
+    let mut parsed = LaunchArgs::default();
+    let mut literal = false;
+    for arg in args {
+        if !literal {
+            match arg.as_str() {
+                "--" => {
+                    literal = true;
+                    continue;
+                }
+                "--print-fonts" => {
+                    parsed.print_fonts = true;
+                    continue;
+                }
+                other if other.starts_with('-') => continue,
+                _ => {}
+            }
+        }
+        let path = match arg.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir()
+                .map(|home| home.join(rest))
+                .unwrap_or_else(|| PathBuf::from(&arg)),
+            None => PathBuf::from(&arg),
+        };
+        parsed.paths.push(path);
+    }
+    parsed
+}
+
 fn main() {
-    if std::env::args().any(|arg| arg == "--print-fonts") {
+    let args = parse_launch_args(std::env::args().skip(1));
+    if args.print_fonts {
         Application::headless().run(|cx: &mut App| {
             register_fonts(cx);
             let mut names: Vec<String> = cx
@@ -274,12 +321,65 @@ fn main() {
                 .ok();
 
             apply_env_state(&entity, cx);
+            let launch_paths = args.paths;
             entity.update(cx, |app, cx| {
                 app.start_scan(cx);
                 app.start_auto_fetch(cx);
                 app.watch_state_notices(cx);
+                // `vantage <path>` opens that repository (adding it first when
+                // it is new). The scan above paints the existing list while
+                // the add runs in the background.
+                app.open_launch_paths(launch_paths, cx);
             });
         }
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> LaunchArgs {
+        parse_launch_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn positional_arguments_are_repository_paths() {
+        let parsed = parse(&["/tmp/one", "relative/two"]);
+        assert!(!parsed.print_fonts);
+        assert_eq!(
+            parsed.paths,
+            vec![PathBuf::from("/tmp/one"), PathBuf::from("relative/two")]
+        );
+    }
+
+    #[test]
+    fn flags_are_read_and_unknown_flags_are_ignored() {
+        let parsed = parse(&["--print-fonts", "--future-flag", "/tmp/repo"]);
+        assert!(parsed.print_fonts);
+        assert_eq!(parsed.paths, vec![PathBuf::from("/tmp/repo")]);
+    }
+
+    #[test]
+    fn double_dash_keeps_everything_after_it_as_a_path() {
+        let parsed = parse(&["--", "--print-fonts", "-weird-folder"]);
+        assert!(!parsed.print_fonts);
+        assert_eq!(
+            parsed.paths,
+            vec![
+                PathBuf::from("--print-fonts"),
+                PathBuf::from("-weird-folder")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_leading_tilde_is_expanded() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let parsed = parse(&["~/Projects/vantage"]);
+        assert_eq!(parsed.paths, vec![home.join("Projects/vantage")]);
+    }
 }

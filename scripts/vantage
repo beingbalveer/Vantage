@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Open Vantage at one or more repository folders.
+#
+# Usage: vantage [PATH ...]
+#
+# Link it onto PATH once:
+#   ln -sf "$(pwd)/scripts/vantage" /usr/local/bin/vantage
+# then:
+#   vantage ~/Projects/my-repo
+#
+# The binary is found from VANTAGE_BIN, the installed app bundle, or a local
+# cargo build (release first). Arguments are passed through unchanged.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ -n "${VANTAGE_BIN:-}" ]; then
+    bin="$VANTAGE_BIN"
+elif [ -x "/Applications/Vantage.app/Contents/MacOS/vantage" ]; then
+    bin="/Applications/Vantage.app/Contents/MacOS/vantage"
+elif [ -x "$here/../target/release/vantage" ]; then
+    bin="$here/../target/release/vantage"
+elif [ -x "$here/../target/debug/vantage" ]; then
+    bin="$here/../target/debug/vantage"
+else
+    echo "vantage: no Vantage binary found. Set VANTAGE_BIN or run 'cargo build -p vantage'." >&2
+    exit 1
+fi
+
+exec "$bin" "$@"

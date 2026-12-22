@@ -35,7 +35,24 @@ const VCS_DIRS: &[&str] = &[".git", ".hg", ".svn", ".jj", ".bzr"];
 
 /// Files in a Git directory whose changes can alter the dashboard: branch and
 /// ref moves, index rewrites, packed refs and fetch results.
-const GIT_METADATA_FILES: &[&str] = &["HEAD", "index", "packed-refs", "FETCH_HEAD"];
+const GIT_METADATA_FILES: &[&str] = &[
+    "HEAD",
+    "index",
+    "packed-refs",
+    "FETCH_HEAD",
+    // Operation markers: a merge/rebase/cherry-pick/revert/am started or
+    // finished from the terminal must refresh the workbench banner.
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+    "ORIG_HEAD",
+];
+
+/// Git directories that appear and disappear with an in-progress operation.
+/// Their creation/removal is reported even though only the top-level entry is
+/// watched non-recursively.
+const GIT_METADATA_DIRS: &[&str] = &["rebase-merge", "rebase-apply", "sequencer"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RepoWatch {
@@ -268,7 +285,12 @@ fn is_git_metadata_path(git_dir: &Path, path: &Path) -> bool {
         return false;
     };
     let first = first.to_string_lossy();
-    if first == "refs" {
+    // `refs/` moves branches and tags; `worktrees/` gains or loses entries when
+    // a linked checkout is created, removed or pruned.
+    if first == "refs" || first == "worktrees" {
+        return true;
+    }
+    if GIT_METADATA_DIRS.contains(&first.as_ref()) {
         return true;
     }
     components.next().is_none() && GIT_METADATA_FILES.contains(&first.as_ref())
@@ -414,9 +436,20 @@ mod tests {
             "/repo/.git/index",
             "/repo/.git/packed-refs",
             "/repo/.git/FETCH_HEAD",
+            "/repo/.git/MERGE_HEAD",
+            "/repo/.git/CHERRY_PICK_HEAD",
+            "/repo/.git/REVERT_HEAD",
+            "/repo/.git/REBASE_HEAD",
+            "/repo/.git/ORIG_HEAD",
+            "/repo/.git/rebase-merge",
+            "/repo/.git/rebase-merge/head-name",
+            "/repo/.git/rebase-apply/applying",
+            "/repo/.git/sequencer/todo",
             "/repo/.git/refs",
             "/repo/.git/refs/heads/main",
             "/repo/.git/refs/remotes/origin/main",
+            "/repo/.git/worktrees/feature/HEAD",
+            "/repo/.git/worktrees",
         ] {
             assert!(
                 is_git_metadata_path(git_dir, Path::new(path)),
