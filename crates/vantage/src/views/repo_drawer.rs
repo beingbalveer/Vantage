@@ -128,7 +128,7 @@ impl VantageApp {
                         .flex_col()
                         .gap(px(2.0));
                     for worktree in &repo.worktrees {
-                        worktrees = worktrees.child(drawer_worktree_row(t, worktree));
+                        worktrees = worktrees.child(drawer_worktree_row(t, worktree, cx));
                     }
                     body = body.child(worktrees);
                 }
@@ -932,9 +932,15 @@ fn drawer_branch_row(
 fn drawer_worktree_row(
     t: RepoglanceTokens,
     worktree: &vantage_core::git::worktrees::WorktreeInfo,
-) -> Div {
+    cx: &mut Context<VantageApp>,
+) -> Stateful<Div> {
     let branch = worktree.display_branch();
-    div()
+    let open_path = worktree.path.clone();
+    let mut row = div()
+        .id(SharedString::from(format!(
+            "repo-drawer-worktree-{}",
+            worktree.path
+        )))
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -1021,7 +1027,15 @@ fn drawer_worktree_row(
                         .truncate()
                         .child(worktree.path.clone()),
                 ),
-        )
+        );
+    if !worktree.missing {
+        row = row
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                this.open_worktree(&open_path, cx);
+            }));
+    }
+    row
 }
 
 #[allow(dead_code)]

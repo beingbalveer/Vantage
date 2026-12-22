@@ -65,32 +65,8 @@ const FOOTER_PAD_TOP: f32 = 6.0;
 const ACTION_HEIGHT: f32 = 28.0;
 const ACTION_RADIUS: f32 = 8.0;
 
-/// Height of the pill filter row (the tallest chip, `h(px(32.0))`).
-const FILTER_ROW_HEIGHT: f32 = 32.0;
-
-/// A stretched row never grows past this, so a lone card on a tall window
-/// stays a card instead of becoming a column.
-const MAX_TILE_ROW_HEIGHT: f32 = 340.0;
-
-/// The bottom rule of the header shell, outside its 52 px row.
-const HEADER_BORDER: f32 = 1.0;
-
-/// One pixel kept out of the height budget so float rounding in layout can
-/// never turn an exactly-fitting grid into a one-pixel scrollbar.
-const FIT_SLACK: f32 = 1.0;
-
-/// The compact tile at its natural height: header, divider and three more
-/// stacked sections, vertical padding and the footer's top rule. Rows below
-/// this fall back to natural content height inside the scroll container.
-const TILE_COMPACT_MIN_HEIGHT: f32 = 2.0 * TILE_PADDING
-    + 4.0 * TILE_GAP
-    + TILE_HEADER_MIN_HEIGHT
-    + TILE_DIVIDER_HEIGHT
-    + SIGNAL_CHIP_HEIGHT
-    + DETAIL_MIN_HEIGHT
-    + FOOTER_PAD_TOP
-    + TILE_BORDER
-    + ACTION_HEIGHT;
+/// Every overview card uses this fixed height; extra rows scroll vertically.
+const TILE_FIXED_HEIGHT: f32 = 184.0;
 const DRAWER_MAX_WIDTH: f32 = 440.0;
 
 /// Open/close animation for the repository drawer. Tests use a tiny duration
@@ -393,7 +369,6 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let window_width = f32::from(window.bounds().size.width);
-        let window_height = f32::from(window.bounds().size.height);
         let cols = grid_cols_for(window_width);
         let query = self.repo_search.value.trim().to_lowercase();
         let counts = overview_counts_in_group(&self.repos, &self.active_group);
@@ -408,7 +383,6 @@ impl VantageApp {
             render_overview_no_matches(theme, &self.repo_search.value)
         } else {
             let selected_id = self.selected_repo_id.clone();
-            let row_height = overview_row_height(window_height, visible.len(), cols);
             let mut grid = div()
                 .debug_selector(|| "repo-tile-grid".to_string())
                 .grid()
@@ -421,9 +395,7 @@ impl VantageApp {
                     / f32::from(cols.max(1));
             for repo in visible {
                 let selected = selected_id.as_deref() == Some(repo.id.as_str());
-                grid = grid.child(
-                    self.render_repo_tile(theme, repo, selected, tile_width, row_height, cx),
-                );
+                grid = grid.child(self.render_repo_tile(theme, repo, selected, tile_width, cx));
             }
             grid
         };
@@ -675,7 +647,6 @@ impl VantageApp {
         repo: &Repository,
         selected: bool,
         tile_width: f32,
-        row_height: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let g = theme.repoglance;
@@ -802,7 +773,8 @@ impl VantageApp {
             .border_1()
             .border_color(g.line)
             .bg(g.tile)
-            .when_some(row_height, |tile, height| tile.min_h(px(height)))
+            .h(px(TILE_FIXED_HEIGHT))
+            .overflow_hidden()
             .when(selected, move |tile| tile.shadow(vec![selection_ring]))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1115,11 +1087,6 @@ impl VantageApp {
                     .truncate()
                     .child(tile_detail(repo)),
             )
-            .child(
-                sans(12.0, W_REGULAR, g.muted)
-                    .flex_shrink_0()
-                    .child(tile_meta(repo)),
-            )
     }
 
     fn render_tile_footer(
@@ -1222,6 +1189,24 @@ impl VantageApp {
             .tooltip(label_tooltip(theme, "Open details")),
         );
 
+        let fetch_label = self
+            .repo_fetch_age(&repo.id)
+            .map(|age| format!("Fetched {age}"));
+        let fetch_text: AnyElement = match fetch_label {
+            Some(label) => sans(12.0, W_REGULAR, g.muted)
+                .min_w(px(0.0))
+                .truncate()
+                .child(label.clone())
+                .with_animation(
+                    SharedString::from(format!("repo-fetch-{}-{}", repo.id, label)),
+                    Animation::new(Duration::from_millis(if cfg!(test) { 1 } else { 160 }))
+                        .with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(if cfg!(test) { 1.0 } else { delta }),
+                )
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
+
         div()
             .flex()
             .items_center()
@@ -1236,18 +1221,9 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .min_w(px(0.0))
+                    .min_w(px(140.0))
                     .child(glyph("clock", 13.0, g.muted))
-                    .child(
-                        sans(12.0, W_REGULAR, g.muted)
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(
-                                self.repo_fetch_age(&repo.id)
-                                    .map(|age| format!("Fetched {age}"))
-                                    .unwrap_or_else(|| activity_label(repo)),
-                            ),
-                    ),
+                    .child(fetch_text),
             )
             .child(actions)
     }
@@ -1459,34 +1435,6 @@ fn grid_cols_for(window_width: f32) -> u16 {
     let inner = (window_width - 2.0 * BODY_PAD_X).max(0.0);
     let fit = ((inner + GRID_GAP) / (MIN_TILE_WIDTH + GRID_GAP)).floor();
     fit.clamp(1.0, 6.0) as u16
-}
-
-/// Height one grid row should take so every visible tile fits the window
-/// without scrolling, or `None` when the rows would have to shrink below the
-/// compact tile: then the tiles keep their natural height and the scroll
-/// container handles the overflow.
-///
-/// The budget is the window minus the header, the body padding, the filter row,
-/// the gap under it, the gaps between grid rows and one pixel of float slack;
-/// the rest is split evenly across `ceil(visible / cols)` rows. A row is capped
-/// so one or two cards never stretch across a tall window.
-fn overview_row_height(window_height: f32, visible_count: usize, cols: u16) -> Option<f32> {
-    if visible_count == 0 || cols == 0 {
-        return None;
-    }
-    let cols = usize::from(cols);
-    let rows = visible_count.div_ceil(cols);
-    let row_height = (window_height
-        - HEADER_MIN_HEIGHT
-        - HEADER_BORDER
-        - BODY_PAD_TOP
-        - BODY_PAD_BOTTOM
-        - FILTER_ROW_HEIGHT
-        - BODY_GAP
-        - FIT_SLACK
-        - (rows - 1) as f32 * GRID_GAP)
-        / rows as f32;
-    (row_height >= TILE_COMPACT_MIN_HEIGHT).then(|| row_height.min(MAX_TILE_ROW_HEIGHT))
 }
 
 /// Fit the repository name into the tile's name column.
@@ -1802,34 +1750,8 @@ fn tile_detail(repo: &Repository) -> String {
     match sync_kind(repo) {
         SyncKind::Ahead => plural_commits(repo.ahead_count, "to push"),
         SyncKind::Local => "No remote configured".to_string(),
-        _ => "Up to date".to_string(),
+        _ => String::new(),
     }
-}
-
-fn short_sha(repo: &Repository) -> Option<String> {
-    let raw = repo.head_sha.as_deref()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "-" {
-        return None;
-    }
-    Some(trimmed.chars().take(7).collect())
-}
-
-/// Right meta of the detail line: the short HEAD when known, else the activity
-/// label, so the row never invents a timestamp.
-fn tile_meta(repo: &Repository) -> String {
-    short_sha(repo).unwrap_or_else(|| activity_label(repo))
-}
-
-fn activity_label(repo: &Repository) -> String {
-    let raw = repo.last_activity_label.trim();
-    if raw.is_empty() || raw == "-" {
-        return "No activity".to_string();
-    }
-    if raw.eq_ignore_ascii_case("no commits") {
-        return "No commits".to_string();
-    }
-    raw.to_string()
 }
 
 fn render_overview_no_matches(theme: Theme, query: &str) -> Div {
@@ -1978,32 +1900,8 @@ mod tests {
         assert_eq!(grid_cols_for(400.0), 1);
     }
 
-    #[test]
-    fn rows_share_the_window_height_until_the_tiles_would_shrink() {
-        // 10 repos in 4 columns is 3 rows; the budget is split evenly.
-        let row = overview_row_height(900.0, 10, 4).expect("three rows fit");
-        let budget = 900.0
-            - HEADER_MIN_HEIGHT
-            - HEADER_BORDER
-            - BODY_PAD_TOP
-            - BODY_PAD_BOTTOM
-            - FILTER_ROW_HEIGHT
-            - BODY_GAP
-            - FIT_SLACK
-            - 2.0 * GRID_GAP;
-        assert!((row - budget / 3.0).abs() < 0.01);
-
-        // A single card is capped instead of stretching across a tall window.
-        assert_eq!(overview_row_height(1400.0, 1, 1), Some(MAX_TILE_ROW_HEIGHT));
-
-        // Too many rows to fit at the compact height: keep natural height and
-        // let the scroll container take over.
-        assert_eq!(overview_row_height(500.0, 40, 2), None);
-        assert_eq!(overview_row_height(900.0, 0, 4), None);
-    }
-
     #[gpui::test]
-    fn tiles_fill_the_window_height_when_they_fit(cx: &mut gpui::TestAppContext) {
+    fn tiles_have_fixed_height_and_scroll_when_they_overflow(cx: &mut gpui::TestAppContext) {
         use crate::root::RootView;
 
         let app = cx.new(VantageApp::new);
@@ -2011,7 +1909,7 @@ mod tests {
         window.simulate_resize(gpui::size(px(1280.0), px(800.0)));
         window.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.repos = (0..6)
+                app.repos = (0..20)
                     .map(|i| repo(&format!("repo-{i}"), &format!("/work/repo-{i}")))
                     .collect();
                 app.selected_repo_id = None;
@@ -2037,20 +1935,19 @@ mod tests {
 
         assert!(
             second_row.origin.y > first.origin.y,
-            "six repos in four columns make two rows"
+            "twenty repos in four columns make multiple rows"
         );
-        let row_height = overview_row_height(800.0, 6, 4).expect("two rows fit");
         assert!(
-            (first.size.height - px(row_height)).abs() < px(0.5),
-            "the tile takes the shared row height instead of its content height"
+            (first.size.height - px(TILE_FIXED_HEIGHT)).abs() < px(0.5),
+            "the tile has the fixed overview height"
         );
         assert!(
             (second_row.size.height - first.size.height).abs() < px(0.5),
-            "every row shares the same height"
+            "every card has the same fixed height"
         );
         assert!(
-            grid.origin.y + grid.size.height <= scroll.origin.y + scroll.size.height + px(0.5),
-            "the grid fits inside the window instead of scrolling"
+            grid.origin.y + grid.size.height > scroll.origin.y + scroll.size.height,
+            "overflowing rows extend past the viewport and scroll vertically"
         );
     }
 
@@ -2166,9 +2063,9 @@ mod tests {
     #[test]
     fn the_detail_line_prioritises_sync_work_then_changes_then_history() {
         let mut r = repo("r", "/work/r");
-        // Card details must not change when the drawer loads recent commits.
+        // A clean, synced card shows no fallback text or latest-commit detail.
         r.recent_commits = vec![commit("aaaaaaa", "feat: last thing")];
-        assert_eq!(tile_detail(&r), "Up to date");
+        assert_eq!(tile_detail(&r), "");
 
         r.uncommitted_files = vec![
             file("a.rs", FileChangeStatus::Modified),
@@ -2452,14 +2349,11 @@ mod tests {
     }
 
     #[test]
-    fn short_sha_comes_from_head_and_falls_back_to_activity() {
+    fn card_detail_has_no_activity_or_commit_meta() {
         let mut r = repo("r", "/work/r");
-        assert_eq!(short_sha(&r).as_deref(), Some("a4f9c12"));
-        // A drawer details load must not change the card's meta.
+        assert_eq!(tile_detail(&r), "");
+        // A drawer details load must not change the card's detail line.
         r.recent_commits = vec![commit("f4d7b63", "latest")];
-        assert_eq!(short_sha(&r).as_deref(), Some("a4f9c12"));
-        r.head_sha = None;
-        assert_eq!(short_sha(&r), None);
-        assert_eq!(tile_meta(&r), "2m ago");
+        assert_eq!(tile_detail(&r), "");
     }
 }
