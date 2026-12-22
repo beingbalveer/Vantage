@@ -180,7 +180,7 @@ impl VantageApp {
             .min_w(px(0.0))
             .child(
                 div()
-                    .flex_shrink()
+                    .flex_shrink_1()
                     .min_w(px(0.0))
                     .display_lg()
                     .font_weight(crate::theme::W_MEDIUM)
@@ -197,7 +197,7 @@ impl VantageApp {
             .flex()
             .items_center()
             .gap(px(5.0))
-            .flex_shrink()
+            .flex_shrink_1()
             .min_w(px(0.0))
             .child(icon("git-branch", IconSize::Xxs, theme.text_dim))
             .child(
@@ -735,7 +735,7 @@ impl VantageApp {
                     line = line.child(
                         div()
                             .xs()
-                            .flex_shrink()
+                            .flex_shrink_1()
                             .min_w(px(0.0))
                             .max_w(px(180.0))
                             .truncate()
@@ -1077,7 +1077,7 @@ impl VantageApp {
                                     if !directory.is_empty() {
                                         label = label.child(
                                             div()
-                                                .flex_shrink()
+                                                .flex_shrink_1()
                                                 .min_w(px(0.0))
                                                 .truncate()
                                                 .mono_xs()
@@ -1088,7 +1088,7 @@ impl VantageApp {
                                     label
                                         .child(
                                             div()
-                                                .flex_shrink()
+                                                .flex_shrink_1()
                                                 .min_w(px(0.0))
                                                 .truncate()
                                                 .xs()
@@ -1756,7 +1756,7 @@ impl VantageApp {
                     )
                     .child(
                         div()
-                            .flex_shrink()
+                            .flex_shrink_1()
                             .min_w(px(0.0))
                             .truncate()
                             .xs()

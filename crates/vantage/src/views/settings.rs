@@ -31,7 +31,7 @@ impl VantageApp {
         let t = theme.repoglance;
         let section = self.settings_section;
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.modal_focus);
+            window.focus(&self.modal_focus, cx);
         }
 
         let backdrop = div()
@@ -50,6 +50,7 @@ impl VantageApp {
             offset: point(px(0.0), px(18.0)),
             blur_radius: px(48.0),
             spread_radius: px(0.0),
+            inset: false,
         };
 
         let card = div()
@@ -1716,12 +1717,12 @@ mod tests {
 
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_settings(cx));
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         assert!(cx.update(|_window, cx| app.read(cx).is_settings_open));
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         assert!(
@@ -1774,11 +1775,11 @@ mod tests {
                 app.settings.last_update_check = Some("2026-12-21T10:30:00Z".to_string());
                 cx.notify();
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         assert!(
@@ -1826,11 +1827,11 @@ mod tests {
 
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_settings(cx));
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         // Rows can be taller than the dialog, so scroll the row into view
@@ -1840,7 +1841,7 @@ mod tests {
                 app.update(cx, |app, _| app.settings_scroll.scroll_to_item(item));
             });
             cx.update(|window, cx| {
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
             });
             let bounds = cx
                 .debug_bounds(selector)
@@ -1848,7 +1849,7 @@ mod tests {
             cx.simulate_click(bounds.center(), Modifiers::none());
             cx.run_until_parked();
             cx.update(|window, cx| {
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
             });
         };
 
@@ -1863,7 +1864,7 @@ mod tests {
                 app.settings_section = crate::settings::SettingsSection::Appearance;
                 cx.notify();
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         click_row(cx, 1, "settings-link-underlines");
@@ -1878,7 +1879,7 @@ mod tests {
                 app.settings_section = crate::settings::SettingsSection::Git;
                 cx.notify();
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         click_row(cx, 2, "settings-background-refresh");

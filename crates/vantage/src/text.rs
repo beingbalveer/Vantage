@@ -7,7 +7,7 @@
 //! column width) we therefore fit the string up front with the same shaper the
 //! renderer uses.
 
-use gpui::{px, App, Font, FontWeight, Pixels, SharedString, TextRun};
+use gpui::{px, App, Font, FontWeight, Pixels, SharedString, TextRun, TruncateFrom};
 
 pub fn font(family: &'static str, weight: FontWeight) -> Font {
     Font {
@@ -33,7 +33,7 @@ pub fn ellipsize(
     }
 
     let font = font(family, weight);
-    let mut runs = vec![TextRun {
+    let runs = vec![TextRun {
         len: text.len(),
         font: font.clone(),
         color: gpui::black(),
@@ -43,5 +43,13 @@ pub fn ellipsize(
     }];
 
     let mut wrapper = cx.text_system().line_wrapper(font, px(font_size));
-    wrapper.truncate_line(text.to_string().into(), max_width, "\u{2026}", &mut runs)
+    wrapper
+        .truncate_line(
+            text.to_string().into(),
+            max_width,
+            "\u{2026}",
+            &runs,
+            TruncateFrom::End,
+        )
+        .0
 }

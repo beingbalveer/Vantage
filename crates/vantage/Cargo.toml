@@ -7,7 +7,8 @@ repository.workspace = true
 description = "Vantage — native GPUI repository dashboard"
 
 [dependencies]
-gpui = "0.2.2"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
 vantage-core = { path = "../vantage-core" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -22,5 +23,5 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication"] }
 
 [dev-dependencies]
-gpui = { version = "0.2.2", features = ["test-support"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
 tempfile = "3"
