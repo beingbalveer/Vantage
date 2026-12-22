@@ -105,6 +105,34 @@ impl VantageApp {
                     ));
                 }
             }
+            RepoDrawerMode::Worktrees => {
+                let total = repo.worktrees.len().max(repo.worktree_count);
+                if repo.worktrees.is_empty() {
+                    body = body.child(
+                        drawer_section(t, format!("WORKTREES · {total}")).child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(t.muted)
+                                .child(if total > 1 {
+                                    "Loading worktrees…"
+                                } else {
+                                    "No linked worktrees"
+                                }),
+                        ),
+                    );
+                } else {
+                    let mut worktrees = drawer_section(t, format!("WORKTREES · {}", total))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    for worktree in &repo.worktrees {
+                        worktrees = worktrees.child(drawer_worktree_row(t, worktree));
+                    }
+                    body = body.child(worktrees);
+                }
+            }
         }
 
         div()
@@ -900,6 +928,103 @@ fn drawer_branch_row(
 }
 
 #[allow(dead_code)]
+/// Worktree row with its branch, path and status badges.
+fn drawer_worktree_row(
+    t: RepoglanceTokens,
+    worktree: &vantage_core::git::worktrees::WorktreeInfo,
+) -> Div {
+    let branch = worktree.display_branch();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .hover(move |s| s.bg(t.hover))
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(18.0))
+                .child(icon(
+                    if worktree.is_main {
+                        "folder"
+                    } else {
+                        "git-branch"
+                    },
+                    15.0,
+                    if worktree.is_main { t.text2 } else { t.accent },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .font_family(REPOGLANCE_FONT_SANS)
+                                .text_size(px(13.0))
+                                .font_weight(W_MEDIUM)
+                                .text_color(t.text)
+                                .truncate()
+                                .child(branch),
+                        )
+                        .when(worktree.is_main, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.behind.bg)
+                                    .text_color(t.behind.fg)
+                                    .text_size(px(10.0))
+                                    .font_weight(W_SEMIBOLD)
+                                    .child("Main"),
+                            )
+                        })
+                        .when(worktree.missing, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.diverged.bg)
+                                    .text_color(t.diverged.fg)
+                                    .text_size(px(10.0))
+                                    .font_weight(W_SEMIBOLD)
+                                    .child("Folder missing"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(REPOGLANCE_FONT_MONO)
+                        .text_size(px(11.0))
+                        .text_color(t.muted)
+                        .truncate()
+                        .child(worktree.path.clone()),
+                ),
+        )
+}
+
+#[allow(dead_code)]
 fn drawer_commit_row(
     t: RepoglanceTokens,
     icon_name: &'static str,
@@ -1127,6 +1252,7 @@ mod tests {
             stash_count: 0,
             current_branch: "main".to_string(),
             branch_count: 0,
+            worktree_count: 0,
             author: None,
             sync_state: RepoSyncState::Clean,
             operation: None,

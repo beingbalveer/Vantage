@@ -121,6 +121,13 @@ pub fn branch_count(rt: &tokio::runtime::Runtime, runner: &GitRunner, path: &Pat
         .unwrap_or(0)
 }
 
+/// Number of worktrees sharing the repository, for the overview tile chip.
+pub fn worktree_count(rt: &tokio::runtime::Runtime, runner: &GitRunner, path: &Path) -> usize {
+    rt.block_on(worktrees::list_worktrees(runner, path))
+        .map(|worktrees| worktrees.len())
+        .unwrap_or(0)
+}
+
 /// Local branches with their UI metadata, without the rest of the details.
 pub fn branch_list(
     rt: &tokio::runtime::Runtime,

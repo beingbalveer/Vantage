@@ -980,7 +980,7 @@ impl VantageApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let files = repo.uncommitted_files.len();
-        if files == 0 && repo.branch_count == 0 {
+        if files == 0 && repo.branch_count == 0 && repo.worktree_count <= 1 {
             return None;
         }
         let g = theme.repoglance;
@@ -1051,6 +1051,37 @@ impl VantageApp {
                     }))
                     .child(glyph("git-branch", 14.0, g.behind.fg))
                     .child(repo.branch_count.to_string()),
+            );
+        }
+
+        if repo.worktree_count > 1 {
+            let repo_id = repo.id.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "repo-tile-worktrees-{}",
+                        repo.id
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(SIGNAL_CHIP_HEIGHT))
+                    .pl(px(7.0))
+                    .pr(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(g.ahead.bg)
+                    .fg(g.ahead.fg)
+                    .font_family(REPOGLANCE_FONT_SANS)
+                    .text_size(px(12.5))
+                    .font_weight(W_SEMIBOLD)
+                    .cursor_pointer()
+                    .tooltip(label_tooltip(theme, "Show worktrees"))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_repo_worktrees(repo_id.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(glyph("folder-git-2", 14.0, g.ahead.fg))
+                    .child(repo.worktree_count.to_string()),
             );
         }
 
@@ -1859,6 +1890,7 @@ mod tests {
             stash_count: 0,
             current_branch: "main".to_string(),
             branch_count: 0,
+            worktree_count: 0,
             author: None,
             sync_state: RepoSyncState::Clean,
             operation: None,

@@ -55,6 +55,7 @@ pub enum InspectorTab {
 pub(crate) enum RepoDrawerMode {
     Changes,
     Branches,
+    Worktrees,
 }
 
 /// The git network operation a repository is currently running.
@@ -2906,6 +2907,11 @@ impl VantageApp {
     /// Open the details drawer focused on the repository's branch list.
     pub fn open_repo_branches(&mut self, id: String, cx: &mut Context<Self>) {
         self.open_repo_drawer_mode(id, RepoDrawerMode::Branches, cx);
+    }
+
+    /// Open the details drawer focused on the repository's worktrees.
+    pub fn open_repo_worktrees(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_repo_drawer_mode(id, RepoDrawerMode::Worktrees, cx);
     }
 
     fn open_repo_drawer_mode(&mut self, id: String, mode: RepoDrawerMode, cx: &mut Context<Self>) {
@@ -16265,6 +16271,7 @@ mod tests {
             stash_count: 0,
             current_branch: "main".to_string(),
             branch_count: 0,
+            worktree_count: 0,
             author: None,
             sync_state: RepoSyncState::Modified,
             operation: None,
