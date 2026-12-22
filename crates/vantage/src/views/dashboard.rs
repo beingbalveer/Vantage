@@ -2004,7 +2004,7 @@ mod tests {
             });
         });
         window.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         assert!(
