@@ -352,6 +352,58 @@ fn format_failure_message(prefix: &str, error: &anyhow::Error) -> String {
     }
 }
 
+/// Turn raw Git/backend error text into a short, user-readable message.
+fn friendly_git_error(raw: &str) -> String {
+    let cleaned = raw.replace('\r', "");
+    let lower = cleaned.to_lowercase();
+    if lower.contains("repository not found")
+        || (lower.contains("repository") && lower.contains("not found"))
+    {
+        return "Repository not found. Check the remote URL or your access permissions."
+            .to_string();
+    }
+    if lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("permission denied")
+        || lower.contains("access denied")
+        || lower.contains("support for password authentication was removed")
+    {
+        return "Git needs credentials. Run `git fetch` in a terminal once to sign in."
+            .to_string();
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("network is unreachable")
+        || lower.contains("failed to connect")
+        || lower.contains("connection timed out")
+    {
+        return "Could not reach the remote. Check your network connection.".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for line in cleaned.lines() {
+        let mut line = line.trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some((_, after)) = rest.split_once("]: ") {
+                line = after.trim();
+            }
+        }
+        for prefix in ["remote:", "fatal:", "error:"] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest.trim();
+            }
+        }
+        if line.is_empty() || parts.iter().any(|existing| existing == line) {
+            continue;
+        }
+        parts.push(line.to_string());
+    }
+    if parts.is_empty() {
+        "The fetch failed.".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// How long a plain success toast stays up.
 /// Subtle fade/slide used by popup menus and toasts.
 const OVERLAY_ANIM_MS: u64 = if cfg!(test) { 1 } else { 150 };
@@ -1347,6 +1399,13 @@ pub struct VantageApp {
     /// When each repository last reached its remote (fetch, pull or push).
     /// The overview uses it for the per-card "Fetched 2 minutes ago" label.
     pub last_fetch_by_repo: std::collections::HashMap<String, Instant>,
+    /// Most recent fetch failure per repository, shown as a small card icon
+    /// instead of a global error toast.
+    pub fetch_errors: std::collections::HashMap<String, String>,
+    /// Repository card currently under the pointer while a tile is being
+    /// dragged. Resolved on drop so reordering does not depend on a fresh
+    /// hover hit-test at mouse-up.
+    pub drag_over_repo: Option<String>,
     pub did_initial_fetch: bool,
     pub repos: Vec<Repository>,
     pub groups: Vec<String>,
@@ -1712,6 +1771,8 @@ impl VantageApp {
             fetch_all_in_flight: false,
             last_fetch_at: None,
             last_fetch_by_repo: std::collections::HashMap::new(),
+            fetch_errors: std::collections::HashMap::new(),
+            drag_over_repo: None,
             did_initial_fetch: false,
             // Repositories come exclusively from the engine scan; a fresh
             // install starts empty so the viewport can render its empty state.
@@ -2314,6 +2375,8 @@ impl VantageApp {
         }
 
         match self.settings.sort {
+            // Keep the scan order (persisted manual drag order).
+            SortOrder::Manual => {}
             // Most recently opened first; repositories never opened fall back
             // to their newest commit activity.
             SortOrder::Recent => list.sort_by(|a, b| {
@@ -3347,6 +3410,49 @@ impl VantageApp {
         cx.notify();
     }
 
+    /// Move one repository in the manual overview order and persist the new
+    /// sequence. Dragging a card switches the sort back to Manual so the
+    /// chosen arrangement stays put.
+    pub fn reorder_repo(&mut self, dragged_id: &str, target_id: &str, cx: &mut Context<Self>) {
+        if dragged_id == target_id {
+            return;
+        }
+        let Some(from) = self.repos.iter().position(|repo| repo.id == dragged_id) else {
+            return;
+        };
+        let Some(to) = self.repos.iter().position(|repo| repo.id == target_id) else {
+            return;
+        };
+        let repo = self.repos.remove(from);
+        self.repos.insert(to, repo);
+        let ordered_ids: Vec<String> = self.repos.iter().map(|repo| repo.id.clone()).collect();
+        if self.settings.sort != SortOrder::Manual {
+            self.settings.sort = SortOrder::Manual;
+            self.save_settings(cx);
+        }
+        if let Some(backend) = self.backend.clone() {
+            let ids = ordered_ids.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { backend.reorder_repos(&ids) })
+                    .await;
+                this.update(cx, |app, cx| {
+                    if let Err(error) = result {
+                        app.show_error_toast(
+                            format!("Could not save repository order: {error}"),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     pub fn set_sort(&mut self, sort: SortOrder, cx: &mut Context<Self>) {
         self.settings.sort = sort;
         self.save_settings(cx);
@@ -4041,29 +4147,21 @@ impl VantageApp {
                 if failures.len() < attempted {
                     app.last_fetch_at = Some(now);
                 }
-                // Only repositories the batch actually reached are fresh.
+                let failed_ids: std::collections::HashSet<String> =
+                    failures.iter().map(|(id, _)| id.clone()).collect();
+                // Only repositories the batch actually reached are fresh, and
+                // a successful fetch clears an earlier failure marker.
                 for id in &stamp_ids {
-                    if failures.iter().all(|(failed_id, _)| failed_id != id) {
+                    if !failed_ids.contains(id) {
                         app.last_fetch_by_repo.insert(id.clone(), now);
+                        app.fetch_errors.remove(id);
                     }
                 }
-                if !failures.is_empty() {
-                    let failures: Vec<String> = failures
-                        .into_iter()
-                        .map(|(id, error)| {
-                            let name = app
-                                .repos
-                                .iter()
-                                .find(|repo| repo.id == id)
-                                .map(|repo| repo.name.clone())
-                                .unwrap_or(id);
-                            format!("{name}: {error}")
-                        })
-                        .collect();
-                    app.show_error_toast(
-                        format!("Background fetch failed — {}", failures.join("; ")),
-                        cx,
-                    );
+                // Background failures stay quiet on the card: a small icon
+                // carries the message until the user clicks it.
+                for (id, error) in failures {
+                    app.fetch_errors
+                        .insert(id, friendly_git_error(&error));
                 }
                 app.start_scan_silent(cx);
             })
@@ -11742,6 +11840,7 @@ impl VantageApp {
                             if op_kind == RepoOp::Fetch {
                                 app.last_fetch_at = Some(now);
                             }
+                            app.fetch_errors.remove(&id);
                         }
                         if matches!(
                             op_kind,
@@ -11805,7 +11904,16 @@ impl VantageApp {
                             false
                         };
                         if !prompted {
-                            app.show_error_toast(format_failure_message(&fail_message, &error), cx);
+                            if op_kind == RepoOp::Fetch {
+                                app.fetch_errors
+                                    .insert(id.clone(), friendly_git_error(&error.to_string()));
+                                cx.notify();
+                            } else {
+                                app.show_error_toast(
+                                    format_failure_message(&fail_message, &error),
+                                    cx,
+                                );
+                            }
                         }
                     }
                 }
@@ -13704,6 +13812,7 @@ impl Render for VantageApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
+                    this.drag_over_repo = None;
                     if std::mem::take(&mut this.text_click_claimed) {
                         return;
                     }
@@ -20189,6 +20298,23 @@ mod tests {
             "checkbox target is {}×{}, expected at least 32×32",
             f32::from(bounds.size.width),
             f32::from(bounds.size.height)
+        );
+    }
+
+    #[test]
+    fn friendly_git_error_turns_missing_remote_into_readable_message() {
+        let raw = "[Other]: remote: Repository not found.\nfatal: repository 'https://github.com/estbalveer/rag_system.git/' not found\n";
+        assert_eq!(
+            friendly_git_error(raw),
+            "Repository not found. Check the remote URL or your access permissions."
+        );
+        assert_eq!(
+            friendly_git_error("fatal: Authentication failed for 'https://example.test/repo'"),
+            "Git needs credentials. Run `git fetch` in a terminal once to sign in."
+        );
+        assert_eq!(
+            friendly_git_error("fatal: unable to access: Could not resolve host: github.com"),
+            "Could not reach the remote. Check your network connection."
         );
     }
 

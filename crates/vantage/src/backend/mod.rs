@@ -336,6 +336,15 @@ impl Backend {
         self.update_now(move |state| repos::set_alias(state, &repo_id, alias.as_deref()))
     }
 
+    /// Persist the manual card order for the overview grid.
+    pub fn reorder_repos(&self, ordered_ids: &[String]) -> Result<()> {
+        let ordered_ids = ordered_ids.to_vec();
+        self.update_now(move |state| {
+            repos::reorder(state, &ordered_ids);
+            Ok(())
+        })
+    }
+
     /// Record that `repo_id` was opened, feeding the Recent sort. Debounced:
     /// opening a repository is a frequent, low-priority preference change.
     pub fn touch_repo_opened(&self, repo_id: &str) -> Result<()> {

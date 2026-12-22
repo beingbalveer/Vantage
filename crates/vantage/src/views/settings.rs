@@ -235,6 +235,7 @@ impl VantageApp {
         let current_sort = self.settings.sort;
         let mut sort_choices = div().flex().flex_wrap().gap(px(8.0));
         for (index, (sort, label)) in [
+            (SortOrder::Manual, "Manual (drag cards)"),
             (SortOrder::Recent, "Recent activity"),
             (SortOrder::Attention, "Attention first"),
             (SortOrder::Name, "Name"),

@@ -13,6 +13,7 @@
 use gpui::{div, prelude::*, px, Div, Rgba, SharedString, Styled};
 
 use crate::theme::{StatusPair, Theme};
+use crate::ui::DelayedTooltip;
 use crate::ui::icon::icon;
 use crate::ui::text::Txt;
 use crate::ui::tokens::IconSize;
@@ -170,7 +171,7 @@ pub fn status_badges(
             row = row.child(
                 badge
                     .id(SharedString::from(format!("{id}-{}", kind.key())))
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, label.clone()))
                             .into()
                     }),
