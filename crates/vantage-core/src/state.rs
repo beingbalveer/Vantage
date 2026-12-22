@@ -7,12 +7,33 @@ pub struct RepoEntry {
     pub id: String,
     pub path: String,
     pub name: String,
+    /// User-chosen display name. The folder (`path`) is never renamed; this
+    /// only changes what the workspace list shows.
+    #[serde(default)]
+    pub alias: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
     pub pinned: bool,
     pub order: u32,
     pub marker: Option<Marker>,
     pub notes: Vec<ReviewNote>,
+    /// Last time the user opened this repository, RFC3339. `None` for entries
+    /// that were never opened, which sort by commit activity instead.
+    #[serde(default)]
+    pub last_opened_at: Option<String>,
+}
+
+impl RepoEntry {
+    /// The name the workspace shows: the alias when one is set, the folder
+    /// name otherwise.
+    pub fn display_name(&self) -> String {
+        self.alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty())
+            .unwrap_or(&self.name)
+            .to_string()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +62,8 @@ pub enum OperationKind {
     Rebase,
     CherryPick,
     Revert,
+    /// A `git am` patch series (mailbox apply).
+    Am,
 }
 
 impl OperationKind {
@@ -51,6 +74,18 @@ impl OperationKind {
             OperationKind::Rebase => "rebase",
             OperationKind::CherryPick => "cherry-pick",
             OperationKind::Revert => "revert",
+            OperationKind::Am => "git am session",
+        }
+    }
+
+    /// Sentence-case name for a banner title ("Merge in progress").
+    pub fn title(&self) -> &'static str {
+        match self {
+            OperationKind::Merge => "Merge",
+            OperationKind::Rebase => "Rebase",
+            OperationKind::CherryPick => "Cherry-pick",
+            OperationKind::Revert => "Revert",
+            OperationKind::Am => "git am",
         }
     }
 }
@@ -472,6 +507,20 @@ pub struct BackupInfo {
     pub description: String,
 }
 
+/// One untracked file kept in the repository's trash folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashEntry {
+    /// Trash directory / backup id that holds the file.
+    pub id: String,
+    /// Repository-relative path the file had before it was discarded.
+    pub original_path: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    /// Whether restoring would overwrite something already in the working tree.
+    pub destination_exists: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StashEntry {
@@ -491,7 +540,12 @@ pub struct StashPushResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckoutResult {
+    /// Stash entry holding changes parked before the switch, when any.
     pub stash: Option<StashEntry>,
+    /// True when uncommitted changes were present and Git's native checkout
+    /// carried them onto the target ref.
+    #[serde(default)]
+    pub carried_changes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -613,6 +667,36 @@ mod tests {
                 "{bad} should be invalid"
             );
         }
+    }
+
+    #[test]
+    fn old_repo_entry_json_loads_without_alias_or_open_time() {
+        let json = r#"{
+            "id": "repo-1",
+            "path": "/tmp/repo",
+            "name": "repo",
+            "branch": "main",
+            "pinned": false,
+            "order": 1,
+            "marker": null,
+            "notes": []
+        }"#;
+        let entry: RepoEntry = serde_json::from_str(json).expect("old entry must load");
+        assert_eq!(entry.alias, None);
+        assert_eq!(entry.last_opened_at, None);
+        assert_eq!(entry.display_name(), "repo");
+
+        let renamed = RepoEntry {
+            alias: Some("  Payments API  ".to_string()),
+            ..entry
+        };
+        assert_eq!(renamed.display_name(), "Payments API");
+
+        let blank = RepoEntry {
+            alias: Some("   ".to_string()),
+            ..renamed
+        };
+        assert_eq!(blank.display_name(), "repo", "a blank alias falls back");
     }
 
     #[test]
