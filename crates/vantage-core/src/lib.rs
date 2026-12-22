@@ -11,6 +11,7 @@ pub mod events;
 pub mod git;
 pub mod persist;
 pub mod repos;
+pub mod shell_env;
 pub mod state;
 
 pub use error::AppError;

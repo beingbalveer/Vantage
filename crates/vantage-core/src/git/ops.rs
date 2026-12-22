@@ -1,4 +1,5 @@
 mod recovery;
+mod rewrite;
 
 use crate::error::AppError;
 use crate::git::identity::{ensure_commit_identity, CommitAuthor};
@@ -11,7 +12,11 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use recovery::{list_backups, prune_old_backups, restore_backup};
+pub use recovery::{
+    delete_backup, delete_trash, list_backups, list_trash, prune_old_backups, restore_backup,
+    restore_trash,
+};
+pub use rewrite::{move_commit, squash_commits, MoveDirection};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +72,14 @@ async fn load_backup_record(
         .strip_prefix("refs/vantage/backup/")
         .or_else(|| id_or_ref.strip_prefix("refs/relay/backup/"))
         .unwrap_or(id_or_ref);
+    if id.is_empty()
+        || id.contains(['/', '\\', '\0'])
+        || id == "."
+        || id == ".."
+        || Path::new(id).components().count() != 1
+    {
+        return None;
+    }
     let file = git_dir.join("vantage-backups").join(format!("{}.json", id));
     if file.exists() {
         if let Ok(content) = fs::read_to_string(&file) {
@@ -101,22 +114,14 @@ fn porcelain_v2_path(line: &str, fields: usize) -> Option<&str> {
 /// Detects an in-progress history-mutating git operation by inspecting the
 /// repository's real git directory. Pure (path in, operation name out) so it is
 /// cheap to reason about and test. Returns `None` when the tree is at rest.
+///
+/// Delegates to [`detect_operation`] so the status banner and the commit/amend
+/// guards can never disagree about which operation is running.
 pub fn operation_in_progress(git_dir: &Path) -> Option<String> {
-    let has = |name: &str| git_dir.join(name).exists();
-    if has("MERGE_HEAD") {
-        Some("merge".to_string())
-    } else if has("rebase-merge") || has("rebase-apply") {
-        Some("rebase".to_string())
-    } else if has("CHERRY_PICK_HEAD") {
-        Some("cherry-pick".to_string())
-    } else if has("REVERT_HEAD") {
-        Some("revert".to_string())
-    } else {
-        None
-    }
+    detect_operation(git_dir).map(|kind| kind.label().to_string())
 }
 
-/// Refuses amend/undo while a merge/rebase/cherry-pick/revert is in progress.
+/// Refuses amend/undo while a merge/rebase/cherry-pick/revert/am is in progress.
 /// The user finishes it in the terminal (F13/§12) rather than letting the app
 /// silently rewrite a half-applied history.
 async fn ensure_no_operation_in_progress(
@@ -124,10 +129,10 @@ async fn ensure_no_operation_in_progress(
     repo_path: &Path,
 ) -> Result<(), AppError> {
     let git_dir = get_real_git_dir(runner, repo_path).await?;
-    if let Some(op) = operation_in_progress(&git_dir) {
+    if let Some(kind) = detect_operation(&git_dir) {
         return Err(AppError::conflict(format!(
             "A {} is in progress. Finish or abort it in the terminal before changing history.",
-            op
+            kind.label()
         )));
     }
     Ok(())
@@ -164,6 +169,89 @@ async fn latest_head_summary(
     repo_path: &Path,
 ) -> Result<CommitSummary, AppError> {
     read_commit_summary(runner, repo_path, "HEAD").await
+}
+
+/// Directory Git resolves hooks from for this repository.
+async fn hooks_dir(runner: &GitRunner, repo_path: &Path) -> PathBuf {
+    if let Ok(out) = runner
+        .run_read(repo_path, &["config", "--path", "--get", "core.hooksPath"])
+        .await
+    {
+        if out.success() {
+            let configured = out.stdout_string().trim().to_string();
+            if !configured.is_empty() {
+                let path = PathBuf::from(configured);
+                return if path.is_absolute() {
+                    path
+                } else {
+                    repo_path.join(path)
+                };
+            }
+        }
+    }
+    get_real_git_dir(runner, repo_path)
+        .await
+        .unwrap_or_else(|_| repo_path.join(".git"))
+        .join("hooks")
+}
+
+/// Whether a hook file is present and executable, which is how Git decides to
+/// run it. A directory or non-executable file with the hook name is ignored.
+fn hook_file_enabled(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Whether any hook that can reject a commit is installed.
+async fn has_commit_hooks(runner: &GitRunner, repo_path: &Path) -> bool {
+    let dir = hooks_dir(runner, repo_path).await;
+    ["pre-commit", "prepare-commit-msg", "commit-msg"]
+        .iter()
+        .any(|name| hook_file_enabled(&dir.join(name)))
+}
+
+/// Turn a failed `git commit` invocation into an [`AppError`].
+///
+/// Git exits 1 when a hook rejects the commit. When a commit hook is installed
+/// (and was not bypassed), that failure is reported as a hook failure with the
+/// stripped hook output, so the UI can title it "Hook failed" and offer an
+/// explicit `--no-verify` retry. Anything else (exit 128 from a missing
+/// identity, signing failure, empty commit, ...) keeps Git's output as both
+/// message and stderr.
+async fn commit_failure(
+    runner: &GitRunner,
+    repo_path: &Path,
+    stderr: String,
+    no_verify: bool,
+    exit_code: Option<i32>,
+) -> AppError {
+    let cleaned = crate::error::strip_ansi(&stderr);
+    let trimmed = cleaned.trim().to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    let nothing_to_commit = lower.contains("nothing to commit")
+        || lower.contains("nothing added to commit")
+        || lower.contains("no changes added to commit");
+    if exit_code == Some(1)
+        && !no_verify
+        && !nothing_to_commit
+        && has_commit_hooks(runner, repo_path).await
+    {
+        return AppError::hook_failed(stderr);
+    }
+    AppError::other(trimmed).with_stderr(cleaned)
 }
 
 /// Details the commit composer needs before offering "Amend last commit":
@@ -246,6 +334,7 @@ async fn commit_using_temp_index(
     body: Option<&str>,
     trailer_block: Option<&str>,
     author_args: &[String],
+    no_verify: bool,
 ) -> Result<CommitSummary, AppError> {
     let temp_index = git_dir.join(format!("vantage-index-{}", uuid::Uuid::new_v4().simple()));
     let temp_index_str = temp_index.to_string_lossy().to_string();
@@ -336,6 +425,9 @@ async fn commit_using_temp_index(
 
     let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
     commit_args.extend_from_slice(&["commit", "-m", summary]);
+    if no_verify {
+        commit_args.push("--no-verify");
+    }
     let body_str;
     if let Some(b) = body {
         if !b.trim().is_empty() {
@@ -363,7 +455,8 @@ async fn commit_using_temp_index(
     let _ = fs::remove_file(&temp_index);
     let out = out?;
     if !out.success() {
-        return Err(AppError::other(out.stderr));
+        let exit_code = out.status.code();
+        return Err(commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await);
     }
 
     // Make the real index agree with the new HEAD for paths that came from the
@@ -431,6 +524,7 @@ async fn commit_root_using_temp_index(
     body: Option<&str>,
     trailer_block: Option<&str>,
     author_args: &[String],
+    no_verify: bool,
 ) -> Result<(), AppError> {
     let temp_index_str = temp_index.to_string_lossy().to_string();
     let selected: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
@@ -520,6 +614,9 @@ async fn commit_root_using_temp_index(
     // `git commit` runs the configured hooks and signing for the root commit.
     let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
     commit_args.extend_from_slice(&["commit", "-m", summary]);
+    if no_verify {
+        commit_args.push("--no-verify");
+    }
     let body_str;
     if let Some(b) = body {
         if !b.trim().is_empty() {
@@ -545,10 +642,21 @@ async fn commit_root_using_temp_index(
         )
         .await?;
     if !out.success() {
-        return Err(AppError::other(out.stderr));
+        let exit_code = out.status.code();
+        return Err(commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await);
     }
 
     Ok(())
+}
+
+/// Extra options the commit composer can attach to a commit.
+#[derive(Debug, Clone, Default)]
+pub struct CommitExtras {
+    /// Fully formatted trailer lines, e.g. `Signed-off-by: Ada <ada@example.com>`.
+    pub trailers: Vec<String>,
+    /// Create the commit even when it changes no files
+    /// (`git commit --allow-empty`).
+    pub allow_empty: bool,
 }
 
 /// Commit with the repository's configured identity.
@@ -573,11 +681,85 @@ pub async fn commit_with_author(
     co_authors: &[String],
     author: Option<&CommitAuthor>,
 ) -> Result<CommitSummary, AppError> {
+    commit_with_extras(
+        runner,
+        repo_path,
+        paths,
+        summary,
+        body,
+        co_authors,
+        author,
+        &CommitExtras::default(),
+    )
+    .await
+}
+
+/// Commit with a one-off author and extra composer options (trailers, empty
+/// commits).
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_with_extras(
+    runner: &GitRunner,
+    repo_path: &Path,
+    paths: &[String],
+    summary: &str,
+    body: Option<&str>,
+    co_authors: &[String],
+    author: Option<&CommitAuthor>,
+    extras: &CommitExtras,
+) -> Result<CommitSummary, AppError> {
+    commit_with_options_and_extras(
+        runner, repo_path, paths, summary, body, co_authors, author, extras, false,
+    )
+    .await
+}
+
+/// Commit with every option, including an explicit hook bypass.
+///
+/// `no_verify = true` adds `--no-verify` to `git commit` (skips pre-commit and
+/// commit-msg hooks; signing still runs). The caller must have obtained an
+/// explicit user confirmation before enabling it.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_with_options(
+    runner: &GitRunner,
+    repo_path: &Path,
+    paths: &[String],
+    summary: &str,
+    body: Option<&str>,
+    co_authors: &[String],
+    author: Option<&CommitAuthor>,
+    no_verify: bool,
+) -> Result<CommitSummary, AppError> {
+    commit_with_options_and_extras(
+        runner,
+        repo_path,
+        paths,
+        summary,
+        body,
+        co_authors,
+        author,
+        &CommitExtras::default(),
+        no_verify,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_with_options_and_extras(
+    runner: &GitRunner,
+    repo_path: &Path,
+    paths: &[String],
+    summary: &str,
+    body: Option<&str>,
+    co_authors: &[String],
+    author: Option<&CommitAuthor>,
+    extras: &CommitExtras,
+    no_verify: bool,
+) -> Result<CommitSummary, AppError> {
     if summary.trim().is_empty() {
         return Err(AppError::other("Commit summary cannot be empty"));
     }
 
-    if paths.is_empty() {
+    if paths.is_empty() && !extras.allow_empty {
         return Err(AppError::other("No files selected for commit"));
     }
 
@@ -603,8 +785,11 @@ pub async fn commit_with_author(
         Some(b) if !b.trim().is_empty() => format!("{}\n\n{}", summary, b),
         _ => summary.to_string(),
     };
-    let trailer_block =
-        crate::git::coauthors::co_author_trailer_block(&existing_message, co_authors)?;
+    let trailer_block = crate::git::coauthors::merged_trailer_block(
+        &existing_message,
+        co_authors,
+        &extras.trailers,
+    )?;
 
     // Acquire per-repo mutex across the entire staging & commit operation
     let repo_lock = runner.get_repo_lock(repo_path).await;
@@ -624,6 +809,42 @@ pub async fn commit_with_author(
             "Cannot commit while files still have conflicts. Resolve them, then try again.",
             &conflicts,
         )));
+    }
+
+    // An empty commit changes no files, so there is no index to reconcile:
+    // plain `git commit --allow-empty` runs hooks and signing like any other
+    // commit. `--allow-empty` is deliberately not combined with the pathspec
+    // flows below; the composer only offers it when nothing is selected.
+    if extras.allow_empty && paths.is_empty() {
+        // `--only` with no pathspec keeps any pre-staged index entries out of
+        // the commit, so "empty" really records only the message and leaves
+        // the index (and working tree) untouched.
+        let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
+        commit_args.extend_from_slice(&["commit", "--allow-empty", "--only", "-m", summary]);
+        if no_verify {
+            commit_args.push("--no-verify");
+        }
+        let body_str;
+        if let Some(b) = body {
+            if !b.trim().is_empty() {
+                body_str = b.to_string();
+                commit_args.push("-m");
+                commit_args.push(&body_str);
+            }
+        }
+        let trailer_str;
+        if let Some(t) = &trailer_block {
+            trailer_str = t.clone();
+            commit_args.push("-m");
+            commit_args.push(&trailer_str);
+        }
+
+        let out = runner.run_write(repo_path, &commit_args, 60).await?;
+        if !out.success() {
+            let exit_code = out.status.code();
+            return Err(commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await);
+        }
+        return latest_head_summary(runner, repo_path).await;
     }
 
     // Check if HEAD exists
@@ -719,6 +940,7 @@ pub async fn commit_with_author(
                 body,
                 trailer_block.as_deref(),
                 &author_args,
+                no_verify,
             )
             .await;
         }
@@ -738,6 +960,9 @@ pub async fn commit_with_author(
         // Commit using --only -- <paths_to_commit> with literal pathspecs
         let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
         commit_args.extend_from_slice(&["commit", "-m", summary]);
+        if no_verify {
+            commit_args.push("--no-verify");
+        }
         let body_str;
         if let Some(b) = body {
             if !b.trim().is_empty() {
@@ -772,7 +997,10 @@ pub async fn commit_with_author(
                     }
                     let _ = runner.run_write_literal(repo_path, &reset_args, 20).await;
                 }
-                return Err(AppError::other(out.stderr));
+                let exit_code = out.status.code();
+                return Err(
+                    commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await,
+                );
             }
             Err(e) => {
                 if !untracked_in_paths.is_empty() {
@@ -802,6 +1030,7 @@ pub async fn commit_with_author(
             body,
             trailer_block.as_deref(),
             &author_args,
+            no_verify,
         )
         .await;
         remove_temp_index(&temp_index);
@@ -866,6 +1095,19 @@ pub async fn amend_commit_with_author(
     summary: &str,
     body: Option<&str>,
     author: Option<&CommitAuthor>,
+) -> Result<CommitSummary, AppError> {
+    amend_commit_with_options(runner, repo_path, paths, summary, body, author, false).await
+}
+
+/// Amend with every option, including an explicit hook bypass.
+pub async fn amend_commit_with_options(
+    runner: &GitRunner,
+    repo_path: &Path,
+    paths: &[String],
+    summary: &str,
+    body: Option<&str>,
+    author: Option<&CommitAuthor>,
+    no_verify: bool,
 ) -> Result<CommitSummary, AppError> {
     if summary.trim().is_empty() {
         return Err(AppError::other("Commit summary cannot be empty"));
@@ -990,6 +1232,9 @@ pub async fn amend_commit_with_author(
 
     let mut commit_args: Vec<&str> = author_args.iter().map(String::as_str).collect();
     commit_args.extend_from_slice(&["commit", "--amend", "-m", summary]);
+    if no_verify {
+        commit_args.push("--no-verify");
+    }
     if let Some(spec) = &amend_author {
         commit_args.push("--author");
         commit_args.push(spec);
@@ -1024,7 +1269,8 @@ pub async fn amend_commit_with_author(
                 }
                 let _ = runner.run_write_literal(repo_path, &reset_args, 20).await;
             }
-            return Err(AppError::other(out.stderr));
+            let exit_code = out.status.code();
+            return Err(commit_failure(runner, repo_path, out.stderr, no_verify, exit_code).await);
         }
         Err(e) => {
             if !untracked_in_paths.is_empty() {
@@ -1071,6 +1317,31 @@ pub fn undo_success_message(short: &str, subject: &str) -> String {
     )
 }
 
+/// Check out `sha` directly, leaving HEAD detached at that commit.
+///
+/// A merge/rebase/cherry-pick/revert in progress is refused first: checking
+/// out mid-operation would strand its state. Dirty-tree handling is git's own
+/// ([`DirtyAction::Bring`]): changes are carried across when git can, and when
+/// they would be overwritten git's message is surfaced as [`AppError::Dirty`]
+/// without discarding anything.
+pub async fn checkout_commit(
+    runner: &GitRunner,
+    repo_path: &Path,
+    sha: &str,
+) -> Result<(), AppError> {
+    ensure_no_operation_in_progress(runner, repo_path).await?;
+    crate::git::refs::checkout_target(
+        runner,
+        repo_path,
+        sha,
+        crate::git::refs::DirtyAction::Bring,
+        None,
+        false,
+    )
+    .await
+    .map(|_| ())
+}
+
 /// `reset --soft HEAD~1`: move the branch back one commit while keeping the
 /// undone changes in the index and working tree, so nothing is lost and the
 /// commit can be re-created. A backup ref of the removed commit is saved first.
@@ -1097,6 +1368,19 @@ pub async fn undo_last_commit(
     if !parent_out.success() {
         return Err(AppError::other(
             "Cannot undo the initial commit — there is no earlier commit to reset to.",
+        ));
+    }
+
+    // Undoing a published commit rewrites history every clone already has.
+    // Refuse it here, inside the lock, so no caller can bypass the check.
+    if check_pushed(runner, repo_path, &old_head)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(AppError::new(
+            "Pushed",
+            "This commit is already on the remote. Undoing it would rewrite published \
+             history - revert it instead.",
         ));
     }
 
@@ -1152,7 +1436,7 @@ pub enum PartialAction {
 /// Partial operations only accept repository-relative paths. Reject absolute
 /// paths and parent traversal so a malformed IPC call cannot touch files
 /// outside the repository.
-fn validate_relative_path(path: &str) -> Result<(), AppError> {
+pub(crate) fn validate_relative_path(path: &str) -> Result<(), AppError> {
     let p = Path::new(path);
     if path.is_empty() || p.is_absolute() {
         return Err(AppError::other("Invalid file path for a partial operation"));
@@ -1672,7 +1956,7 @@ pub async fn discard(
         kind: "discard".to_string(),
         head_sha: None,
         stash_sha: stash_sha_opt,
-        paths: paths.to_vec(),
+        paths: tracked,
         untracked_dir: untracked_dir_opt,
         created_at: Utc::now().to_rfc3339(),
         description: format!("Discarded {} files", paths.len()),
@@ -1914,6 +2198,194 @@ pub async fn revert_range(
     Ok(reverted)
 }
 
+/// Where a cherry-pick lands. The commits themselves are applied in the order
+/// they are passed; callers selecting a history range pass the oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CherryPickTarget {
+    /// Apply onto the branch that is already checked out.
+    Current,
+    /// Check out an existing local branch, then apply onto it.
+    Branch(String),
+    /// Create a branch at the current HEAD, check it out, then apply onto it.
+    NewBranch(String),
+}
+
+/// What a cherry-pick did. A conflict is a normal outcome, not an error: Git
+/// leaves the operation in progress so the UI can offer Continue or Abort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CherryPickOutcome {
+    /// The branch the commits were applied onto.
+    pub branch: String,
+    /// How many commits were requested.
+    pub total: usize,
+    /// Git stopped on conflicts and left a cherry-pick in progress.
+    pub conflicted: bool,
+}
+
+/// Cherry-pick one commit or a sequence of commits onto a branch.
+///
+/// Runs under the repository lock and refuses a dirty tree, a detached HEAD,
+/// or another merge/rebase/cherry-pick/revert already in progress. On conflict
+/// the operation is deliberately left in progress (not aborted) so the
+/// existing Continue/Abort flow can finish or back it out.
+pub async fn cherry_pick(
+    runner: &GitRunner,
+    repo_path: &Path,
+    shas: &[String],
+    target: CherryPickTarget,
+) -> Result<CherryPickOutcome, AppError> {
+    let shas: Vec<String> = shas
+        .iter()
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty())
+        .collect();
+    if shas.is_empty() {
+        return Err(AppError::other(
+            "Select at least one commit to cherry-pick.",
+        ));
+    }
+
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    let git_dir = get_real_git_dir(runner, repo_path).await?;
+    if let Some(op) = operation_in_progress(&git_dir) {
+        return Err(AppError::conflict(format!(
+            "A {} is already in progress. Finish or abort it before cherry-picking.",
+            op
+        )));
+    }
+
+    let status_out = runner
+        .run_read(
+            repo_path,
+            &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+        )
+        .await?;
+    if !status_out.success() {
+        return Err(AppError::other(status_out.stderr));
+    }
+    if !status_out.stdout.is_empty() {
+        return Err(AppError::dirty(
+            "Working tree is dirty. Commit or discard your changes first before cherry-picking.",
+        ));
+    }
+
+    let branch_out = runner
+        .run_read(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await?;
+    if !branch_out.success() {
+        return Err(AppError::other(branch_out.stderr));
+    }
+    let current = branch_out.stdout_string().trim().to_string();
+    if current.is_empty() || current == "HEAD" {
+        return Err(AppError::other(
+            "HEAD is detached. Check out a branch before cherry-picking.",
+        ));
+    }
+
+    let branch = match target {
+        CherryPickTarget::Current => current,
+        CherryPickTarget::Branch(name) => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err(AppError::new(
+                    "Validation",
+                    "Choose a branch to cherry-pick onto.",
+                ));
+            }
+            let exists = runner
+                .run_read(
+                    repo_path,
+                    &[
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{name}"),
+                    ],
+                )
+                .await?;
+            if !exists.success() {
+                return Err(AppError::not_found(format!(
+                    "Branch '{name}' no longer exists."
+                )));
+            }
+            if name != current {
+                let switch = runner
+                    .run_write(repo_path, &["checkout", &name], 20)
+                    .await?;
+                if !switch.success() {
+                    return Err(AppError::other(switch.stderr));
+                }
+            }
+            name
+        }
+        CherryPickTarget::NewBranch(name) => {
+            let name = name.trim().to_string();
+            crate::git::refs::validate_branch_name(runner, repo_path, &name).await?;
+            let exists = runner
+                .run_read(
+                    repo_path,
+                    &[
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{name}"),
+                    ],
+                )
+                .await?;
+            if exists.success() {
+                return Err(AppError::new(
+                    "Validation",
+                    format!("A branch named '{name}' already exists."),
+                ));
+            }
+            let create = runner
+                .run_write(repo_path, &["checkout", "-b", &name], 20)
+                .await?;
+            if !create.success() {
+                return Err(AppError::other(create.stderr));
+            }
+            name
+        }
+    };
+
+    let mut args: Vec<&str> = vec!["cherry-pick", "--no-edit"];
+    args.extend(shas.iter().map(String::as_str));
+    let out = runner
+        .run_env(
+            Some(repo_path),
+            &args,
+            60,
+            true,
+            &[("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")],
+        )
+        .await?;
+
+    if !out.success() {
+        let operation = detect_operation(&git_dir);
+        let conflicted = operation == Some(OperationKind::CherryPick)
+            || !unmerged_paths(runner, repo_path)
+                .await
+                .unwrap_or_default()
+                .is_empty();
+        if conflicted {
+            return Ok(CherryPickOutcome {
+                branch,
+                total: shas.len(),
+                conflicted: true,
+            });
+        }
+        return Err(AppError::other(out.stderr.trim().to_string()).with_stderr(out.stderr));
+    }
+
+    Ok(CherryPickOutcome {
+        branch,
+        total: shas.len(),
+        conflicted: false,
+    })
+}
+
 pub async fn check_pushed(
     runner: &GitRunner,
     repo_path: &Path,
@@ -2053,12 +2525,198 @@ fn unmerged_message(reason: &str, paths: &[String]) -> String {
     msg
 }
 
+/// Which side of a conflicted path a resolution takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictSide {
+    /// The checked-out branch's version (stage 2).
+    Ours,
+    /// The incoming branch's version (stage 3).
+    Theirs,
+}
+
+impl ConflictSide {
+    /// Lower-case name used in prompts and messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ours => "ours",
+            Self::Theirs => "theirs",
+        }
+    }
+
+    /// The `git checkout` flag that takes this side.
+    fn checkout_flag(self) -> &'static str {
+        match self {
+            Self::Ours => "--ours",
+            Self::Theirs => "--theirs",
+        }
+    }
+}
+
+/// One unmerged path with the index stages git recorded for it.
+///
+/// A modify/delete conflict has no stage for the deleted side, and a path added
+/// on both branches has no base. `has_*` lets the UI explain what resolving
+/// each side will do (keep the edits, or delete the file) before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictEntry {
+    pub path: String,
+    pub has_base: bool,
+    pub has_ours: bool,
+    pub has_theirs: bool,
+}
+
+impl ConflictEntry {
+    /// Short description of the conflict shape for the dialog's kind chip.
+    pub fn kind_label(&self) -> &'static str {
+        match (self.has_base, self.has_ours, self.has_theirs) {
+            (true, true, true) => "modified in both",
+            (false, true, true) => "added in both",
+            (true, true, false) => "deleted by them",
+            (true, false, true) => "deleted by us",
+            (false, true, false) => "added by us",
+            (false, false, true) => "added by them",
+            (true, false, false) => "deleted in both",
+            (false, false, false) => "unmerged",
+        }
+    }
+
+    /// Whether the chosen side has content: a deletion conflict has no stage
+    /// for the side that deleted it.
+    pub fn has_side(&self, side: ConflictSide) -> bool {
+        match side {
+            ConflictSide::Ours => self.has_ours,
+            ConflictSide::Theirs => self.has_theirs,
+        }
+    }
+
+    /// Whether taking the other side of this conflict deletes the file.
+    pub fn side_deletes(&self, side: ConflictSide) -> bool {
+        !self.has_side(side)
+    }
+}
+
+/// Parse `git ls-files -u -z` into one entry per path.
+///
+/// Record shape: `<mode> <object> <stage>\t<path>\0`, up to three stages per
+/// path (1 = base, 2 = ours, 3 = theirs).
+fn parse_conflict_entries(output: &[u8]) -> Vec<ConflictEntry> {
+    let mut entries: Vec<ConflictEntry> = Vec::new();
+    for record in output.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&record[..tab]);
+        let Some(stage) = meta.split(' ').nth(2).and_then(|s| s.parse::<u8>().ok()) else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&record[tab + 1..]).to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let index = match entries.iter().position(|entry| entry.path == path) {
+            Some(index) => index,
+            None => {
+                entries.push(ConflictEntry {
+                    path,
+                    has_base: false,
+                    has_ours: false,
+                    has_theirs: false,
+                });
+                entries.len() - 1
+            }
+        };
+        match stage {
+            1 => entries[index].has_base = true,
+            2 => entries[index].has_ours = true,
+            3 => entries[index].has_theirs = true,
+            _ => {}
+        }
+    }
+    entries
+}
+
+/// Every unmerged path, with the stages git recorded for it.
+pub async fn conflict_entries(
+    runner: &GitRunner,
+    repo_path: &Path,
+) -> Result<Vec<ConflictEntry>, AppError> {
+    let out = runner
+        .run_read(repo_path, &["ls-files", "-u", "-z"])
+        .await?;
+    if !out.success() {
+        return Err(AppError::other(out.stderr));
+    }
+    Ok(parse_conflict_entries(&out.stdout))
+}
+
+/// Resolve one conflicted path by taking `side`'s content and staging it.
+///
+/// `git checkout --ours|--theirs` writes the chosen stage to the working tree
+/// but leaves the index unmerged, so the following `git add` is what actually
+/// resolves the path. When the chosen side deleted the file there is no stage
+/// to check out, and `git rm` removes it from the index and the working tree
+/// instead. Pathspecs are literal: a file named `*.txt` is that file.
+pub async fn resolve_conflict(
+    runner: &GitRunner,
+    repo_path: &Path,
+    path: &str,
+    side: ConflictSide,
+) -> Result<(), AppError> {
+    let repo_lock = runner.get_repo_lock(repo_path).await;
+    let _repo_guard = repo_lock.lock().await;
+
+    let entries = conflict_entries(runner, repo_path).await?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path == path)
+        .ok_or_else(|| {
+            AppError::conflict(format!(
+                "`{path}` is not conflicted any more; refresh the list and try again."
+            ))
+        })?;
+
+    if entry.has_side(side) {
+        let out = runner
+            .run_write_literal(
+                repo_path,
+                &["checkout", side.checkout_flag(), "--", path],
+                30,
+            )
+            .await?;
+        if !out.success() {
+            return Err(AppError::other(out.stderr));
+        }
+        let out = runner
+            .run_write_literal(repo_path, &["add", "-A", "--", path], 30)
+            .await?;
+        if !out.success() {
+            return Err(AppError::other(out.stderr));
+        }
+    } else {
+        // The chosen side deleted the file: drop it from the index and the
+        // working tree instead of leaving half a resolution behind. `git rm`
+        // already stages the deletion, so there is nothing left to add.
+        let out = runner
+            .run_write_literal(repo_path, &["rm", "-q", "--", path], 30)
+            .await?;
+        if !out.success() {
+            return Err(AppError::other(out.stderr));
+        }
+    }
+
+    Ok(())
+}
+
 fn continue_args(kind: OperationKind) -> &'static [&'static str] {
     match kind {
         OperationKind::Merge => &["merge", "--continue"],
         OperationKind::Rebase => &["rebase", "--continue"],
         OperationKind::CherryPick => &["cherry-pick", "--continue"],
         OperationKind::Revert => &["revert", "--continue"],
+        OperationKind::Am => &["am", "--continue"],
     }
 }
 
@@ -2068,22 +2726,36 @@ fn abort_args(kind: OperationKind) -> &'static [&'static str] {
         OperationKind::Rebase => &["rebase", "--abort"],
         OperationKind::CherryPick => &["cherry-pick", "--abort"],
         OperationKind::Revert => &["revert", "--abort"],
+        OperationKind::Am => &["am", "--abort"],
     }
 }
 
-/// Finish an in-progress merge/rebase/cherry-pick/revert.
+/// Finish an in-progress merge/rebase/cherry-pick/revert/am.
 ///
 /// `GIT_EDITOR=true` is always set so the continue step can never block waiting
-/// for an editor. If conflicts remain, the returned error carries git's own
-/// stderr plus the list of unmerged paths.
+/// for an editor. Unmerged paths are checked first: continuing with conflicts
+/// would only make git stop again (and can leave a half-written commit
+/// message), so the error names the files and nothing is mutated. Other
+/// failures carry git's own stderr.
 pub async fn continue_operation(runner: &GitRunner, repo_path: &Path) -> Result<(), AppError> {
     let repo_lock = runner.get_repo_lock(repo_path).await;
     let _repo_guard = repo_lock.lock().await;
 
     let git_dir = get_real_git_dir(runner, repo_path).await?;
     let kind = detect_operation(&git_dir).ok_or_else(|| {
-        AppError::other("No merge, rebase, cherry-pick, or revert is in progress.")
+        AppError::other("No merge, rebase, cherry-pick, revert, or am session is in progress.")
     })?;
+
+    let remaining = unmerged_paths(runner, repo_path).await?;
+    if !remaining.is_empty() {
+        return Err(AppError::conflict(unmerged_message(
+            &format!(
+                "Cannot continue the {}: resolve the remaining conflicts first.",
+                kind.label()
+            ),
+            &remaining,
+        )));
+    }
 
     let out = runner
         .run_env(
@@ -2110,15 +2782,16 @@ pub async fn continue_operation(runner: &GitRunner, repo_path: &Path) -> Result<
     Ok(())
 }
 
-/// Abandon an in-progress merge/rebase/cherry-pick/revert. Refused when nothing
-/// is in progress so the UI can explain instead of running a no-op git command.
+/// Abandon an in-progress merge/rebase/cherry-pick/revert/am. Refused when
+/// nothing is in progress so the UI can explain instead of running a no-op git
+/// command.
 pub async fn abort_operation(runner: &GitRunner, repo_path: &Path) -> Result<(), AppError> {
     let repo_lock = runner.get_repo_lock(repo_path).await;
     let _repo_guard = repo_lock.lock().await;
 
     let git_dir = get_real_git_dir(runner, repo_path).await?;
     let kind = detect_operation(&git_dir).ok_or_else(|| {
-        AppError::other("There is no merge, rebase, cherry-pick, or revert to abort.")
+        AppError::other("There is no merge, rebase, cherry-pick, revert, or am session to abort.")
     })?;
 
     let out = runner
@@ -2152,7 +2825,10 @@ mod tests {
             let path = std::env::temp_dir().join(format!("vantage_test_{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&path).unwrap();
 
-            runner.run_write(&path, &["init"], 10).await.unwrap();
+            runner
+                .run_write(&path, &["init", "-b", "main"], 10)
+                .await
+                .unwrap();
             runner
                 .run_write(&path, &["config", "user.name", "Vantage Test"], 10)
                 .await
@@ -2457,12 +3133,15 @@ mod tests {
 
         // A disposable signing program keeps the test independent of the
         // machine's GPG installation while still exercising `commit.gpgsign`.
+        // Use `printf '%s\n'` (not `printf --`) so it behaves the same under
+        // bash and dash on every Linux runner.
         let fake_gpg = repo.path.join("fake-gpg");
         fs::write(
             &fake_gpg,
             "#!/bin/sh\n\
-             printf '[GNUPG:] SIG_CREATED D 1 10 00 0 FAKEKEY\\n' >&2\n\
-             printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
+             printf '%s\\n' '[GNUPG:] SIG_CREATED D 1 10 00 0 FAKEKEY' >&2\n\
+             printf '%s\\n' '-----BEGIN PGP SIGNATURE-----' '' 'ZmFrZQ==' '-----END PGP SIGNATURE-----'\n\
+             exit 0\n",
         )
         .unwrap();
         let mut perms = fs::metadata(&fake_gpg).unwrap().permissions();
@@ -3250,6 +3929,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_empty_commit_requires_the_option() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "a\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let refused = commit(&runner, &repo.path, &[], "empty commit", None, &[]).await;
+        assert!(refused.is_err(), "an empty commit needs an explicit opt-in");
+
+        // A pre-staged file that was not selected must stay out of the empty
+        // commit and remain staged for the next real commit.
+        fs::write(repo.path.join("other.txt"), "staged\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "other.txt"], 10)
+            .await
+            .unwrap();
+
+        let extras = CommitExtras {
+            allow_empty: true,
+            ..CommitExtras::default()
+        };
+        let made = commit_with_extras(
+            &runner,
+            &repo.path,
+            &[],
+            "empty commit",
+            Some("no files changed"),
+            &[],
+            None,
+            &extras,
+        )
+        .await
+        .expect("--allow-empty commit should succeed");
+        assert_eq!(made.subject, "empty commit");
+
+        let count = runner
+            .run_read(&repo.path, &["rev-list", "--count", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert_eq!(count.trim(), "2");
+
+        let committed_files = runner
+            .run_read(&repo.path, &["show", "--name-only", "--format=", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(
+            committed_files.trim().is_empty(),
+            "empty commit must not include pre-staged files: {committed_files}"
+        );
+        let status = runner
+            .run_read(&repo.path, &["status", "--porcelain"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(
+            status.contains("A  other.txt"),
+            "pre-staged file must stay staged: {status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sign_off_and_co_author_trailers() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "a\n").unwrap();
+
+        let co = vec!["Jane Doe <jane@example.com>".to_string()];
+        let extras = CommitExtras {
+            trailers: vec![crate::git::identity::sign_off_trailer(
+                "Vantage Test",
+                "vantage@test.local",
+            )],
+            allow_empty: false,
+        };
+        commit_with_extras(
+            &runner,
+            &repo.path,
+            &["f.txt".to_string()],
+            "add file",
+            None,
+            &co,
+            None,
+            &extras,
+        )
+        .await
+        .expect("commit with trailers should succeed");
+
+        let message = runner
+            .run_read(&repo.path, &["log", "-1", "--format=%B"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert!(message.contains("Co-authored-by: Jane Doe <jane@example.com>"));
+        assert!(message.contains("Signed-off-by: Vantage Test <vantage@test.local>"));
+
+        // A sign-off the user already typed is not appended again.
+        fs::write(&f, "b\n").unwrap();
+        commit_with_extras(
+            &runner,
+            &repo.path,
+            &["f.txt".to_string()],
+            "second",
+            Some("Signed-off-by: Vantage Test <vantage@test.local>"),
+            &[],
+            None,
+            &extras,
+        )
+        .await
+        .unwrap();
+        let message = runner
+            .run_read(&repo.path, &["log", "-1", "--format=%B"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert_eq!(message.matches("Signed-off-by: Vantage Test").count(), 1);
+    }
+
+    #[tokio::test]
     async fn test_partial_unstage_new_file_subset() {
         let runner = GitRunner::new();
         let repo = TempTestRepo::new(&runner).await;
@@ -3835,7 +4643,8 @@ mod tests {
             .await
             .unwrap();
 
-        prune_old_backups(&runner, &repo.path).await;
+        let removed = prune_old_backups(&runner, &repo.path).await;
+        assert_eq!(removed, 1, "only the 40-day-old backup is pruned");
 
         let backups = list_backups(&runner, &repo.path).await.unwrap();
         assert_eq!(backups.len(), 1);
@@ -3859,6 +4668,15 @@ mod tests {
         fs::create_dir_all(base.join("rebase-merge")).unwrap();
         assert_eq!(operation_in_progress(&base), Some("rebase".to_string()));
         fs::remove_dir_all(base.join("rebase-merge")).unwrap();
+
+        // A `git am` series is a rebase-apply directory marked `applying`.
+        fs::create_dir_all(base.join("rebase-apply")).unwrap();
+        fs::write(base.join("rebase-apply/applying"), "").unwrap();
+        assert_eq!(
+            operation_in_progress(&base),
+            Some("git am session".to_string())
+        );
+        fs::remove_dir_all(base.join("rebase-apply")).unwrap();
 
         // Cherry-pick takes precedence over revert ordering.
         fs::write(base.join("CHERRY_PICK_HEAD"), "abc\n").unwrap();
@@ -4090,6 +4908,231 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_checkout_commit_detaches_and_returns_to_branch() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "c1"], 10)
+            .await
+            .unwrap();
+        let c1 = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        fs::write(&f, "v2\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "c2"], 10)
+            .await
+            .unwrap();
+        let branch = runner
+            .run_read(&repo.path, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        checkout_commit(&runner, &repo.path, &c1)
+            .await
+            .expect("checking out a historical commit should detach");
+
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(head, c1);
+        assert_eq!(
+            fs::read_to_string(&f).unwrap(),
+            "v1\n",
+            "the old contents are checked out"
+        );
+        let symbolic = runner
+            .run_read(&repo.path, &["symbolic-ref", "-q", "HEAD"])
+            .await
+            .unwrap();
+        assert!(!symbolic.success(), "HEAD must be detached at the commit");
+
+        crate::git::refs::checkout_branch(&runner, &repo.path, &branch)
+            .await
+            .expect("returning to the branch should work");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v2\n");
+    }
+
+    #[tokio::test]
+    async fn test_checkout_commit_refuses_to_overwrite_dirty_files() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "c1"], 10)
+            .await
+            .unwrap();
+        let c1 = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        fs::write(&f, "v2\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "c2"], 10)
+            .await
+            .unwrap();
+        let c2 = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        fs::write(&f, "uncommitted\n").unwrap();
+        let err = checkout_commit(&runner, &repo.path, &c1)
+            .await
+            .expect_err("git refuses a checkout that would overwrite local changes");
+        assert_eq!(err.code, "Dirty");
+
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(head, c2, "a refused checkout leaves HEAD alone");
+        assert_eq!(
+            fs::read_to_string(&f).unwrap(),
+            "uncommitted\n",
+            "the local change is never discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_checkout_commit_refuses_mid_merge() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "c1"], 10)
+            .await
+            .unwrap();
+        let c1 = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        fs::write(git_dir.join("MERGE_HEAD"), "abc\n").unwrap();
+
+        let err = checkout_commit(&runner, &repo.path, &c1)
+            .await
+            .expect_err("checkout must refuse while a merge is in progress");
+        assert_eq!(err.code, "Conflict");
+        assert!(err.message.contains("merge"));
+    }
+
+    #[tokio::test]
+    async fn test_undo_refuses_a_pushed_tip() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "c1"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "v2\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "c2"], 10)
+            .await
+            .unwrap();
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        let bare = std::env::temp_dir().join(format!("vantage_bare_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&bare).unwrap();
+        runner
+            .run_write(&bare, &["init", "--bare"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(
+                &repo.path,
+                &["remote", "add", "origin", &bare.to_string_lossy()],
+                10,
+            )
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["push", "-u", "origin", "HEAD"], 10)
+            .await
+            .unwrap();
+
+        assert!(
+            check_pushed(&runner, &repo.path, &head).await.unwrap(),
+            "the pushed tip is on the remote"
+        );
+
+        let err = undo_last_commit(&runner, &repo.path)
+            .await
+            .expect_err("a published commit must not be undone");
+        assert_eq!(err.code, "Pushed");
+        assert!(err.message.contains("already on the remote"), "{err}");
+
+        let still = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(still, head, "the refused undo leaves HEAD where it was");
+
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[tokio::test]
     async fn test_amend_message_only_without_paths() {
         let runner = GitRunner::new();
         let repo = TempTestRepo::new(&runner).await;
@@ -4272,6 +5315,7 @@ mod tests {
             continue_args(OperationKind::Revert),
             &["revert", "--continue"]
         );
+        assert_eq!(continue_args(OperationKind::Am), &["am", "--continue"]);
 
         assert_eq!(abort_args(OperationKind::Merge), &["merge", "--abort"]);
         assert_eq!(abort_args(OperationKind::Rebase), &["rebase", "--abort"]);
@@ -4280,6 +5324,7 @@ mod tests {
             &["cherry-pick", "--abort"]
         );
         assert_eq!(abort_args(OperationKind::Revert), &["revert", "--abort"]);
+        assert_eq!(abort_args(OperationKind::Am), &["am", "--abort"]);
     }
 
     #[tokio::test]
@@ -4438,6 +5483,16 @@ mod tests {
         abort_operation(&runner, &repo.path).await.unwrap();
         assert_eq!(detect_operation(&git_dir), None);
         assert_eq!(fs::read_to_string(&f).unwrap(), "base two\n");
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            base_branch,
+            "aborting a detached rebase returns to the branch it started from"
+        );
 
         // Rebase again and finish it.
         runner
@@ -4739,5 +5794,1942 @@ mod tests {
             "message: {}",
             err.message
         );
+    }
+
+    // ---- conflict resolution --------------------------------------------
+
+    /// Create a merge conflict on `f.txt`: the checked-out branch has `main`,
+    /// the `other` branch has `other`, both edited from a `base` commit.
+    /// Returns the checked-out branch name.
+    async fn start_conflicting_merge(runner: &GitRunner, repo: &TempTestRepo) -> String {
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = runner
+            .run_read(&repo.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "other\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "other"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "main\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "merge should conflict");
+        base_branch
+    }
+
+    async fn head_sha(runner: &GitRunner, repo: &TempTestRepo) -> String {
+        runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    async fn branch_name(runner: &GitRunner, repo: &TempTestRepo) -> String {
+        runner
+            .run_read(&repo.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn test_parse_conflict_entries_stage_matrix() {
+        let input = b"100644 aaa 1\tf.txt\x00100644 bbb 2\tf.txt\x00100644 ccc 3\tf.txt\x00100644 ddd 2\tadd-add.txt\x00100644 eee 3\tadd-add.txt\x00100644 fff 1\tdel.txt\x00100644 ggg 2\tdel.txt\x00";
+        let entries = parse_conflict_entries(input);
+        assert_eq!(entries.len(), 3);
+
+        let both = &entries[0];
+        assert_eq!(both.path, "f.txt");
+        assert!(both.has_base && both.has_ours && both.has_theirs);
+        assert_eq!(both.kind_label(), "modified in both");
+        assert!(both.has_side(ConflictSide::Ours));
+        assert!(!both.side_deletes(ConflictSide::Theirs));
+
+        let added = &entries[1];
+        assert!(!added.has_base && added.has_ours && added.has_theirs);
+        assert_eq!(added.kind_label(), "added in both");
+
+        let deleted = &entries[2];
+        assert!(deleted.has_base && deleted.has_ours && !deleted.has_theirs);
+        assert_eq!(deleted.kind_label(), "deleted by them");
+        assert!(deleted.side_deletes(ConflictSide::Theirs));
+        assert!(!deleted.side_deletes(ConflictSide::Ours));
+    }
+
+    #[tokio::test]
+    async fn test_conflict_entries_report_the_merge_stage_matrix() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        start_conflicting_merge(&runner, &repo).await;
+
+        let entries = conflict_entries(&runner, &repo.path).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "f.txt");
+        assert!(entries[0].has_base && entries[0].has_ours && entries[0].has_theirs);
+        assert_eq!(entries[0].kind_label(), "modified in both");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_takes_each_side_and_stages_it() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        start_conflicting_merge(&runner, &repo).await;
+
+        // Theirs: the incoming branch's content, staged.
+        resolve_conflict(&runner, &repo.path, "f.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "other\n");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+        let staged = runner
+            .run_read(&repo.path, &["show", ":f.txt"])
+            .await
+            .unwrap()
+            .stdout_string();
+        assert_eq!(staged, "other\n", "the resolution must be what is staged");
+
+        // Redo the conflict and take ours this time.
+        runner
+            .run_write(&repo.path, &["merge", "--abort"], 20)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        resolve_conflict(&runner, &repo.path, "f.txt", ConflictSide::Ours)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "main\n");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_deletion_side_removes_the_file() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let d = repo.path.join("d.txt");
+
+        fs::write(&d, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "d.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["rm", "-q", "d.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "delete"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        fs::write(&d, "main\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "modify"], 10)
+            .await
+            .unwrap();
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "modify/delete should conflict");
+
+        let entries = conflict_entries(&runner, &repo.path).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].has_base && entries[0].has_ours && !entries[0].has_theirs);
+        assert!(entries[0].side_deletes(ConflictSide::Theirs));
+
+        resolve_conflict(&runner, &repo.path, "d.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert!(!d.exists(), "taking the deleting side removes the file");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_refuses_a_path_that_is_not_unmerged() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        fs::write(repo.path.join("clean.txt"), "clean\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "clean.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+
+        let err = resolve_conflict(&runner, &repo.path, "clean.txt", ConflictSide::Ours)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "Conflict");
+        assert!(
+            err.message.contains("clean.txt"),
+            "message: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_treats_the_path_as_literal() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let glob = repo.path.join("*.txt");
+        let plain = repo.path.join("a.txt");
+        for f in [&glob, &plain] {
+            fs::write(f, "base\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["add", "-A"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        for f in [&glob, &plain] {
+            fs::write(f, "other\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["commit", "-am", "other"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        for f in [&glob, &plain] {
+            fs::write(f, "main\n").unwrap();
+        }
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "both files should conflict");
+        let plain_before = fs::read_to_string(&plain).unwrap();
+        assert!(plain_before.contains("<<<<<<<"), "a.txt is conflicted");
+
+        // The path is a file literally named `*.txt`; without literal
+        // pathspecs git would expand it and also take `a.txt`.
+        resolve_conflict(&runner, &repo.path, "*.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&glob).unwrap(), "other\n");
+        assert_eq!(
+            unmerged_paths(&runner, &repo.path).await.unwrap(),
+            ["a.txt"],
+            "resolving `*.txt` must leave the glob-matched a.txt unmerged"
+        );
+        assert_eq!(
+            fs::read_to_string(&plain).unwrap(),
+            plain_before,
+            "the working tree of a.txt is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_conflict_rename_delete_takes_each_side() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let old = repo.path.join("old.txt");
+        let renamed = repo.path.join("renamed.txt");
+        fs::write(&old, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "-A"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "other"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["mv", "old.txt", "renamed.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "rename"], 10)
+            .await
+            .unwrap();
+
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["rm", "-q", "old.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "delete"], 10)
+            .await
+            .unwrap();
+
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "rename/delete should conflict");
+
+        // The renamed path keeps the base stage and the renamed side only.
+        let entries = conflict_entries(&runner, &repo.path).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "renamed.txt");
+        assert!(entries[0].has_base && !entries[0].has_ours && entries[0].has_theirs);
+        assert_eq!(entries[0].kind_label(), "deleted by us");
+
+        // Taking their side keeps the renamed file.
+        resolve_conflict(&runner, &repo.path, "renamed.txt", ConflictSide::Theirs)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "base\n");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Redo the merge and take our side, which deleted it.
+        runner
+            .run_write(&repo.path, &["merge", "--abort"], 20)
+            .await
+            .unwrap();
+        let out = runner
+            .run_write(&repo.path, &["merge", "other"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success());
+        resolve_conflict(&runner, &repo.path, "renamed.txt", ConflictSide::Ours)
+            .await
+            .unwrap();
+        assert!(!renamed.exists(), "our side deleted the renamed file");
+        assert!(unmerged_paths(&runner, &repo.path)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_continue_precheck_names_files_without_mutating() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        start_conflicting_merge(&runner, &repo).await;
+        let before = head_sha(&runner, &repo).await;
+
+        let err = continue_operation(&runner, &repo.path).await.unwrap_err();
+        assert_eq!(err.code, "Conflict");
+        assert!(err.message.contains("f.txt"), "message: {}", err.message);
+        assert!(
+            err.message.contains("resolve"),
+            "message should say what to do: {}",
+            err.message
+        );
+
+        // The pre-check must not have run git's continue (which would have
+        // written a merge commit or changed HEAD).
+        assert_eq!(head_sha(&runner, &repo).await, before);
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::Merge));
+    }
+
+    #[tokio::test]
+    async fn test_abort_operation_restores_head_for_each_kind() {
+        let runner = GitRunner::new();
+
+        // Merge.
+        let repo = TempTestRepo::new(&runner).await;
+        let base_branch = start_conflicting_merge(&runner, &repo).await;
+        let before = head_sha(&runner, &repo).await;
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(head_sha(&runner, &repo).await, before);
+        assert_eq!(branch_name(&runner, &repo).await, base_branch);
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), None);
+
+        // Cherry-pick.
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "topic"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "topic\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "topic"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["checkout", "-"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "main\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+        let before = head_sha(&runner, &repo).await;
+        let out = runner
+            .run_write(&repo.path, &["cherry-pick", "topic"], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "cherry-pick should conflict");
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(head_sha(&runner, &repo).await, before);
+
+        // Revert: the commit is conflicted by a later edit of the same line.
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "one\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "one"], 10)
+            .await
+            .unwrap();
+        let one = head_sha(&runner, &repo).await;
+        fs::write(&f, "two\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "two"], 10)
+            .await
+            .unwrap();
+        let before = head_sha(&runner, &repo).await;
+        let out = runner
+            .run_write(&repo.path, &["revert", "--no-edit", &one], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "revert should conflict");
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(head_sha(&runner, &repo).await, before);
+    }
+
+    #[tokio::test]
+    async fn test_am_operation_is_detected_and_aborted() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("f.txt");
+        let patches = repo.path.join("patches");
+        fs::create_dir_all(&patches).unwrap();
+
+        fs::write(&f, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "f.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "base"], 10)
+            .await
+            .unwrap();
+        let base_branch = branch_name(&runner, &repo).await;
+
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "topic"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "topic\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "topic"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(
+                &repo.path,
+                &["format-patch", "-1", "-o", patches.to_str().unwrap()],
+                20,
+            )
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["checkout", &base_branch], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "main\n").unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-am", "main"], 10)
+            .await
+            .unwrap();
+
+        let patch = fs::read_dir(&patches)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path().to_string_lossy().to_string())
+            .next()
+            .expect("one patch");
+        let before = head_sha(&runner, &repo).await;
+        let out = runner
+            .run_write(&repo.path, &["am", &patch], 20)
+            .await
+            .unwrap();
+        assert!(!out.success(), "am should conflict");
+
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::Am));
+
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(head_sha(&runner, &repo).await, before);
+        assert_eq!(branch_name(&runner, &repo).await, base_branch);
+        assert_eq!(detect_operation(&git_dir), None);
+    }
+
+    async fn commit_test_file(
+        runner: &GitRunner,
+        repo_path: &Path,
+        file: &str,
+        contents: &str,
+        message: &str,
+    ) -> String {
+        fs::write(repo_path.join(file), contents).unwrap();
+        runner
+            .run_write(repo_path, &["add", file], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(repo_path, &["commit", "-m", message], 10)
+            .await
+            .unwrap();
+        runner
+            .run_read(repo_path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    async fn subjects(runner: &GitRunner, repo_path: &Path) -> Vec<String> {
+        runner
+            .run_read(repo_path, &["log", "--format=%s"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    async fn tree_sha(runner: &GitRunner, repo_path: &Path, rev: &str) -> String {
+        runner
+            .run_read(repo_path, &["rev-parse", &format!("{rev}^{{tree}}")])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_squash_commits_into_one_with_message_and_backup() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        commit_test_file(&runner, &repo.path, "a.txt", "a\n", "first").await;
+        let c2 = commit_test_file(&runner, &repo.path, "b.txt", "b\n", "second").await;
+        let c3 = commit_test_file(&runner, &repo.path, "c.txt", "c\n", "third").await;
+        let tree_before = tree_sha(&runner, &repo.path, "HEAD").await;
+
+        let squashed = squash_commits(
+            &runner,
+            &repo.path,
+            &c2,
+            "Combined work",
+            Some("Includes second and third"),
+        )
+        .await
+        .expect("squash should succeed");
+        assert_eq!(squashed.subject, "Combined work");
+        assert_eq!(squashed.body, "Includes second and third");
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["Combined work", "first"]
+        );
+        assert_eq!(
+            tree_sha(&runner, &repo.path, "HEAD").await,
+            tree_before,
+            "squash must preserve the final tree"
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            "",
+            "working tree must stay clean"
+        );
+
+        let backups = list_backups(&runner, &repo.path).await.unwrap();
+        let backup = backups
+            .iter()
+            .find(|b| b.kind == "squash")
+            .expect("a squash backup must be recorded");
+        // Recovery restores the exact pre-squash history.
+        restore_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        let restored = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(restored, c3);
+    }
+
+    #[tokio::test]
+    async fn test_squash_refuses_dirty_pushed_merge_and_initial_ranges() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        // Root commit only: squashing down to it is refused.
+        let root = commit_test_file(&runner, &repo.path, "a.txt", "a\n", "root").await;
+        fs::write(repo.path.join("b.txt"), "b\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "b.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "second"], 10)
+            .await
+            .unwrap();
+        let second = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        commit_test_file(&runner, &repo.path, "c.txt", "c\n", "third").await;
+        let root_err = squash_commits(&runner, &repo.path, &root, "combined", None)
+            .await
+            .unwrap_err();
+        assert!(
+            root_err.message.contains("initial commit"),
+            "message: {}",
+            root_err.message
+        );
+
+        // Dirty tree is refused before any backup or move.
+        fs::write(repo.path.join("a.txt"), "dirty\n").unwrap();
+        let dirty_err = squash_commits(&runner, &repo.path, &second, "combined", None)
+            .await
+            .unwrap_err();
+        assert_eq!(dirty_err.code, "Dirty");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+        fs::write(repo.path.join("a.txt"), "a\n").unwrap();
+
+        // A commit reachable from a remote branch is refused.
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "refs/remotes/origin/main", &second],
+                10,
+            )
+            .await
+            .unwrap();
+        let pushed_err = squash_commits(&runner, &repo.path, &second, "combined", None)
+            .await
+            .unwrap_err();
+        assert!(
+            pushed_err.message.contains("already on the remote"),
+            "message: {}",
+            pushed_err.message
+        );
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "-d", "refs/remotes/origin/main"],
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "refusals must not leave backup refs"
+        );
+
+        // A merge commit in the range is refused.
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "side"], 10)
+            .await
+            .unwrap();
+        commit_test_file(&runner, &repo.path, "side.txt", "s\n", "side work").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-"], 10)
+            .await
+            .unwrap();
+        commit_test_file(&runner, &repo.path, "main.txt", "m\n", "main work").await;
+        runner
+            .run_write(
+                &repo.path,
+                &["merge", "--no-ff", "side", "-m", "merge side"],
+                10,
+            )
+            .await
+            .unwrap();
+        let merge_err = squash_commits(&runner, &repo.path, &second, "combined", None)
+            .await
+            .unwrap_err();
+        assert!(
+            merge_err.message.contains("merge commit"),
+            "message: {}",
+            merge_err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_squash_refuses_in_progress_operation() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        commit_test_file(&runner, &repo.path, "a.txt", "a\n", "first").await;
+        let second = commit_test_file(&runner, &repo.path, "b.txt", "b\n", "second").await;
+
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        fs::write(git_dir.join("MERGE_HEAD"), format!("{second}\n")).unwrap();
+        let err = squash_commits(&runner, &repo.path, &second, "combined", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "Conflict");
+        assert!(
+            err.message.contains("in progress"),
+            "message: {}",
+            err.message
+        );
+        let err = move_commit(&runner, &repo.path, &second, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "Conflict");
+    }
+
+    #[tokio::test]
+    async fn test_move_commit_up_and_down_swap_adjacent_history() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        commit_test_file(&runner, &repo.path, "a.txt", "a\n", "init").await;
+        let _a = commit_test_file(&runner, &repo.path, "b.txt", "b\n", "A").await;
+        let b = commit_test_file(&runner, &repo.path, "c.txt", "c\n", "B").await;
+        commit_test_file(&runner, &repo.path, "d.txt", "d\n", "C").await;
+        let old_head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        let old_tree = tree_sha(&runner, &repo.path, "HEAD").await;
+
+        // Move B up past C: newest-first becomes B, C, A, init.
+        move_commit(&runner, &repo.path, &b, MoveDirection::Up)
+            .await
+            .expect("move up should succeed");
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["B", "C", "A", "init"]
+        );
+        assert_eq!(
+            tree_sha(&runner, &repo.path, "HEAD").await,
+            old_tree,
+            "reordering must preserve the final tree"
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            "",
+            "working tree must stay clean after a reorder"
+        );
+        let backups = list_backups(&runner, &repo.path).await.unwrap();
+        let backup = backups
+            .iter()
+            .find(|b| b.kind == "reorder")
+            .expect("a reorder backup must be recorded");
+        restore_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["C", "B", "A", "init"]
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["rev-parse", "HEAD"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim()
+                .to_string(),
+            old_head
+        );
+
+        // Move B down past A: newest-first becomes C, A, B, init.
+        move_commit(&runner, &repo.path, &b, MoveDirection::Down)
+            .await
+            .expect("move down should succeed");
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["C", "A", "B", "init"]
+        );
+        assert_eq!(tree_sha(&runner, &repo.path, "HEAD").await, old_tree);
+        // Move the rewritten A up past C using its current SHA.
+        let a_now = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD~1"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        move_commit(&runner, &repo.path, &a_now, MoveDirection::Up)
+            .await
+            .expect("move up uses the rewritten SHA");
+        assert_eq!(
+            subjects(&runner, &repo.path).await,
+            vec!["A", "C", "B", "init"]
+        );
+        assert_eq!(tree_sha(&runner, &repo.path, "HEAD").await, old_tree);
+    }
+
+    #[tokio::test]
+    async fn test_move_commit_refuses_boundaries_pushed_and_conflict() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let root = commit_test_file(&runner, &repo.path, "a.txt", "base\n", "init").await;
+        let a = commit_test_file(&runner, &repo.path, "a.txt", "A\n", "A").await;
+        let b = commit_test_file(&runner, &repo.path, "a.txt", "B\n", "B").await;
+
+        // Dirty tree refused, nothing changed.
+        fs::write(repo.path.join("untracked.txt"), "x\n").unwrap();
+        let dirty = move_commit(&runner, &repo.path, &b, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert_eq!(dirty.code, "Dirty");
+        fs::remove_file(repo.path.join("untracked.txt")).unwrap();
+
+        // HEAD cannot move up; the initial commit cannot move either way.
+        let head_up = move_commit(&runner, &repo.path, &b, MoveDirection::Up)
+            .await
+            .unwrap_err();
+        assert!(
+            head_up.message.contains("cannot move up"),
+            "{}",
+            head_up.message
+        );
+        let initial_down = move_commit(&runner, &repo.path, &root, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            initial_down.message.contains("initial commit"),
+            "{}",
+            initial_down.message
+        );
+        let initial_up = move_commit(&runner, &repo.path, &root, MoveDirection::Up)
+            .await
+            .unwrap_err();
+        assert!(
+            initial_up.message.contains("initial commit"),
+            "{}",
+            initial_up.message
+        );
+
+        // Pushed neighbor refuses the reorder.
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "refs/remotes/origin/main", &a],
+                10,
+            )
+            .await
+            .unwrap();
+        let pushed = move_commit(&runner, &repo.path, &b, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            pushed.message.contains("already on the remote"),
+            "{}",
+            pushed.message
+        );
+        runner
+            .run_write(
+                &repo.path,
+                &["update-ref", "-d", "refs/remotes/origin/main"],
+                10,
+            )
+            .await
+            .unwrap();
+
+        // Swapping A and B conflicts on a.txt; the original history is
+        // restored and no rebase or backup is left behind.
+        let conflict = move_commit(&runner, &repo.path, &a, MoveDirection::Up)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, "Conflict", "message: {}", conflict.message);
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["rev-parse", "HEAD"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim()
+                .to_string(),
+            b
+        );
+        assert_eq!(fs::read_to_string(repo.path.join("a.txt")).unwrap(), "B\n");
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            ""
+        );
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert!(operation_in_progress(&git_dir).is_none());
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "a conflicted reorder must clean up its backup ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_move_commit_refuses_merge_commit_and_history_off_branch() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        commit_test_file(&runner, &repo.path, "base.txt", "base\n", "init").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-b", "side"], 10)
+            .await
+            .unwrap();
+        let side = commit_test_file(&runner, &repo.path, "side.txt", "s\n", "side").await;
+        runner
+            .run_write(&repo.path, &["checkout", "-"], 10)
+            .await
+            .unwrap();
+        commit_test_file(&runner, &repo.path, "main.txt", "m\n", "main").await;
+        let main_tip = commit_test_file(&runner, &repo.path, "main2.txt", "m2\n", "main 2").await;
+        runner
+            .run_write(
+                &repo.path,
+                &["merge", "--no-ff", "side", "-m", "merge side"],
+                10,
+            )
+            .await
+            .unwrap();
+        let merge_sha = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        let merge_err = move_commit(&runner, &repo.path, &merge_sha, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            merge_err.message.contains("merge commit"),
+            "{}",
+            merge_err.message
+        );
+
+        // A commit only reachable through the second parent of a merge is not
+        // on the first-parent chain and cannot be reordered here.
+        let side_err = move_commit(&runner, &repo.path, &side, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            side_err.message.contains("first-parent"),
+            "{}",
+            side_err.message
+        );
+
+        // Reordering a commit below a merge would replay the merge through a
+        // linear rebase, which flattens it; refuse and leave history intact.
+        let below_merge_err = move_commit(&runner, &repo.path, &main_tip, MoveDirection::Down)
+            .await
+            .unwrap_err();
+        assert!(
+            below_merge_err.message.contains("merge commit"),
+            "{}",
+            below_merge_err.message
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["rev-parse", "HEAD"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            merge_sha
+        );
+        assert_eq!(
+            runner
+                .run_read(&repo.path, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .stdout_string()
+                .trim(),
+            ""
+        );
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "a refused reorder must not leave a backup ref"
+        );
+    }
+    #[tokio::test]
+    async fn test_backup_browser_restores_and_deletes_tracked_discard() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        fs::write(&f, "v2\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["file.txt".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v1\n");
+
+        let listed = list_backups(&runner, &repo.path).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].r#ref, backup.r#ref);
+        assert_eq!(listed[0].kind, "discard");
+
+        restore_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v2\n");
+
+        delete_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "deleting a backup removes its ref and metadata"
+        );
+        let ref_check = runner
+            .run_read(&repo.path, &["rev-parse", "--verify", &backup.r#ref])
+            .await
+            .unwrap();
+        assert!(!ref_check.success(), "backup ref must be gone");
+    }
+
+    #[tokio::test]
+    async fn test_history_restore_refuses_a_dirty_working_tree() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+        let head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        fs::write(&f, "amended\n").unwrap();
+        amend_commit(
+            &runner,
+            &repo.path,
+            &["file.txt".to_string()],
+            "amended commit",
+            None,
+        )
+        .await
+        .unwrap();
+        let backups = list_backups(&runner, &repo.path).await.unwrap();
+        let amend_backup = backups.iter().find(|b| b.kind == "amend").unwrap();
+
+        fs::write(&f, "unsaved work\n").unwrap();
+        let err = restore_backup(&runner, &repo.path, &amend_backup.r#ref)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("uncommitted changes"),
+            "message: {}",
+            err.message
+        );
+        assert_eq!(fs::read_to_string(&f).unwrap(), "unsaved work\n");
+        let still_head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_ne!(still_head, head, "a refused restore must not move HEAD");
+
+        fs::write(&f, "amended\n").unwrap();
+        restore_backup(&runner, &repo.path, &amend_backup.r#ref)
+            .await
+            .unwrap();
+        let restored_head = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(restored_head, head);
+    }
+
+    #[tokio::test]
+    async fn test_untracked_trash_list_restore_overwrite_guard_and_delete() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let base = repo.path.join("base.txt");
+        fs::write(&base, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "base.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let sub = repo.path.join("notes");
+        fs::create_dir_all(&sub).unwrap();
+        let f = sub.join("new.txt");
+        fs::write(&f, "hello trash\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["notes/new.txt".to_string()])
+            .await
+            .unwrap();
+        assert!(!f.exists());
+
+        let trash = list_trash(&runner, &repo.path).await.unwrap();
+        assert_eq!(trash.len(), 1);
+        let entry = &trash[0];
+        assert_eq!(entry.original_path, "notes/new.txt");
+        assert_eq!(entry.size_bytes, "hello trash\n".len() as u64);
+        assert!(!entry.destination_exists);
+        assert!(
+            entry.created_at.contains('T'),
+            "trash entries carry a dated timestamp: {}",
+            entry.created_at
+        );
+        let expected_id = backup.r#ref.rsplit('/').next().unwrap();
+        assert_eq!(entry.id, expected_id);
+
+        restore_trash(&runner, &repo.path, &entry.id, &entry.original_path, false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "hello trash\n");
+        assert!(list_trash(&runner, &repo.path).await.unwrap().is_empty());
+        assert!(
+            list_backups(&runner, &repo.path).await.unwrap().is_empty(),
+            "an untracked-only backup is retired once its trash is restored"
+        );
+
+        // Discard again, then leave a newer file at the same path: restoring
+        // must refuse to overwrite it unless overwrite is requested.
+        fs::write(&f, "second copy\n").unwrap();
+        discard(&runner, &repo.path, &["notes/new.txt".to_string()])
+            .await
+            .unwrap();
+        fs::write(&f, "newer local file\n").unwrap();
+        let trash = list_trash(&runner, &repo.path).await.unwrap();
+        assert!(trash[0].destination_exists);
+        let err = restore_trash(
+            &runner,
+            &repo.path,
+            &trash[0].id,
+            &trash[0].original_path,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("already exists"),
+            "message: {}",
+            err.message
+        );
+        assert_eq!(fs::read_to_string(&f).unwrap(), "newer local file\n");
+
+        restore_trash(
+            &runner,
+            &repo.path,
+            &trash[0].id,
+            &trash[0].original_path,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "second copy\n");
+
+        // Delete removes the trashed copy and its now-empty backup record.
+        fs::remove_file(&f).unwrap();
+        fs::write(&f, "delete me\n").unwrap();
+        discard(&runner, &repo.path, &["notes/new.txt".to_string()])
+            .await
+            .unwrap();
+        let trash = list_trash(&runner, &repo.path).await.unwrap();
+        delete_trash(&runner, &repo.path, &trash[0].id, &trash[0].original_path)
+            .await
+            .unwrap();
+        assert!(!f.exists());
+        assert!(list_trash(&runner, &repo.path).await.unwrap().is_empty());
+        assert!(list_backups(&runner, &repo.path).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_restore_discard_backup_restores_mixed_tracked_and_untracked() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("tracked.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "tracked.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+        fs::write(&f, "v2\n").unwrap();
+        let untracked = repo.path.join("scratch.txt");
+        fs::write(&untracked, "draft\n").unwrap();
+
+        let backup = discard(
+            &runner,
+            &repo.path,
+            &["tracked.txt".to_string(), "scratch.txt".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v1\n");
+        assert!(!untracked.exists());
+
+        restore_backup(&runner, &repo.path, &backup.r#ref)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "v2\n");
+        assert_eq!(fs::read_to_string(&untracked).unwrap(), "draft\n");
+    }
+
+    #[tokio::test]
+    async fn test_prune_removes_old_backup_records_and_trash() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let base = repo.path.join("base.txt");
+        fs::write(&base, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "base.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let untracked = repo.path.join("old-notes.txt");
+        fs::write(&untracked, "old draft\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["old-notes.txt".to_string()])
+            .await
+            .unwrap();
+        let id = backup.r#ref.rsplit('/').next().unwrap().to_string();
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        let record_path = git_dir.join("vantage-backups").join(format!("{id}.json"));
+        let content = fs::read_to_string(&record_path).unwrap();
+        let mut record: BackupRecord = serde_json::from_str(&content).unwrap();
+        record.created_at = (Utc::now() - chrono::Duration::days(40)).to_rfc3339();
+        fs::write(&record_path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+
+        let removed = prune_old_backups(&runner, &repo.path).await;
+        assert_eq!(removed, 1);
+        assert!(list_backups(&runner, &repo.path).await.unwrap().is_empty());
+        assert!(!record_path.exists(), "prune removes the metadata record");
+        assert!(
+            !git_dir.join("vantage-trash").join(&id).exists(),
+            "prune removes trash owned by the old backup"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_backup_actions_refuse_non_backup_refs() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let f = repo.path.join("file.txt");
+        fs::write(&f, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let err = delete_backup(&runner, &repo.path, "refs/heads/main")
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid backup"), "{}", err.message);
+        let heads = runner
+            .run_read(&repo.path, &["rev-parse", "--verify", "refs/heads/main"])
+            .await
+            .unwrap();
+        assert!(
+            heads.success(),
+            "a branch ref must survive a rejected delete"
+        );
+
+        for bad in [
+            "../escape",
+            "refs/vantage/backup/../escape",
+            "refs/vantage/backup/a/b",
+            "refs/tags/v1",
+        ] {
+            assert!(delete_backup(&runner, &repo.path, bad).await.is_err());
+            assert!(restore_backup(&runner, &repo.path, bad).await.is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_trash_restore_rejects_traversal_and_symlinked_parents() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let base = repo.path.join("base.txt");
+        fs::write(&base, "base\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "base.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "init"], 10)
+            .await
+            .unwrap();
+
+        let outside =
+            std::env::temp_dir().join(format!("vantage_outside_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(repo.path.join("linked")).unwrap();
+        let f = repo.path.join("linked").join("escape.txt");
+        fs::write(&f, "secret\n").unwrap();
+        let backup = discard(&runner, &repo.path, &["linked/escape.txt".to_string()])
+            .await
+            .unwrap();
+        let id = backup.r#ref.rsplit('/').next().unwrap().to_string();
+        fs::remove_dir(repo.path.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.path.join("linked")).unwrap();
+
+        let err = restore_trash(&runner, &repo.path, &id, "linked/escape.txt", false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("symbolic link"),
+            "message: {}",
+            err.message
+        );
+        assert!(
+            !outside.join("escape.txt").exists(),
+            "restore must not write through a symlinked parent"
+        );
+
+        let err = restore_trash(&runner, &repo.path, &id, "../escape.txt", true)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid file path"), "{}", err.message);
+
+        let err = restore_trash(&runner, &repo.path, "../outside", "escape.txt", false)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid trash"), "{}", err.message);
+        let _ = fs::remove_dir_all(&outside);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failing_hook_reports_hook_error_and_no_verify_bypasses_once() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        write_hook(
+            &repo.path,
+            "pre-commit",
+            "echo ran >> \"$PWD/hook-runs.txt\"\n\
+             printf '\\033[31mblocked by pre-commit\\033[0m\\n' >&2\n\
+             exit 1",
+        );
+        fs::write(repo.path.join("chosen.txt"), "public content\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "chosen.txt"], 10)
+            .await
+            .unwrap();
+
+        let error = commit(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "blocked commit",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("the failing hook must reject the commit");
+        assert!(
+            error.is_hook_failure(),
+            "expected HookFailed, got {}: {}",
+            error.code,
+            error.message
+        );
+        let output = error.output().unwrap_or_default();
+        assert!(output.contains("blocked by pre-commit"), "output: {output}");
+        assert!(
+            !output.contains('\u{1b}'),
+            "hook output must be stripped of ANSI escapes: {output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path.join("hook-runs.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Explicit bypass: succeeds and does not run pre-commit again.
+        let summary = commit_with_options(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "blocked commit",
+            None,
+            &[],
+            None,
+            true,
+        )
+        .await
+        .expect("--no-verify must commit despite the failing hook");
+        assert_eq!(summary.subject, "blocked commit");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("hook-runs.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "the bypassed hook must not have run a second time"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_amend_failing_hook_reports_hook_error_and_supports_bypass() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let file = repo.path.join("file.txt");
+        fs::write(&file, "v1\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "file.txt"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["commit", "-m", "initial"], 10)
+            .await
+            .unwrap();
+        let before = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+
+        write_hook(
+            &repo.path,
+            "commit-msg",
+            "echo 'rejected by commit-msg' >&2\nexit 1",
+        );
+        let error =
+            amend_commit_with_options(&runner, &repo.path, &[], "new subject", None, None, false)
+                .await
+                .expect_err("the failing commit-msg hook must reject the amend");
+        assert!(error.is_hook_failure(), "code: {}", error.code);
+        assert!(error
+            .output()
+            .unwrap_or_default()
+            .contains("rejected by commit-msg"));
+        let after_failure = runner
+            .run_read(&repo.path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout_string()
+            .trim()
+            .to_string();
+        assert_eq!(before, after_failure, "a rejected amend must not move HEAD");
+
+        let amended =
+            amend_commit_with_options(&runner, &repo.path, &[], "new subject", None, None, true)
+                .await
+                .expect("--no-verify must allow the amend");
+        assert_eq!(amended.subject, "new subject");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_login_shell_env_overlay_reaches_pre_commit_hook() {
+        let runner = GitRunner::new();
+        runner.set_hook_env(vec![(
+            "VANTAGE_HOOK_GREETING".to_string(),
+            "hello-from-shell".to_string(),
+        )]);
+        let repo = TempTestRepo::new(&runner).await;
+        write_hook(
+            &repo.path,
+            "pre-commit",
+            "printf '%s' \"$VANTAGE_HOOK_GREETING\" > \"$PWD/hook-env.txt\"",
+        );
+        fs::write(repo.path.join("chosen.txt"), "content\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "chosen.txt"], 10)
+            .await
+            .unwrap();
+
+        commit(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "commit sees overlay",
+            None,
+            &[],
+        )
+        .await
+        .expect("commit should succeed");
+        assert_eq!(
+            fs::read_to_string(repo.path.join("hook-env.txt")).unwrap(),
+            "hello-from-shell"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_custom_relative_hooks_path_is_recognised_and_non_hook_failures_stay_other() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let hooks = repo.path.join(".githooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\necho custom-hook-blocked >&2\nexit 1\n").unwrap();
+        let mut perms = fs::metadata(&hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hook, perms).unwrap();
+        runner
+            .run_write(&repo.path, &["config", "core.hooksPath", ".githooks"], 10)
+            .await
+            .unwrap();
+
+        fs::write(repo.path.join("chosen.txt"), "one\n").unwrap();
+        runner
+            .run_write(&repo.path, &["add", "chosen.txt"], 10)
+            .await
+            .unwrap();
+        let error = commit(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "blocked by custom hook",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("the custom-path hook must reject the commit");
+        assert!(
+            error.is_hook_failure(),
+            "code: {} message: {}",
+            error.code,
+            error.message
+        );
+        assert!(error
+            .output()
+            .unwrap_or_default()
+            .contains("custom-hook-blocked"));
+
+        // Same hook, but git fails for a non-hook reason (exit 128 from
+        // signing): it must not be offered as a hook failure.
+        let pass_hook = hooks.join("pre-commit");
+        fs::write(&pass_hook, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&pass_hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&pass_hook, perms).unwrap();
+        runner
+            .run_write(&repo.path, &["config", "commit.gpgsign", "true"], 10)
+            .await
+            .unwrap();
+        runner
+            .run_write(&repo.path, &["config", "gpg.program", "/usr/bin/false"], 10)
+            .await
+            .unwrap();
+        let error = commit(
+            &runner,
+            &repo.path,
+            &["chosen.txt".to_string()],
+            "signing fails",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("signing failure must still fail the commit");
+        assert!(!error.is_hook_failure(), "code: {}", error.code);
+        assert_eq!(error.code, "Other");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_non_executable_hook_file_is_not_treated_as_installed() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        fs::write(
+            repo.path.join(".git/hooks/pre-commit"),
+            "#!/bin/sh\nexit 1\n",
+        )
+        .unwrap();
+        assert!(
+            !has_commit_hooks(&runner, &repo.path).await,
+            "a non-executable hook file is not a hook Git will run"
+        );
+        let mut perms = fs::metadata(repo.path.join(".git/hooks/pre-commit"))
+            .unwrap()
+            .permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        fs::set_permissions(repo.path.join(".git/hooks/pre-commit"), perms).unwrap();
+        assert!(has_commit_hooks(&runner, &repo.path).await);
+    }
+    async fn git_ok(runner: &GitRunner, repo_path: &Path, args: &[&str]) -> String {
+        let out = runner.run_write(repo_path, args, 30).await.unwrap();
+        assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+        out.stdout_string()
+    }
+
+    async fn seed_cherry_pick_repo(
+        runner: &GitRunner,
+        repo: &TempTestRepo,
+    ) -> (String, String, String) {
+        fs::write(repo.path.join("base.txt"), "base\n").unwrap();
+        git_ok(runner, &repo.path, &["add", "base.txt"]).await;
+        git_ok(runner, &repo.path, &["commit", "-m", "base"]).await;
+
+        git_ok(runner, &repo.path, &["checkout", "-b", "topic"]).await;
+        fs::write(repo.path.join("one.txt"), "one\n").unwrap();
+        git_ok(runner, &repo.path, &["add", "one.txt"]).await;
+        git_ok(runner, &repo.path, &["commit", "-m", "c1"]).await;
+        let c1 = git_ok(runner, &repo.path, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        fs::write(repo.path.join("two.txt"), "two\n").unwrap();
+        git_ok(runner, &repo.path, &["add", "two.txt"]).await;
+        git_ok(runner, &repo.path, &["commit", "-m", "c2"]).await;
+        let c2 = git_ok(runner, &repo.path, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        git_ok(runner, &repo.path, &["checkout", "main"]).await;
+        let base = git_ok(runner, &repo.path, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        (base, c1, c2)
+    }
+
+    #[tokio::test]
+    async fn test_cherry_pick_single_range_and_targets() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let (base, c1, c2) = seed_cherry_pick_repo(&runner, &repo).await;
+
+        // Single commit onto the current branch.
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c2),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect("single cherry-pick should succeed");
+        assert_eq!(outcome.branch, "main");
+        assert_eq!(outcome.total, 1);
+        assert!(!outcome.conflicted);
+        assert!(repo.path.join("two.txt").exists());
+        assert!(!repo.path.join("one.txt").exists());
+        let subject = git_ok(&runner, &repo.path, &["log", "-1", "--format=%s"]).await;
+        assert_eq!(subject.trim(), "c2");
+
+        // A range is applied oldest first, so the newest selected commit is on top.
+        git_ok(&runner, &repo.path, &["reset", "--hard", &base]).await;
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            &[c1.clone(), c2.clone()],
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect("range cherry-pick should succeed");
+        assert_eq!(outcome.total, 2);
+        let log = git_ok(&runner, &repo.path, &["log", "-2", "--format=%s"]).await;
+        assert_eq!(log.lines().collect::<Vec<_>>(), vec!["c2", "c1"]);
+        assert!(repo.path.join("one.txt").exists());
+        assert!(repo.path.join("two.txt").exists());
+
+        // Cherry-pick onto another existing branch (checking it out first).
+        git_ok(&runner, &repo.path, &["checkout", "-b", "target", &base]).await;
+        git_ok(&runner, &repo.path, &["checkout", "main"]).await;
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c1),
+            CherryPickTarget::Branch("target".to_string()),
+        )
+        .await
+        .expect("cherry-pick onto another branch should succeed");
+        assert_eq!(outcome.branch, "target");
+        let head = git_ok(&runner, &repo.path, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+        assert_eq!(head.trim(), "target");
+        assert!(repo.path.join("one.txt").exists());
+
+        // Creating a new branch from the cherry-pick.
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c2),
+            CherryPickTarget::NewBranch("picked".to_string()),
+        )
+        .await
+        .expect("cherry-pick into a new branch should succeed");
+        assert_eq!(outcome.branch, "picked");
+        let head = git_ok(&runner, &repo.path, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+        assert_eq!(head.trim(), "picked");
+        let subject = git_ok(&runner, &repo.path, &["log", "-1", "--format=%s"]).await;
+        assert_eq!(subject.trim(), "c2");
+    }
+
+    #[tokio::test]
+    async fn test_cherry_pick_guards_dirty_operation_and_detached() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+        let (_base, c1, _c2) = seed_cherry_pick_repo(&runner, &repo).await;
+
+        // Dirty working tree (including untracked files) is refused.
+        fs::write(repo.path.join("dirty.txt"), "dirty\n").unwrap();
+        let err = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c1),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect_err("dirty tree must be refused");
+        assert_eq!(err.code, "Dirty");
+        fs::remove_file(repo.path.join("dirty.txt")).unwrap();
+
+        // Another operation in progress is refused.
+        fs::write(repo.path.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
+        let err = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c1),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect_err("in-progress merge must be refused");
+        assert_eq!(err.code, "Conflict");
+        fs::remove_file(repo.path.join(".git/MERGE_HEAD")).unwrap();
+
+        // Detached HEAD is refused.
+        git_ok(&runner, &repo.path, &["checkout", "--detach", "HEAD"]).await;
+        let err = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&c1),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect_err("detached HEAD must be refused");
+        assert!(err.message.contains("detached"), "message: {}", err.message);
+
+        // No commits selected is refused before touching git.
+        git_ok(&runner, &repo.path, &["checkout", "main"]).await;
+        let err = cherry_pick(&runner, &repo.path, &[], CherryPickTarget::Current)
+            .await
+            .expect_err("empty selection must be refused");
+        assert!(err.message.contains("at least one commit"));
+    }
+
+    #[tokio::test]
+    async fn test_cherry_pick_conflict_pauses_for_continue_and_abort() {
+        let runner = GitRunner::new();
+        let repo = TempTestRepo::new(&runner).await;
+
+        let f = repo.path.join("f.txt");
+        fs::write(&f, "base\n").unwrap();
+        git_ok(&runner, &repo.path, &["add", "f.txt"]).await;
+        git_ok(&runner, &repo.path, &["commit", "-m", "base"]).await;
+
+        git_ok(&runner, &repo.path, &["checkout", "-b", "topic"]).await;
+        fs::write(&f, "topic\n").unwrap();
+        git_ok(&runner, &repo.path, &["commit", "-am", "topic change"]).await;
+        let topic = git_ok(&runner, &repo.path, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+
+        git_ok(&runner, &repo.path, &["checkout", "main"]).await;
+        fs::write(&f, "main\n").unwrap();
+        git_ok(&runner, &repo.path, &["commit", "-am", "main change"]).await;
+
+        // A conflicting pick stops, leaves CHERRY_PICK_HEAD and does not abort.
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&topic),
+            CherryPickTarget::Current,
+        )
+        .await
+        .expect("a conflict is a normal paused outcome");
+        assert!(outcome.conflicted);
+        let git_dir = get_real_git_dir(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(OperationKind::CherryPick));
+        assert_eq!(
+            unmerged_paths(&runner, &repo.path).await.unwrap(),
+            vec!["f.txt".to_string()]
+        );
+
+        // Continuing while unresolved reports the conflict, not a silent success.
+        let err = continue_operation(&runner, &repo.path).await.unwrap_err();
+        assert_eq!(err.code, "Conflict");
+        assert!(err.message.contains("f.txt"), "message: {}", err.message);
+
+        // Abort restores the target branch.
+        abort_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), None);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "main\n");
+
+        // Try again, resolve, and continue to completion.
+        let outcome = cherry_pick(
+            &runner,
+            &repo.path,
+            std::slice::from_ref(&topic),
+            CherryPickTarget::Current,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.conflicted);
+        fs::write(&f, "resolved\n").unwrap();
+        git_ok(&runner, &repo.path, &["add", "f.txt"]).await;
+        continue_operation(&runner, &repo.path).await.unwrap();
+        assert_eq!(detect_operation(&git_dir), None);
+        let subject = git_ok(&runner, &repo.path, &["log", "-1", "--format=%s"]).await;
+        assert_eq!(subject.trim(), "topic change");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "resolved\n");
     }
 }
