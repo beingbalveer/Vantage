@@ -43,7 +43,7 @@ impl VantageApp {
         let busy = self.modal_is_adding;
         let detected_name = self.modal_detected_repo_name();
         if !self.modal_focus.contains_focused(window, cx) {
-            window.focus(&self.field_focus(FieldId::ModalPath));
+            window.focus(&self.field_focus(FieldId::ModalPath), cx);
         }
         let scan_mode = self.modal_scan.is_some() || self.modal_is_scanning;
         let title = if scan_mode {
@@ -196,6 +196,7 @@ impl VantageApp {
                                     .text_size(px(13.0))
                                     .font_weight(W_MEDIUM)
                                     .text_color(g.accent)
+                                    .when(crate::theme::link_underlines(), |d| d.underline())
                                     .hover(|style| style.underline())
                                     .child("Scan Folder for Repositories…"),
                             )
@@ -639,6 +640,7 @@ fn modal_shadow(g: RepoglanceTokens) -> BoxShadow {
         offset: point(px(0.0), px(18.0)),
         blur_radius: px(48.0),
         spread_radius: px(0.0),
+        inset: false,
     }
 }
 
@@ -649,6 +651,7 @@ fn menu_shadow(g: RepoglanceTokens) -> BoxShadow {
         offset: point(px(0.0), px(8.0)),
         blur_radius: px(24.0),
         spread_radius: px(0.0),
+        inset: false,
     }
 }
 
@@ -725,7 +728,7 @@ mod tests {
 
     fn draw(cx: &mut gpui::VisualTestContext) {
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
     }
 
@@ -744,7 +747,7 @@ mod tests {
                 app.open_add_modal(cx);
                 app.modal_path.set(long_path.clone());
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         draw(cx);
@@ -812,11 +815,11 @@ mod tests {
 
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_add_modal(cx));
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         let card = cx.debug_bounds("add-repo-card").expect("modal card bounds");
@@ -884,12 +887,12 @@ mod tests {
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_add_modal(cx));
             let focus = app.read(cx).field_focus(FieldId::ModalPath);
-            window.focus(&focus);
-            window.draw(cx).clear();
+            window.focus(&focus, cx);
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         cx.simulate_keystrokes("escape");
@@ -917,11 +920,11 @@ mod tests {
                 ));
                 cx.notify();
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         let row = cx

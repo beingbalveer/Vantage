@@ -1,8 +1,9 @@
 use crate::error::AppError;
+use crate::git::config::GitConfig;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -82,9 +83,14 @@ pub struct GitRunner {
     program: PathBuf,
     semaphore: Arc<Semaphore>,
     repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+    /// Proxy and credential overrides prefixed to every Git command.
+    config: Arc<RwLock<GitConfig>>,
     /// Git processes spawned successfully. Used by the performance tests to
     /// prove what an overview scan does and does not pay for.
     commands: Arc<AtomicU64>,
+    /// Exported variables loaded from the user's login shell, passed to every
+    /// Git child process so hooks see the same tools the terminal does.
+    hook_env: Arc<RwLock<Vec<(String, String)>>>,
 }
 
 impl Default for GitRunner {
@@ -99,8 +105,46 @@ impl GitRunner {
             program: PathBuf::from("git"),
             semaphore: Arc::new(Semaphore::new(8)),
             repo_locks: Arc::new(Mutex::new(HashMap::new())),
+            config: Arc::new(RwLock::new(GitConfig::default())),
             commands: Arc::new(AtomicU64::new(0)),
+            hook_env: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// Replace the proxy/credential overrides applied to Git invocations.
+    pub fn configure_git(&self, config: GitConfig) {
+        if let Ok(mut current) = self.config.write() {
+            *current = config;
+        }
+    }
+
+    /// Current proxy/credential overrides.
+    pub fn git_config(&self) -> GitConfig {
+        self.config
+            .read()
+            .map(|config| config.clone())
+            .unwrap_or_default()
+    }
+
+    /// Replace the login-shell environment overlay applied to Git children.
+    ///
+    /// An empty overlay restores plain inherited behaviour. Each value is set
+    /// on the child so hooks (and Git itself) find tools configured by the
+    /// user's shell profile.
+    pub fn set_hook_env(&self, vars: Vec<(String, String)>) {
+        let mut slot = self
+            .hook_env
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = vars;
+    }
+
+    /// Current login-shell environment overlay.
+    pub fn hook_env(&self) -> Vec<(String, String)> {
+        self.hook_env
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Number of Git processes this runner has successfully spawned.
@@ -168,12 +212,18 @@ impl GitRunner {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
         }
 
+        // Login-shell overlay first so explicit operation overrides win.
+        for (k, v) in self.hook_env() {
+            cmd.env(k, v);
+        }
+
         for (k, v) in extra_envs {
             cmd.env(k, v);
         }
 
         cmd.arg("-c").arg("core.quotepath=off");
         cmd.arg("-c").arg("color.ui=never");
+        cmd.args(self.git_config().git_args());
 
         if let Some(path) = repo_path {
             cmd.arg("-C").arg(path);
@@ -242,7 +292,7 @@ impl GitRunner {
 
             // Check for index.lock
             if stderr.contains("index.lock") {
-                return Err(AppError::dirty(
+                return Err(AppError::other(
                     "Another Git process is running. Try again in a moment.",
                 )
                 .with_stderr(stderr));
@@ -305,6 +355,7 @@ impl GitRunner {
             .env("GIT_PAGER", "cat");
         cmd.arg("-c").arg("core.quotepath=off");
         cmd.arg("-c").arg("color.ui=never");
+        cmd.args(self.git_config().git_args());
 
         if let Some(path) = repo_path {
             cmd.arg("-C").arg(path);
@@ -466,7 +517,7 @@ impl GitRunner {
             .await
             .map_err(|e| AppError::other(format!("Semaphore error: {}", e)))?;
 
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::new(&self.program);
         cmd.kill_on_drop(true);
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
@@ -480,6 +531,7 @@ impl GitRunner {
         }
         cmd.arg("-c").arg("core.quotepath=off");
         cmd.arg("-c").arg("color.ui=never");
+        cmd.args(self.git_config().git_args());
         cmd.arg("-C").arg(repo_path);
         cmd.args(args);
 
@@ -708,6 +760,8 @@ mod clone_progress_tests {
     #[tokio::test]
     async fn cancellation_kills_the_child_and_reports_cancelled() {
         let dir = temp_dir("cancel");
+        // Print one progress line and then block far longer than the timeout,
+        // so the child is guaranteed to still be running when cancel fires.
         let program = fake_git_program(
             &dir,
             "printf 'Receiving objects:  10%% (1/10)\\n' >&2\nexec sleep 30",
@@ -717,11 +771,13 @@ mod clone_progress_tests {
         let callback_cancel = cancel.clone();
         let started = Instant::now();
 
+        // Cancel on the first progress output. Matching on the full line text
+        // would race with the stderr pipe splitting the line across reads: a
+        // fragment such as "Receiving obj" never contains the marker, so the
+        // callback would never cancel and the call would only end by timeout.
         let result = runner
-            .run_streaming_stderr_cancellable(None, &["clone"], 5, Some(&cancel), |line| {
-                if line.contains("Receiving objects") {
-                    callback_cancel.cancel();
-                }
+            .run_streaming_stderr_cancellable(None, &["clone"], 5, Some(&cancel), |_line| {
+                callback_cancel.cancel();
             })
             .await;
 
@@ -729,10 +785,59 @@ mod clone_progress_tests {
             Ok(_) => panic!("cancelling a running clone must fail the call"),
             Err(error) => error,
         };
-        assert!(error.is_cancelled());
+        assert!(error.is_cancelled(), "expected Cancelled, got: {error:?}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "cancellation must not wait for the child to finish"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_overrides_are_passed_before_the_subcommand() {
+        let dir = temp_dir("config");
+        let log = dir.join("args.log");
+        let program = fake_git_program(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > '{}'\nexit 0", log.display()),
+        );
+        let runner = GitRunner::with_program(program);
+        runner.configure_git(GitConfig {
+            proxy: Some("http://proxy.local:8080".to_string()),
+            credential_helper: Some("manager".to_string()),
+        });
+        let out = runner
+            .run(Some(&dir), &["status"], 5, false)
+            .await
+            .expect("fake git");
+        assert!(out.success());
+
+        let args = std::fs::read_to_string(&log).unwrap_or_default();
+        let args: Vec<&str> = args.lines().collect();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "http.proxy=http://proxy.local:8080"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "https.proxy=http://proxy.local:8080"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "credential.helper="]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "credential.helper=manager"]));
+        let status_at = args.iter().position(|arg| *arg == "status").unwrap();
+        let proxy_at = args
+            .iter()
+            .position(|arg| *arg == "http.proxy=http://proxy.local:8080")
+            .unwrap();
+        assert!(
+            proxy_at < status_at,
+            "overrides must precede the subcommand"
+        );
+        assert_eq!(
+            runner.git_config().proxy.as_deref(),
+            Some("http://proxy.local:8080")
         );
 
         let _ = std::fs::remove_dir_all(dir);

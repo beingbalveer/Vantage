@@ -34,7 +34,7 @@ jobs:
           types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
           title_pattern="^(${types})(\([a-zA-Z0-9._/-]+\))?!?: .+"
           prefixes='feat|fix|chore|docs|refactor|perf|test|ci|build|hotfix|release'
-          branch_pattern="^(${prefixes})/|^(dependabot/|release-please--)|^website$"
+          branch_pattern="^(${prefixes})/|^(dependabot/|release-please--)|^(website|main|staging)$"
 
           {
             echo "## PR checks"
@@ -76,7 +76,8 @@ jobs:
                 echo "\`feat/\`, \`fix/\`, \`chore/\`, \`docs/\`, \`refactor/\`,"
                 echo "\`perf/\`, \`test/\`, \`ci/\`, \`build/\`, \`hotfix/\`,"
                 echo "\`release/\`, \`dependabot/\`, \`release-please--\`,"
-                echo "or the legacy branch \`website\`."
+                echo "the legacy branch \`website\`, or \`main\`/\`staging\`"
+                echo "(the head of back-merge and promotion PRs)."
                 echo
                 echo "For example: \`feat/repo-filter\`."
                 echo

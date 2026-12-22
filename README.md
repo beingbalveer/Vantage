@@ -49,7 +49,7 @@ The **Pending Changes** view collects uncommitted work into one card per reposit
 
 The repository detail view is a resizable right-hand pane. Opening a repository gives the inspector about two-thirds of the content area by default; the top-right panel icon shows or hides it without losing the current selection. It has three tabs:
 
-- **Changes** — every changed file with its status, staged state and `+` / `-` counts. A header checkbox stages or unstages the whole list in one git call; click a file's path to expand a real diff (line numbers, hunks, context, tinted additions and deletions). A commit bar stays pinned to the bottom of the pane: the GitHub avatar Vantage resolved for the commit identity (hover it for the name and email), a message field, an optional description field, and a button that commits the ticked files with your own identity. Normal commits run Git's `pre-commit`/`commit-msg` hooks and your signing configuration; the initial commit is the exception (see **Current limitations**). When the branch has unpushed commits, an **Undo** strip appears above the bar — `Committed just now` for one you just made, otherwise `N commit(s) not pushed` — naming the tip commit. Undo soft-resets the tip, so its files come straight back into **Changes** still staged, and it is refused once the commit is on the remote.
+- **Changes** — every changed file with its status, staged state and `+` / `-` counts. A header checkbox stages or unstages the whole list in one git call; click a file's path to expand a real diff (line numbers, hunks, context, tinted additions and deletions). A commit bar stays pinned to the bottom of the pane: the GitHub avatar Vantage resolved for the commit identity (hover it for the name and email), a message field, an optional description field, and a button that commits the ticked files with your own identity. Commits run Git's `pre-commit`/`commit-msg` hooks and your signing configuration, including a repository's first commit. When the branch has unpushed commits, an **Undo** strip appears above the bar — `Committed just now` for one you just made, otherwise `N commit(s) not pushed` — naming the tip commit. Undo soft-resets the tip, so its files come straight back into **Changes** still staged, and it is refused once the commit is on the remote.
 - **Branches** — local branches with their current/default state and latest activity. A branch that is not current can be checked out, merged into the current branch, compared with it, or used as the start point for a new branch from its right-click menu; the current branch can be renamed there, and non-default branches deleted. Ahead/behind counts are shown per repository, not per branch.
 - **Commits** — recent commits with SHA, author and relative time. A `N commits not pushed` header and a round up-arrow mark commits Vantage identifies as local-only (the boundary is positional, so it can be approximate on a diverged branch). Right-click a commit to revert it, reset the branch to it, or — for the tip only — amend it.
 
@@ -65,7 +65,7 @@ Groups are managed from the sidebar: create a group, move repositories into it, 
 
 ### Live working trees
 
-Vantage watches each repository and re-reads only the working trees that changed, so the dashboard stays current while agents edit around you. The watcher deliberately ignores `.git`, so commits, fetches and checkouts made in a terminal may not appear while Vantage stays focused. Vantage refreshes the whole workspace silently whenever it becomes active again, so switching away and back shows the latest status without a scanning state; **Refresh Status** (`Cmd+R`) forces a visible full rescan. Scan failures are shown as a banner instead of blanking the dashboard.
+Vantage watches each repository and re-reads only the working trees that changed, so the dashboard stays current while agents edit around you. The watcher also follows the Git metadata that moves the dashboard: `HEAD`, the index, packed refs, `refs/`, fetch results and in-progress operation markers, so commits, fetches and checkouts made in a terminal refresh it too. Vantage still refreshes the whole workspace silently whenever it becomes active again, so switching away and back shows the latest status without a scanning state; **Refresh Status** (`Cmd+R`) forces a visible full rescan. Scan failures are shown as a banner instead of blanking the dashboard, and watcher registration errors are reported in a toast.
 
 ### Settings
 
@@ -77,7 +77,7 @@ Vantage watches each repository and re-reads only the working trees that changed
   sizes for the interface, commit list, and code/diff.
 - **Git** — pull strategy, auto-fetch interval, fetch on launch, default branch for empty repos.
 - **Data** — state-file location, reveal the state file, reset preferences.
-- **About** — version, build, Git, system and architecture diagnostics, plus copyable diagnostics and links.
+- **About** — version, build, Git, system and architecture diagnostics, manual and optional launch-time update checks against GitHub Releases (with a link to the download page; no in-app installer), plus copyable diagnostics and links.
 
 Sidebar state is remembered automatically. Preferences are stored separately from the legacy v1 settings, which remain untouched.
 
@@ -104,7 +104,7 @@ There is no file editor, no embedded terminal, no command palette, no fuzzy file
 
 - **System Git, invoked directly.** Vantage invokes the `git` on your `PATH` with explicit arguments, so your existing SSH keys, credential helpers, hooks and signing configuration apply. It does not go through a shell.
 - **A real write surface, kept visible.** Vantage is not read-only, and it does not keep your working tree untouched. It writes through Git when you stage or unstage paths, commit the files you tick, amend the tip commit, undo the newest unpushed commit (a soft reset that keeps its files staged), revert a commit, reset the branch to a commit (a hard reset that requires a clean tree), merge a branch or the remote default branch, check out, create, rename or delete a branch, discard individual files or every uncommitted change, stash, restore or drop stashes, pull, push or fetch, or clone a repository. It also writes to disk directly when you add an untracked path to `.gitignore` or create a new repository with a starter `.gitignore`. Discard-all, reset, merge and branch deletion ask before running. Discard, undo, amend and reset record a backup ref under `refs/vantage/backup/` first, and discard moves untracked files into `.git/vantage-trash/` instead of deleting them. There is no in-app browser for those backups yet — use `git` to inspect and restore them.
-- **Hooks and signing.** A normal commit and an amend run `git commit`, so your `pre-commit`/`commit-msg` hooks and signing configuration apply. The commit bar names the identity a commit will carry (`user.name` / `user.email`, repository config overriding global) before you press Enter. The first commit in a repository is the exception: it is created with `commit-tree` + `update-ref` and does not run those hooks or sign (see **Current limitations**).
+- **Hooks and signing.** Commits and amends run `git commit`, so your `pre-commit`/`commit-msg` hooks and signing configuration apply. That includes a repository's first commit, which is built from a temporary index but still committed by `git commit`. The commit bar names the identity a commit will carry (`user.name` / `user.email`, repository config overriding global) before you press Enter.
 - **Pull does not rewrite by default.** Pull uses `git pull --ff-only` unless you choose Merge or Rebase in **Settings → Git**. The default reports a diverged branch instead of creating a merge commit or rebasing your history.
 - **Your state stays local.** Repository inventory, groups and assignments live in `state.json` in the platform data directory. No analytics endpoint, no account, no sync.
 - **Optional avatar lookups.** The commit bar attempts to show the GitHub profile photo for the identity it will commit as. Vantage resolves a login from a GitHub noreply address, `github.user` or a logged-in `gh` CLI, asks `github.com/<login>.png` once per account through the system `curl`, and caches the image beside `state.json` for a week. There is no token, no other endpoint and no telemetry; when no login can be resolved, the photo is skipped and initials are drawn locally instead.
@@ -114,9 +114,8 @@ There is no file editor, no embedded terminal, no command palette, no fuzzy file
 
 ## Current limitations
 
-- **The first commit skips Git commit machinery.** Root commits are written with `commit-tree` + `update-ref`, so `pre-commit`/`commit-msg` hooks and commit signing do not run for a repository's initial commit. Later commits and amends use `git commit` as usual.
-- **Amend is subject-only.** Amend pre-fills the subject but not the description field; the amend path sends no body, so an existing commit body is replaced. A changed file must be ticked before amend can be submitted, so a message-only amend is not available from the UI.
-- **The watcher ignores `.git`.** Working-tree edits update live, but commits, fetches and checkouts performed in a terminal may not appear until Vantage is re-activated or you press `Cmd+R`.
+- **Amend rewrites the tip only.** Amend pre-fills the subject and description; leaving the description untouched keeps the existing body, clearing it removes the body, and edited text replaces it. Ticking files is optional, so a message-only amend works on a clean tree, but only the tip commit can be amended.
+- **The watcher covers selected Git metadata, not all of `.git`.** Working-tree edits, HEAD/ref moves, index rewrites, fetches and in-progress operation markers update live; other changes under `.git` (for example reflog or object writes) may not appear until Vantage is re-activated or you press `Cmd+R`.
 - **Local-only markers are positional.** Vantage marks the newest `ahead` commits as not pushed. On a branch that has both diverged from and fallen behind its upstream, that boundary can be approximate.
 - **Desktop integrations are macOS-first.** Reveal in file manager and Open in Terminal currently call macOS `open`; the editor fallback also calls `open`. These actions may not work on Linux builds. The native menu bar and `Cmd`-based shortcuts are macOS-oriented too.
 - **No recovery browser.** Backup refs and the discard trash exist in the repository, but Vantage has no UI to list or restore them yet.
@@ -167,6 +166,23 @@ cargo build --release -p vantage
 ```
 
 The release binary is written to `target/release/vantage`.
+
+### Opening a repository from the command line
+
+`vantage [PATH ...]` opens the app with those repositories, adding them to the workspace first when they are new:
+
+```bash
+cargo run -p vantage -- ~/Projects/my-repo
+```
+
+`scripts/vantage` is a small launcher that finds the binary (`VANTAGE_BIN`, the installed `Vantage.app`, or a local `target` build) and passes the paths through. Link it once:
+
+```bash
+ln -sf "$(pwd)/scripts/vantage" /usr/local/bin/vantage
+vantage ~/Projects/my-repo
+```
+
+Starting the launcher while Vantage is already open starts a second instance, which warns that both windows share the same state file.
 
 The workspace has two crates:
 

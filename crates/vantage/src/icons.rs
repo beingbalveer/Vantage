@@ -56,6 +56,7 @@ icons! {
     "git-commit-horizontal" => "git-commit-horizontal.svg",
     "git-merge" => "git-merge.svg",
     "git-pull-request" => "git-pull-request.svg",
+    "git-tag" => "git-tag.svg",
     "grid" => "grid.svg",
     "layers" => "layers.svg",
     "more-horizontal" => "more-horizontal.svg",

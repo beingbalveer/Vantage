@@ -1,5 +1,9 @@
 # Review branch summary — 2026-11-16/17
 
+> **Historical document.** This records the 2026-11-16 review integration. The
+> `fix/p0-*` ticket branches it references were merged into `main` and no longer
+> exist; branch and commit pointers below are kept for the record only.
+
 This is the completion index for the 38 tickets in
 [`REVIEW_TODO_2026-11-16.md`](REVIEW_TODO_2026-11-16.md).
 

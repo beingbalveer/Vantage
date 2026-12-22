@@ -269,6 +269,11 @@ pub async fn ensure_commit_identity(runner: &GitRunner, repo_path: &Path) -> Res
     Ok(())
 }
 
+/// The `Signed-off-by` trailer for a committer identity.
+pub fn sign_off_trailer(name: &str, email: &str) -> String {
+    format!("Signed-off-by: {} <{}>", name.trim(), email.trim())
+}
+
 /// A one-off author for a single commit.
 ///
 /// The dialog lets the user pick the repository identity, the global identity,
@@ -304,6 +309,14 @@ impl CommitAuthor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_off_trailer_trims_the_identity() {
+        assert_eq!(
+            sign_off_trailer(" Ada Lovelace ", " ada@example.com "),
+            "Signed-off-by: Ada Lovelace <ada@example.com>"
+        );
+    }
 
     #[test]
     fn validates_names() {

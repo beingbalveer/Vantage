@@ -9,15 +9,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::model::{CommitIdentity, PreviewKind, PreviewLine};
+use crate::model::{CommitIdentity, DiffOptions, PreviewKind, PreviewLine};
 
+use vantage_core::git::lfs::{self, LfsInfo};
 use vantage_core::git::runner::GitOutput;
 use vantage_core::git::stash;
 use vantage_core::git::status::StatusRecord;
+use vantage_core::git::submodule::{self, SubmoduleEntry};
+use vantage_core::git::worktrees::{self, WorktreeInfo};
 use vantage_core::git::{diff, log, refs};
 use vantage_core::{repos, AppError, GitRunner};
 
-use super::{now_seconds, relative_time_label};
+use super::{display_time_label, now_seconds};
 use crate::model::{BranchInfo, ChangedFile, CommitEntry, FileChangeStatus};
 
 /// Commits listed per branch panel.
@@ -43,8 +46,16 @@ pub struct RepoDetails {
     pub author: Option<CommitIdentity>,
     pub branches: Vec<BranchInfo>,
     pub recent_commits: Vec<CommitEntry>,
+    /// Every local tag, in the ref order `for-each-ref` returns them.
+    pub tags: Vec<vantage_core::git::refs::TagInfo>,
+    /// Every checkout sharing this repository, primary one first.
+    pub worktrees: Vec<WorktreeInfo>,
     /// Commits on HEAD that no remote has; drives the local-only marker.
     pub local_only_commits: HashSet<String>,
+    /// Submodule entries from `git submodule status`.
+    pub submodules: Vec<SubmoduleEntry>,
+    /// Git LFS availability and usage.
+    pub lfs: LfsInfo,
 }
 
 /// Load the selected repository's inspector data in one background job.
@@ -70,6 +81,11 @@ pub fn repo_details(
         Vec::new()
     };
     let stash_count = stash_count(rt, runner, path);
+    // A failed listing must not blank the whole inspector; the worktree
+    // section just shows nothing rather than an invented entry.
+    let worktrees = rt
+        .block_on(worktrees::list_worktrees(runner, path))
+        .unwrap_or_default();
     let author = commit_identity(path)?;
     let has_remote = has_remote(path)?;
     let local_only_commits = if has_remote {
@@ -77,6 +93,10 @@ pub fn repo_details(
     } else {
         HashSet::new()
     };
+    let submodules = rt
+        .block_on(submodule::list_submodules(runner, path))
+        .unwrap_or_default();
+    let lfs = rt.block_on(lfs::lfs_status(runner, path));
 
     Ok(RepoDetails {
         has_remote,
@@ -84,7 +104,11 @@ pub fn repo_details(
         author,
         branches,
         recent_commits,
+        tags: tags(rt, runner, path)?,
+        worktrees,
         local_only_commits,
+        submodules,
+        lfs,
     })
 }
 
@@ -135,7 +159,7 @@ pub fn branches(
                 behind: tip.and_then(|tip| tip.behind),
                 last_commit_time: tip
                     .and_then(|tip| tip.seconds)
-                    .map(|seconds| relative_time_label(now, seconds))
+                    .map(|seconds| display_time_label(now, seconds))
                     .unwrap_or_default(),
                 name,
             },
@@ -261,6 +285,18 @@ fn branch_counts(has_upstream: bool, track: &str) -> (Option<u32>, Option<u32>) 
     }
 }
 
+// ---------------- Tags ----------------
+
+/// Every local tag of the repository, with its peeled target and annotation.
+pub fn tags(
+    rt: &tokio::runtime::Runtime,
+    runner: &GitRunner,
+    path: &Path,
+) -> Result<Vec<vantage_core::git::refs::TagInfo>, String> {
+    rt.block_on(refs::list_tags(runner, path))
+        .map_err(|error| error.message)
+}
+
 // ---------------- Commits ----------------
 
 /// The most recent commits of `branch` (the checked-out branch when empty).
@@ -299,6 +335,8 @@ pub fn commits(
 /// so amend can restore the full original message and the full SHA so history
 /// can be matched against the upstream range.
 fn commit_entry(commit: vantage_core::state::CommitSummary, now: i64) -> CommitEntry {
+    let is_merge = commit.parents.len() > 1;
+    let has_parent = !commit.parents.is_empty();
     CommitEntry {
         sha: short_sha(&commit.sha, &commit.short),
         full_sha: commit.sha,
@@ -311,6 +349,8 @@ fn commit_entry(commit: vantage_core::state::CommitSummary, now: i64) -> CommitE
         },
         author_email: commit.author_email,
         relative_time: relative_iso_label(now, &commit.date),
+        is_merge,
+        has_parent,
     }
 }
 
@@ -381,13 +421,16 @@ pub fn changed_files(
     } else {
         rt.block_on(numstat_totals(runner, path))
     };
-    changed_files_from_records(records, &totals)
+    let submodule_paths = submodule::submodule_paths_from_file(path);
+    changed_files_from_records(path, records, &totals, &submodule_paths)
 }
 
 /// Map parsed status records onto the row model, adding numstat totals.
 fn changed_files_from_records(
+    repo_path: &Path,
     records: &[StatusRecord],
     totals: &HashMap<String, (u32, u32)>,
+    submodule_paths: &[String],
 ) -> Vec<ChangedFile> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut files: Vec<ChangedFile> = Vec::new();
@@ -406,6 +449,8 @@ fn changed_files_from_records(
             orig_path: record.orig_path.clone(),
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: lfs::is_lfs_pointer_file(&repo_path.join(&record.path)),
+            submodule: submodule::is_submodule_path(submodule_paths, &record.path),
         });
     }
 
@@ -487,7 +532,7 @@ fn insert_block_preview(previews: &mut HashMap<String, Vec<PreviewLine>>, block:
     let Some(path) = block_path(block) else {
         return;
     };
-    let (lines, _truncated) = preview_lines(&block.join("\n"));
+    let (lines, _truncated) = preview_lines(&block.join("\n"), PREVIEW_LINES);
     previews.insert(path, lines);
 }
 
@@ -547,13 +592,14 @@ fn unquote_path(path: &str) -> String {
     unquoted
 }
 
-/// Turn one file's patch into the lines the row renders.
+/// Turn one file's patch into the lines the row renders, keeping at most
+/// `max_lines`.
 ///
 /// File metadata (`diff --git`, `index`, `---`, `+++`, mode and rename lines) is
 /// dropped: it says nothing about the change and used to fill the whole preview.
 /// Hunk headers and context lines are kept, and both line numbers are tracked so
 /// the view can draw a real gutter.
-fn preview_lines(patch: &str) -> (Vec<PreviewLine>, bool) {
+fn preview_lines(patch: &str, max_lines: usize) -> (Vec<PreviewLine>, bool) {
     let mut preview: Vec<PreviewLine> = Vec::new();
     // (next old line, next new line) from the current `@@` header.
     let mut old_number: Option<u32> = None;
@@ -561,7 +607,7 @@ fn preview_lines(patch: &str) -> (Vec<PreviewLine>, bool) {
 
     let mut truncated = false;
     for line in patch.lines() {
-        if preview.len() == PREVIEW_LINES {
+        if preview.len() == max_lines {
             truncated = true;
             break;
         }
@@ -706,6 +752,7 @@ fn untracked_preview(repo_path: &Path, relative: &str) -> (Vec<PreviewLine>, boo
 /// one) and stops at [`MAX_PATCH_BYTES`], so a huge generated file cannot put
 /// an unbounded patch in memory. Untracked files have no diff and are read
 /// from disk instead.
+#[allow(clippy::too_many_arguments)]
 pub fn file_preview(
     rt: &tokio::runtime::Runtime,
     runner: &GitRunner,
@@ -714,12 +761,25 @@ pub fn file_preview(
     staged: bool,
     status: FileChangeStatus,
     orig_path: Option<&str>,
+    options: DiffOptions,
 ) -> anyhow::Result<(Vec<PreviewLine>, bool)> {
     if matches!(status, FileChangeStatus::Untracked) {
+        // There is no diff for a path git has never tracked, so whitespace and
+        // context options have nothing to act on.
         return Ok(untracked_preview(repo_path, relative));
     }
 
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
+    let context = format!("-U{}", options.context.git_u());
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "-M",
+        context.as_str(),
+    ];
+    if options.ignore_whitespace {
+        args.push("-w");
+    }
     if staged {
         args.push("--cached");
     }
@@ -741,7 +801,10 @@ pub fn file_preview(
         }));
     }
 
-    let (lines, line_truncated) = preview_lines(&limited.output.stdout_string());
+    let (lines, line_truncated) = preview_lines(
+        &limited.output.stdout_string(),
+        options.context.preview_line_cap(),
+    );
     Ok((lines, line_truncated || limited.truncated))
 }
 
@@ -762,33 +825,27 @@ fn failed_read(action: &str, output: &GitOutput) -> AppError {
     AppError::other(message).with_stderr(output.stderr.clone())
 }
 
-/// Files between two branches, with the same preview shape a commit uses.
-///
-/// An unknown branch or invalid range is returned as an error carrying Git's
-/// message, never as an empty file list.
-pub fn compare_branches(
+/// Files changed by a `git diff` range expression, with the same preview shape
+/// a commit uses. `range_args` are the positional arguments after `git diff`
+/// (one `base...head` string for a branch comparison, or `from to` for a
+/// commit range).
+fn diff_files_for_args(
     rt: &tokio::runtime::Runtime,
     runner: &GitRunner,
     path: &Path,
-    base: &str,
-    head: &str,
+    range_args: &[&str],
 ) -> Result<Vec<crate::model::CommitFile>, AppError> {
-    let range = format!("{base}...{head}");
-    let patch = rt.block_on(async {
-        runner
-            .run_read(path, &["diff", "--no-color", "--no-ext-diff", "-M", &range])
-            .await
-    })?;
+    let mut patch_args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
+    patch_args.extend_from_slice(range_args);
+    let patch = rt.block_on(async { runner.run_read(path, &patch_args).await })?;
     if !patch.success() {
         return Err(failed_read("diff", &patch));
     }
     let patch = patch.stdout_string();
 
-    let counts = rt.block_on(async {
-        runner
-            .run_read(path, &["diff", "--numstat", "-M", "-z", &range])
-            .await
-    });
+    let mut count_args = vec!["diff", "--numstat", "-M", "-z"];
+    count_args.extend_from_slice(range_args);
+    let counts = rt.block_on(async { runner.run_read(path, &count_args).await });
     let mut by_path: HashMap<String, (u32, u32)> = HashMap::new();
     if let Ok(out) = counts {
         if out.success() {
@@ -823,6 +880,58 @@ pub fn compare_branches(
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// Files between two branches, with the same preview shape a commit uses.
+///
+/// An unknown branch or invalid range is returned as an error carrying Git's
+/// message, never as an empty file list.
+pub fn compare_branches(
+    rt: &tokio::runtime::Runtime,
+    runner: &GitRunner,
+    path: &Path,
+    base: &str,
+    head: &str,
+) -> Result<Vec<crate::model::CommitFile>, AppError> {
+    let range = format!("{base}...{head}");
+    diff_files_for_args(rt, runner, path, &[&range])
+}
+
+/// Combined diff for an inclusive range of commits, oldest..newest.
+///
+/// A two-dot tree diff from the parent of `oldest` to `newest` shows exactly
+/// what applying that range introduced. A root commit has no parent, so the
+/// comparison starts from Git's well-known empty tree. An unknown `oldest`
+/// commit is an error: only a commit that really has no parent starts from the
+/// empty tree, so a bad revision cannot masquerade as a whole-tree change.
+pub fn commit_range_files(
+    rt: &tokio::runtime::Runtime,
+    runner: &GitRunner,
+    path: &Path,
+    oldest: &str,
+    newest: &str,
+) -> Result<Vec<crate::model::CommitFile>, AppError> {
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let parents_out = rt.block_on(async {
+        runner
+            .run_read(path, &["rev-list", "--parents", "-n", "1", oldest])
+            .await
+    })?;
+    if !parents_out.success() {
+        return Err(failed_read("rev-list", &parents_out));
+    }
+    let parents = parents_out.stdout_string();
+    let mut fields = parents.split_whitespace();
+    if fields.next().is_none() {
+        return Err(AppError::other(format!(
+            "Could not resolve commit '{oldest}'."
+        )));
+    }
+    let base = match fields.next() {
+        Some(parent) => parent.to_string(),
+        None => EMPTY_TREE.to_string(),
+    };
+    diff_files_for_args(rt, runner, path, &[&base, newest])
 }
 
 // ---------------- Stashes ----------------
@@ -997,17 +1106,27 @@ fn origin_url(repo_path: &Path) -> Result<Option<String>, String> {
 
 // ---------------- Relative time ----------------
 
-/// Labels for git's `%aI` timestamps (`2024-05-06T07:08:09+02:00`).
+/// Epoch seconds for git's `%aI` timestamps (`2024-05-06T07:08:09+02:00`).
+fn iso_seconds(stamp: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .ok()
+        .map(|moment| moment.timestamp())
+}
+
+/// The display label for an ISO timestamp, in the active Date format.
 fn relative_iso_label(now: i64, stamp: &str) -> String {
-    match chrono::DateTime::parse_from_rfc3339(stamp) {
-        Ok(moment) => relative_time_label(now, moment.timestamp()),
-        Err(_) => UNKNOWN_AUTHOR.to_string(),
+    match iso_seconds(stamp) {
+        Some(then) => display_time_label(now, then),
+        None => UNKNOWN_AUTHOR.to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The label tests below assert the relative scale itself, independent of
+    // the process-wide Date format preference.
+    use crate::backend::relative_time_label;
 
     #[test]
     fn commit_entries_keep_the_body_for_amend() {
@@ -1052,7 +1171,7 @@ mod tests {
         let stamp = chrono::DateTime::from_timestamp(now - 120, 0)
             .unwrap()
             .to_rfc3339();
-        assert_eq!(relative_iso_label(now, &stamp), "2m ago");
+        assert_eq!(iso_seconds(&stamp), Some(now - 120));
         assert_eq!(relative_iso_label(now, ""), UNKNOWN_AUTHOR);
     }
 
@@ -1200,7 +1319,12 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
 ? untracked file.rs\0";
 
         let parsed = vantage_core::git::status::parse_porcelain_v2(output);
-        let entries = changed_files_from_records(&parsed.records, &HashMap::new());
+        let entries = changed_files_from_records(
+            std::path::Path::new("/nonexistent"),
+            &parsed.records,
+            &HashMap::new(),
+            &[],
+        );
         let find = |path: &str| {
             entries
                 .iter()
@@ -1254,7 +1378,7 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
         ]
         .join("\n");
 
-        let (preview, truncated) = preview_lines(&patch);
+        let (preview, truncated) = preview_lines(&patch, PREVIEW_LINES);
         assert!(!truncated, "six lines fit well under the cap");
         assert_eq!(
             preview
@@ -1284,9 +1408,24 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
         for index in 0..400 {
             patch.push_str(&format!("+line {index}\n"));
         }
-        let (preview, truncated) = preview_lines(&patch);
+        let (preview, truncated) = preview_lines(&patch, PREVIEW_LINES);
         assert_eq!(preview.len(), PREVIEW_LINES);
         assert!(truncated, "the view needs to know it stopped early");
+    }
+
+    #[test]
+    fn a_wider_preview_keeps_more_lines_but_stays_bounded() {
+        let mut patch = String::from("--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,400 @@\n");
+        for index in 0..400 {
+            patch.push_str(&format!("+line {index}\n"));
+        }
+        let (preview, truncated) = preview_lines(&patch, 2000);
+        assert_eq!(preview.len(), 401, "the whole 400-line change fits");
+        assert!(!truncated);
+
+        let (preview, truncated) = preview_lines(&patch, 100);
+        assert_eq!(preview.len(), 100);
+        assert!(truncated);
     }
 
     #[test]
@@ -1388,6 +1527,7 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
             files[0].staged,
             files[0].status,
             files[0].orig_path.as_deref(),
+            crate::model::DiffOptions::default(),
         )
         .expect("read the file's patch when expanded");
         assert!(!truncated);
@@ -1397,6 +1537,167 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
                 .any(|line| line.kind == PreviewKind::Added && line.text == "fn two() {}"),
             "the expanded row shows the change it counted: {lines:?}"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A disposable repository with the QA identity configured.
+    fn temp_git_repo(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vantage_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.email", "qa@example.com"]);
+        git(&dir, &["config", "user.name", "QA"]);
+        dir
+    }
+
+    fn preview_options(
+        ignore_whitespace: bool,
+        context: crate::model::DiffContext,
+    ) -> crate::model::DiffOptions {
+        crate::model::DiffOptions {
+            ignore_whitespace,
+            context,
+        }
+    }
+
+    #[test]
+    fn whitespace_only_edits_disappear_when_ignoring_whitespace() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let dir = temp_git_repo("whitespace");
+        std::fs::write(dir.join("app.rs"), "fn one() {}\nfn two() {}\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "initial"]);
+        // The change is whitespace inside a line, which `-w` folds away.
+        std::fs::write(dir.join("app.rs"), "fn one() {  }\nfn two() {}\n").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let read = |options| {
+            file_preview(
+                &rt,
+                &runner,
+                &dir,
+                "app.rs",
+                false,
+                FileChangeStatus::Modified,
+                None,
+                options,
+            )
+            .unwrap()
+        };
+
+        let (plain, _) = read(preview_options(false, crate::model::DiffContext::Standard));
+        assert!(
+            plain.iter().any(|line| line.kind == PreviewKind::Added),
+            "the whitespace edit is visible by default: {plain:?}"
+        );
+        let (ignored, _) = read(preview_options(true, crate::model::DiffContext::Standard));
+        assert!(
+            ignored.is_empty(),
+            "-w must hide a whitespace-only change: {ignored:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn context_size_controls_the_unchanged_lines_around_a_hunk() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        use crate::model::DiffContext;
+
+        let dir = temp_git_repo("context");
+        let content: String = (1..=40).map(|index| format!("line {index}\n")).collect();
+        std::fs::write(dir.join("app.rs"), &content).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "initial"]);
+        let edited = content.replace("line 20\n", "line 20 changed\n");
+        std::fs::write(dir.join("app.rs"), edited).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let context_count = |context| {
+            let (lines, _) = file_preview(
+                &rt,
+                &runner,
+                &dir,
+                "app.rs",
+                false,
+                FileChangeStatus::Modified,
+                None,
+                preview_options(false, context),
+            )
+            .unwrap();
+            lines
+                .iter()
+                .filter(|line| line.kind == PreviewKind::Context)
+                .count()
+        };
+
+        assert_eq!(context_count(DiffContext::Standard), 6, "three each side");
+        assert_eq!(context_count(DiffContext::Expanded), 20, "ten each side");
+        assert_eq!(
+            context_count(DiffContext::WholeFile),
+            39,
+            "every unchanged line of the file"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn whole_file_context_is_bounded_and_reports_truncation() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        use crate::model::DiffContext;
+
+        let dir = temp_git_repo("whole_file_cap");
+        let content: String = (1..=2200).map(|index| format!("line {index}\n")).collect();
+        std::fs::write(dir.join("app.rs"), &content).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "initial"]);
+        let edited = content.replace("line 1\n", "line 1 changed\n");
+        std::fs::write(dir.join("app.rs"), edited).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let read = |context| {
+            file_preview(
+                &rt,
+                &runner,
+                &dir,
+                "app.rs",
+                false,
+                FileChangeStatus::Modified,
+                None,
+                preview_options(false, context),
+            )
+            .unwrap()
+        };
+
+        let (standard, standard_truncated) = read(DiffContext::Standard);
+        assert!(standard.len() < 200, "hunk context stays small");
+        assert!(!standard_truncated);
+
+        let (whole, truncated) = read(DiffContext::WholeFile);
+        assert_eq!(whole.len(), 2000, "the whole-file cap");
+        assert!(truncated, "the view needs to know it stopped early");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1615,5 +1916,136 @@ u UU N... 100644 100644 100644 100644 aaaaaaa bbbbbbb ccccccc conflicted.rs\0\
         assert!(local_only_commits(&rt, &runner, &unborn, None, true).is_empty());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn changed_files_mark_lfs_pointers_and_submodule_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "vantage_details_markers_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("assets/big.psd"),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:abcd\nsize 10\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".gitmodules"),
+            "[submodule \"a\"]\n\tpath = libs/a\n\turl = https://example.com/a.git\n",
+        )
+        .unwrap();
+        let records = vec![
+            StatusRecord {
+                path: "assets/big.psd".to_string(),
+                index: '?',
+                worktree: '?',
+                unmerged: false,
+                orig_path: None,
+            },
+            StatusRecord {
+                path: "libs/a".to_string(),
+                index: 'M',
+                worktree: '.',
+                unmerged: false,
+                orig_path: None,
+            },
+        ];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let files = changed_files(&rt, &runner, &dir, &records);
+        let pointer = files
+            .iter()
+            .find(|file| file.path == "assets/big.psd")
+            .expect("pointer file row");
+        assert!(pointer.lfs, "LFS pointer files are marked");
+        assert!(!pointer.submodule);
+
+        let submodule = files
+            .iter()
+            .find(|file| file.path == "libs/a")
+            .expect("submodule row");
+        assert!(submodule.submodule, "submodule mount paths are marked");
+        assert!(!submodule.lfs);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_range_combines_root_and_later_changes() {
+        if !git_available() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "vantage_range_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.email", "qa@example.com"]);
+        git(&dir, &["config", "user.name", "QA"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "c1"]);
+        let c1 = git(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "c2"]);
+        let c2 = git(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        git(&dir, &["commit", "-q", "-am", "c3"]);
+        let c3 = git(&dir, &["rev-parse", "HEAD"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = GitRunner::new();
+
+        let from_root = commit_range_files(&rt, &runner, &dir, &c1, &c2).unwrap();
+        let paths: Vec<&str> = from_root.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt", "b.txt"]);
+        assert!(
+            from_root
+                .iter()
+                .find(|file| file.path == "b.txt")
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| line.kind == PreviewKind::Added && line.text == "two"),
+            "the root commit range starts from the empty tree"
+        );
+
+        let range_c2_c3 = commit_range_files(&rt, &runner, &dir, &c2, &c3).unwrap();
+        let paths: Vec<&str> = range_c2_c3.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt", "b.txt"]);
+        assert!(range_c2_c3
+            .iter()
+            .find(|file| file.path == "a.txt")
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.kind == PreviewKind::Removed && line.text == "one"));
+
+        let single = commit_range_files(&rt, &runner, &dir, &c3, &c3).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].path, "a.txt");
+
+        // An unknown oldest commit is an error, not an empty-tree diff of the
+        // whole snapshot.
+        let missing = "0000000000000000000000000000000000000000";
+        let err = commit_range_files(&rt, &runner, &dir, missing, &c3)
+            .expect_err("an unknown commit must not read as a root range");
+        assert!(!err.message.trim().is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

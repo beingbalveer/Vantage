@@ -16,8 +16,8 @@ body:
     id: version
     attributes:
       label: Vantage Version
-      description: What version of Vantage are you running? (e.g., v0.1.0)
-      placeholder: "0.1.0"
+      description: What version of Vantage are you running? (e.g., vX.Y.Z)
+      placeholder: "X.Y.Z"
     validations:
       required: true
   - type: dropdown
