@@ -1024,14 +1024,17 @@ impl VantageApp {
             setting_row(
                 &theme,
                 "Auto-fetch",
-                "Fetch every repository in the background. Failures are reported quietly.",
+                "Fetch every repository in the background on this interval, even while unfocused. \
+                 Focus refreshes stale status quietly after a minute. Failures are reported \
+                 quietly.",
                 intervals,
             )
             .into_any_element(),
             setting_row(
                 &theme,
                 "On launch",
-                "Fetch all repositories once after the first scan.",
+                "Fetch all repositories once after the first scan. On by default so status starts \
+                 current.",
                 launch_control,
             )
             .into_any_element(),

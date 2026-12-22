@@ -1274,6 +1274,33 @@ enum FocusTarget {
     SummaryPill(SummaryFilter),
 }
 
+/// Minimum gap between focus-triggered catch-up fetches.
+const FOCUS_FETCH_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether the periodic auto-fetch interval is due.
+fn auto_fetch_due(minutes: u32, last_attempt: Option<Instant>, now: Instant) -> bool {
+    if minutes == 0 {
+        return false;
+    }
+    fetch_due(
+        last_attempt,
+        now,
+        Duration::from_secs(u64::from(minutes) * 60),
+    )
+}
+
+/// Whether focusing the window should start a quiet catch-up fetch.
+fn focus_fetch_due(minutes: u32, last_attempt: Option<Instant>, now: Instant) -> bool {
+    minutes > 0 && fetch_due(last_attempt, now, FOCUS_FETCH_MIN_INTERVAL)
+}
+
+fn fetch_due(last_attempt: Option<Instant>, now: Instant, min_elapsed: Duration) -> bool {
+    match last_attempt {
+        None => true,
+        Some(last) => now.saturating_duration_since(last) >= min_elapsed,
+    }
+}
+
 pub struct VantageApp {
     pub theme: Theme,
     pub settings: UiSettings,
@@ -1290,7 +1317,11 @@ pub struct VantageApp {
     /// The update dialog is open over the app (and over Settings if it is up).
     pub update_dialog_open: bool,
     did_initial_update_check: bool,
+    /// When the last automatic fetch (launch, focus or interval) was started.
     pub last_auto_fetch: Option<Instant>,
+    /// A background fetch-all batch is running, preventing overlapping
+    /// launch, focus and interval fetches.
+    pub fetch_all_in_flight: bool,
     /// When the last fetch finished with at least one repository reached.
     /// Drives the "Last fetched: 4m ago" stamp in the status bar.
     pub last_fetch_at: Option<Instant>,
@@ -1652,6 +1683,7 @@ impl VantageApp {
             update_dialog_open: false,
             did_initial_update_check: false,
             last_auto_fetch: None,
+            fetch_all_in_flight: false,
             last_fetch_at: None,
             last_fetch_by_repo: std::collections::HashMap::new(),
             did_initial_fetch: false,
@@ -1853,17 +1885,22 @@ impl VantageApp {
 
     /// Refresh whenever the app becomes active. This is deliberately silent:
     /// the current rows remain visible until the fresh snapshot arrives.
+    /// When auto-fetch is enabled, focus also starts a quiet catch-up fetch
+    /// once the last automatic attempt is at least a minute old.
     pub fn refresh_on_focus(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if focus_fetch_due(self.settings.auto_fetch_minutes, self.last_auto_fetch, now) {
+            self.fetch_all_quiet(cx);
+        }
         if !self.settings.background_refresh {
             return;
         }
         // The running scan already reads the workspace; queueing a second full
         // scan behind it would only repeat that work.
         if self.scan_in_flight {
-            self.last_focus_refresh = Some(Instant::now());
+            self.last_focus_refresh = Some(now);
             return;
         }
-        let now = Instant::now();
         if self
             .last_focus_refresh
             .is_some_and(|last| now.duration_since(last) < Duration::from_secs(2))
@@ -3900,6 +3937,9 @@ impl VantageApp {
     }
 
     pub fn fetch_all_quiet(&mut self, cx: &mut Context<Self>) {
+        if self.fetch_all_in_flight {
+            return;
+        }
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -3907,6 +3947,8 @@ impl VantageApp {
         if ids.is_empty() {
             return;
         }
+        self.fetch_all_in_flight = true;
+        self.last_auto_fetch = Some(Instant::now());
         let attempted = ids.len();
         let stamp_ids = ids.clone();
         cx.spawn(async move |this, cx| {
@@ -3915,6 +3957,7 @@ impl VantageApp {
                 .spawn(async move { backend.fetch_all(&ids) })
                 .await;
             this.update(cx, |app, cx| {
+                app.fetch_all_in_flight = false;
                 // Reaching at least one remote is a real fetch; stamping when
                 // every remote failed (offline, auth) would claim freshness
                 // the branches do not have.
@@ -3946,7 +3989,7 @@ impl VantageApp {
                         cx,
                     );
                 }
-                app.start_scan(cx);
+                app.start_scan_silent(cx);
             })
             .ok();
         })
@@ -3962,21 +4005,12 @@ impl VantageApp {
 
             let due = this
                 .update(cx, |app, _| {
-                    let minutes = app.settings.auto_fetch_minutes;
-                    if minutes == 0 {
-                        return false;
-                    }
-                    let now = Instant::now();
-                    let due = app
-                        .last_auto_fetch
-                        .map(|last| {
-                            now.duration_since(last) >= Duration::from_secs(minutes as u64 * 60)
-                        })
-                        .unwrap_or(true);
-                    if due {
-                        app.last_auto_fetch = Some(now);
-                    }
-                    due
+                    !app.fetch_all_in_flight
+                        && auto_fetch_due(
+                            app.settings.auto_fetch_minutes,
+                            app.last_auto_fetch,
+                            Instant::now(),
+                        )
                 })
                 .unwrap_or(false);
 
@@ -4012,6 +4046,8 @@ impl VantageApp {
             self.fetch_all_quiet(cx);
         }
         self.maybe_check_for_updates_on_launch(cx);
+        // `fetch_all_quiet` records the launch attempt so a focus event in the
+        // next minute does not start a duplicate fetch.
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -22339,6 +22375,49 @@ mod tests {
             });
         });
     }
+    #[test]
+    fn auto_fetch_due_follows_the_interval_and_off_switch() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(5 * 60);
+        assert!(auto_fetch_due(5, None, start), "never fetched is due");
+        assert!(
+            !auto_fetch_due(5, Some(start), start + interval - Duration::from_secs(1)),
+            "not due within the interval"
+        );
+        assert!(
+            auto_fetch_due(5, Some(start), start + interval),
+            "due at the interval"
+        );
+        assert!(!auto_fetch_due(0, None, start), "off is never due");
+        assert!(
+            !auto_fetch_due(0, Some(start), start + interval * 100),
+            "off stays disabled"
+        );
+    }
+
+    #[test]
+    fn focus_fetch_is_throttled_to_sixty_seconds_and_needs_auto_fetch() {
+        let start = Instant::now();
+        assert!(focus_fetch_due(5, None, start), "never fetched is due");
+        assert!(
+            focus_fetch_due(60, None, start),
+            "focus catches up even on a long interval"
+        );
+        assert!(
+            !focus_fetch_due(5, Some(start), start + Duration::from_secs(59)),
+            "not due within sixty seconds"
+        );
+        assert!(
+            focus_fetch_due(5, Some(start), start + Duration::from_secs(60)),
+            "due after sixty seconds"
+        );
+        assert!(!focus_fetch_due(0, None, start), "off is never due");
+        assert!(
+            !focus_fetch_due(0, Some(start), start + Duration::from_secs(3600)),
+            "off stays disabled"
+        );
+    }
+
     #[test]
     fn recovery_result_requires_the_matching_load_request() {
         let request = LoadRequest {
