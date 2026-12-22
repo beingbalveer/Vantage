@@ -22,7 +22,7 @@ tokio = { version = "1", features = [
     "time",
     "io-util",
 ] }
-similar = { version = "2", features = ["inline"] }
+similar = { version = "3", features = ["inline"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 dunce = "1.0"
