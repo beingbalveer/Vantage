@@ -2,12 +2,12 @@
 
 Vantage uses two protected long-lived branches and short-lived task branches.
 
-- `main` is production. It only receives reviewed PRs from `staging` (promotions) and `hotfix/*` branches.
+- `main` is production. It receives reviewed PRs from `staging` (promotions), `hotfix/*` branches and release-please.
 - `staging` is the integration branch. Normal task PRs target `staging`.
 - Short-lived task branches use `<type>/<slug>` (for example `feat/add-repo-drawer`) and start from `origin/staging`.
 - `hotfix/<slug>` branches start from `origin/main` and open PRs against `main`.
 - `staging` is promoted to `main` ONLY through a PR created with `scripts/promote.sh` (merge commit).
-- Automated releases use release-please; see [docs/RELEASING.md](RELEASING.md). Branch protection and required checks are described in [docs/BRANCH_PROTECTION.md](BRANCH_PROTECTION.md).
+- Automated releases use release-please, whose release PRs also target `main`; see [docs/RELEASING.md](RELEASING.md). Branch protection and required checks are described in [docs/BRANCH_PROTECTION.md](BRANCH_PROTECTION.md).
 
 Never commit or push directly to `main` or `staging`. The local hooks and GitHub branch protection both enforce this.
 
@@ -36,6 +36,7 @@ scripts/task-start.sh feat add-repo-drawer
 
 - Usage: `scripts/task-start.sh [--allow-dirty] <type> <slug>`
 - Types: `feat`, `fix`, `chore`, `docs`, `refactor`, `perf`, `test`, `ci`, `build`, `hotfix`
+- The PR title check also accepts `release/<slug>`, `dependabot/...`, `release-please--...`, the legacy `website` branch, and `main`/`staging` as head branches (used by back-merge and promotion PRs).
 - The slug must be lowercase kebab-case (`^[a-z0-9]+(-[a-z0-9]+)*$`).
 - Base: `origin/main` for `hotfix`, otherwise `origin/staging`.
 - Refuses a dirty working tree unless `--allow-dirty` is passed, fetches with `--prune`, and refuses if the local or remote branch already exists.
@@ -170,7 +171,7 @@ Bypasses are for exceptional recovery situations only; normal work must go throu
 
 ## What CI enforces
 
-- Pull requests to `main` and `staging` run the formatting, strict clippy, locked workspace tests and release/bundle checks on macOS and Linux (matching `scripts/ci-local.sh` plus packaging).
+- Pull requests to `main` and `staging` run formatting, strict clippy and locked workspace tests on macOS and Linux (`ubuntu-latest` and `macos-15`). A separate macOS-only job builds the universal app and runs `scripts/bundle-macos.sh` to package the DMG and cask.
 - Protected branches reject direct pushes and require pull requests with required checks; see [docs/BRANCH_PROTECTION.md](BRANCH_PROTECTION.md) for the exact rules.
 - Task PRs use squash merges; `staging` to `main` promotion PRs use merge commits so branch history is preserved.
 - Releases are automated through release-please from Conventional Commits on `main`; tagged releases are built and published by `.github/workflows/release.yml`. See [docs/RELEASING.md](RELEASING.md) for the release flow and manual fallback.

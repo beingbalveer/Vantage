@@ -18,6 +18,7 @@ sudo apt-get update && sudo apt-get install -y \
   libfreetype6-dev \
   libwayland-dev \
   libxkbcommon-dev \
+  libxkbcommon-x11-dev \
   libx11-xcb-dev \
   libxcb1-dev \
   libxcb-render0-dev \
@@ -94,8 +95,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
-A pull request to `main` or `staging` runs exactly these, on macOS and Linux,
-plus the release packaging step so a broken bundle fails before a tag.
+A pull request to `main` or `staging` runs exactly these on macOS and Linux,
+plus a macOS-only packaging step so a broken bundle fails before a tag.
 
 ---
 
@@ -146,8 +147,8 @@ fallback.
 4. Tag and push:
 
    ```bash
-   git tag v0.6.0
-   git push origin v0.6.0
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
    ```
 
    The workflow refuses to build when the tag and the workspace version
