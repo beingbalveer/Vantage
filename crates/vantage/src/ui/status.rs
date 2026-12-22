@@ -7,8 +7,8 @@
 //!
 //! In the narrow repository list the words do not fit beside a useful amount of
 //! the repository name. [`BadgeDensity::Compact`] keeps the icon and a count
-//! (or the one-word conflict/clean state), and moves the full sentence into the
-//! hover tooltip.
+//! (or the one-word conflict state), and moves the full sentence into the
+//! hover tooltip. A clean repository shows no status badge.
 
 use gpui::{div, prelude::*, px, Div, Rgba, SharedString, Styled};
 
@@ -24,7 +24,6 @@ pub enum StatusKind {
     Changes(usize),
     Ahead(i32),
     Behind(i32),
-    Clean,
 }
 
 impl StatusKind {
@@ -37,7 +36,6 @@ impl StatusKind {
             Self::Ahead(count) => format!("{count} ahead"),
             Self::Behind(1) => "1 behind".to_string(),
             Self::Behind(count) => format!("{count} behind"),
-            Self::Clean => "Clean".to_string(),
         }
     }
 
@@ -50,7 +48,6 @@ impl StatusKind {
             Self::Changes(count) => Some(count.to_string()),
             Self::Ahead(count) => Some(count.to_string()),
             Self::Behind(count) => Some(count.to_string()),
-            Self::Clean => Some("Clean".to_string()),
         }
     }
 
@@ -61,7 +58,6 @@ impl StatusKind {
             Self::Changes(_) => "changes",
             Self::Ahead(_) => "ahead",
             Self::Behind(_) => "behind",
-            Self::Clean => "clean",
         }
     }
 
@@ -74,7 +70,6 @@ impl StatusKind {
             Self::Changes(_) => "file-diff",
             Self::Ahead(_) => "arrow-up",
             Self::Behind(_) => "arrow-down",
-            Self::Clean => "circle-check-big",
         }
     }
 
@@ -89,7 +84,6 @@ impl StatusKind {
             Self::Behind(_) => g.behind.fg,
             Self::Changes(_) => g.dirty.fg,
             Self::Ahead(_) => g.ahead.fg,
-            Self::Clean => g.clean.fg,
         }
     }
 }
@@ -102,7 +96,6 @@ fn pair(theme: &Theme, kind: StatusKind) -> StatusPair {
         StatusKind::Changes(_) => g.dirty,
         StatusKind::Ahead(_) => g.ahead,
         StatusKind::Behind(_) => g.behind,
-        StatusKind::Clean => g.clean,
     }
 }
 
@@ -111,7 +104,7 @@ fn pair(theme: &Theme, kind: StatusKind) -> StatusPair {
 pub enum BadgeDensity {
     /// Icon + label, as in the wide list.
     Full,
-    /// Icon + count for multi-state rows; conflict and clean keep their word.
+    /// Icon + count for multi-state rows; conflict keeps its word.
     Compact,
 }
 
@@ -135,9 +128,6 @@ pub fn status_kinds(
     }
     if behind > 0 {
         kinds.push(StatusKind::Behind(behind));
-    }
-    if kinds.is_empty() {
-        kinds.push(StatusKind::Clean);
     }
     kinds
 }
@@ -248,8 +238,11 @@ mod tests {
     }
 
     #[test]
-    fn a_quiet_repository_is_clean() {
-        assert_eq!(status_kinds(0, 0, 0, false), vec![StatusKind::Clean]);
+    fn a_quiet_repository_shows_no_status_badge() {
+        assert!(
+            status_kinds(0, 0, 0, false).is_empty(),
+            "a clean repository should not render a Clean label"
+        );
     }
 
     #[test]
@@ -258,7 +251,6 @@ mod tests {
         assert_eq!(StatusKind::Changes(4).label(), "4 changes");
         assert_eq!(StatusKind::Ahead(1).label(), "1 ahead");
         assert_eq!(StatusKind::Behind(2).label(), "2 behind");
-        assert_eq!(StatusKind::Clean.label(), "Clean");
     }
 
     #[test]
@@ -270,17 +262,15 @@ mod tests {
             StatusKind::Conflict.compact_label().as_deref(),
             Some("Conflict")
         );
-        assert_eq!(StatusKind::Clean.compact_label().as_deref(), Some("Clean"));
         assert_eq!(StatusKind::Changes(4).label(), "4 changes");
     }
 
-    fn every_kind() -> [StatusKind; 5] {
+    fn every_kind() -> [StatusKind; 4] {
         [
             StatusKind::Conflict,
             StatusKind::Changes(2),
             StatusKind::Ahead(2),
             StatusKind::Behind(2),
-            StatusKind::Clean,
         ]
     }
 
