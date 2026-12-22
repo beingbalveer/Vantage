@@ -6,7 +6,7 @@ members = ["crates/vantage-core", "crates/vantage"]
 version = "0.6.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/beingbalveer/vantage"
+repository = "https://github.com/beingbalveer/Vantage"
 
 # Long-running desktop UI: keep our code quick to build, retain line tables for
 # useful backtraces, and leave third-party debug info out of the dev profile.
