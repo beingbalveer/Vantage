@@ -13,8 +13,9 @@ use vantage_core::state::{RepoEntry, RepoStatus};
 use vantage_core::GitRunner;
 
 use crate::model::{RepoSyncState, Repository};
+use vantage_core::git::lfs;
 
-use super::{details, now_seconds, relative_time_label};
+use super::{details, display_time_label, now_seconds, relative_time_label};
 
 /// Shown instead of a branch name when HEAD is detached.
 const DETACHED: &str = "detached";
@@ -44,11 +45,17 @@ pub fn map_repo(
     let path = Path::new(&entry.path);
     let current_branch = current_branch(status);
     let (last_activity_label, last_activity_minutes) = last_activity(status);
+    let last_opened_minutes = entry
+        .last_opened_at
+        .as_deref()
+        .and_then(parse_rfc3339_seconds)
+        .map(|then| now_seconds().saturating_sub(then).max(0) / SECONDS_PER_MINUTE);
     let uncommitted_files = details::changed_files(rt, runner, path, records);
 
     Repository {
         id: entry.id.clone(),
-        name: entry.name.clone(),
+        name: entry.display_name(),
+        alias: entry.alias.clone(),
         workspace: group,
         local_path: crate::path::contract(path),
         head_sha: head_sha.map(str::to_string),
@@ -57,15 +64,22 @@ pub fn map_repo(
         current_branch,
         author: None,
         sync_state: sync_state(status),
+        operation: status.operation,
         ahead_count: status.ahead as i32,
         behind_count: status.behind as i32,
         has_upstream: status.upstream.is_some(),
         is_detached: status.detached_sha.is_some(),
         last_activity_label,
         last_activity_minutes,
+        last_opened_minutes,
         uncommitted_files,
         branches: Vec::new(),
         recent_commits: Vec::new(),
+        tags: Vec::new(),
+        worktrees: Vec::new(),
+        uses_lfs: lfs::repo_uses_lfs_attributes(path),
+        lfs: None,
+        submodules: Vec::new(),
         local_only_commits: std::collections::HashSet::new(),
     }
 }
@@ -106,7 +120,11 @@ fn last_activity(status: &RepoStatus) -> (String, i64) {
         .as_deref()
         .and_then(parse_rfc3339_seconds)
     {
-        Some(then) => relative_activity(now_seconds(), then),
+        Some(then) => {
+            let now = now_seconds();
+            let (_, minutes) = relative_activity(now, then);
+            (display_time_label(now, then), minutes)
+        }
         None => (NO_COMMITS.to_string(), 0),
     }
 }
@@ -271,6 +289,14 @@ mod tests {
             ..behind
         };
         assert_eq!(sync_state(&conflicted), RepoSyncState::Conflict);
+
+        // An operation in progress is not itself a working-tree conflict: a
+        // rebase stopped for an edit has no unmerged paths.
+        let operation_only = RepoStatus {
+            operation: Some(vantage_core::state::OperationKind::Rebase),
+            ..status()
+        };
+        assert_eq!(sync_state(&operation_only), RepoSyncState::Clean);
     }
 
     #[test]
@@ -292,6 +318,55 @@ mod tests {
             ..status()
         };
         assert_eq!(current_branch(&unborn), FALLBACK_BRANCH);
+    }
+
+    #[test]
+    fn operation_is_copied_from_the_status_onto_the_row() {
+        use vantage_core::state::OperationKind;
+
+        let rt = Runtime::new().unwrap();
+        let runner = GitRunner::new();
+        let entry = RepoEntry {
+            id: "repo-op".to_string(),
+            path: "/tmp/vantage-not-a-real-path".to_string(),
+            name: "op".to_string(),
+            alias: None,
+            branch: None,
+            pinned: false,
+            order: 1,
+            marker: None,
+            notes: Vec::new(),
+            last_opened_at: None,
+        };
+        let conflicted_status = RepoStatus {
+            operation: Some(OperationKind::Merge),
+            conflicted_count: 1,
+            conflicted_paths: vec!["f.txt".to_string()],
+            ..status()
+        };
+
+        let row = map_repo(
+            &rt,
+            &runner,
+            &entry,
+            &conflicted_status,
+            &[],
+            None,
+            "Ungrouped".to_string(),
+        );
+        assert_eq!(row.operation, Some(OperationKind::Merge));
+        assert_eq!(row.sync_state, RepoSyncState::Conflict);
+
+        let idle = map_repo(
+            &rt,
+            &runner,
+            &entry,
+            &status(),
+            &[],
+            None,
+            "Ungrouped".to_string(),
+        );
+        assert_eq!(idle.operation, None);
     }
 
     #[test]
@@ -328,7 +403,9 @@ mod tests {
             ..status()
         };
         let (label, minutes) = last_activity(&dated);
-        assert!(label.ends_with("ago") || label == "just now", "{label}");
+        // The label follows the Date format preference (relative or
+        // absolute), so only its presence is asserted here.
+        assert!(!label.is_empty() && label != NO_COMMITS, "{label}");
         assert!(minutes > 0);
     }
 
@@ -410,16 +487,18 @@ mod tests {
             id: "repo-fixture".to_string(),
             path: dir.to_string_lossy().to_string(),
             name: "fixture".to_string(),
+            alias: None,
             branch: None,
             pinned: false,
             order: 1,
             marker: None,
             notes: Vec::new(),
+            last_opened_at: None,
         };
 
         // No upstream yet: `status` + `log` + the `git remote` probe used for
-        // the unpushed-commit fallback. Still no branch list, history, stash,
-        // identity or remote-detail reads.
+        // the unpushed-commit fallback + the operation probe. Still no branch
+        // list, history, stash, identity or remote-detail reads.
         let before = runner.commands_run();
         let snapshot = rt.block_on(query_repo_overview(&runner, &entry.id, &dir));
         assert!(
@@ -438,8 +517,8 @@ mod tests {
         );
         assert_eq!(
             runner.commands_run() - before,
-            3,
-            "overview paid for more than status, activity and the remote probe"
+            4,
+            "overview paid for more than status, activity, the remote probe and the operation probe"
         );
         assert_eq!(clean.id, "repo-fixture");
         assert_eq!(clean.name, "fixture");
@@ -577,8 +656,8 @@ mod tests {
         );
         assert_eq!(
             runner.commands_run() - before,
-            2,
-            "a clean repo with an upstream costs one status and one activity log"
+            3,
+            "a clean repo with an upstream costs one status, one activity log and the operation probe"
         );
         assert!(published.has_upstream, "push -u sets the upstream");
         assert_eq!(published.ahead_count, 0);
@@ -648,11 +727,13 @@ mod tests {
             id: "repo-unborn".to_string(),
             path: dir.to_string_lossy().to_string(),
             name: "unborn".to_string(),
+            alias: None,
             branch: None,
             pinned: false,
             order: 1,
             marker: None,
             notes: Vec::new(),
+            last_opened_at: None,
         };
         let snapshot = rt.block_on(query_repo_overview(&runner, &entry.id, &dir));
         let row = map_repo(
