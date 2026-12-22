@@ -174,11 +174,13 @@ fn build_entry(path: PathBuf, name: String, branch: Option<String>, order: u32) 
         id: Uuid::new_v4().to_string(),
         path: path.to_string_lossy().to_string(),
         name,
+        alias: None,
         branch,
         pinned: false,
         order,
         marker: None,
         notes: Vec::new(),
+        last_opened_at: None,
     }
 }
 
@@ -280,6 +282,38 @@ pub fn relocate(
         .ok_or_else(|| AppError::not_found("Repository not found"))?;
     entry.path = canon.to_string_lossy().to_string();
     Ok(entry.clone())
+}
+
+/// Set or clear the display alias for `id`.
+///
+/// The alias is trimmed and capped, and an empty value clears it so the folder
+/// name shows again. The repository's path is never touched.
+pub fn set_alias(
+    existing: &mut PersistedState,
+    id: &str,
+    alias: Option<&str>,
+) -> Result<(), AppError> {
+    let entry = existing
+        .repos
+        .iter_mut()
+        .find(|repo| repo.id == id)
+        .ok_or_else(|| AppError::not_found("Repository not found"))?;
+    entry.alias = alias
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .map(|alias| alias.chars().take(120).collect());
+    Ok(())
+}
+
+/// Stamp `id` as opened now, for the Recent sort.
+pub fn touch_opened(existing: &mut PersistedState, id: &str) -> bool {
+    match existing.repos.iter_mut().find(|repo| repo.id == id) {
+        Some(entry) => {
+            entry.last_opened_at = Some(Utc::now().to_rfc3339());
+            true
+        }
+        None => false,
+    }
 }
 
 /// Set the reviewed marker for `id` to `sha`.
@@ -572,11 +606,13 @@ mod tests {
             id: id.to_string(),
             path: format!("/tmp/{id}"),
             name: id.to_string(),
+            alias: None,
             branch: Some("main".to_string()),
             pinned,
             order,
             marker: None,
             notes: Vec::new(),
+            last_opened_at: None,
         }
     }
 
@@ -745,6 +781,47 @@ mod tests {
         // Unknown ids are ignored instead of adding phantom entries.
         reorder(&mut state, &["missing".to_string()]);
         assert_eq!(state.repos.len(), 3);
+    }
+
+    #[test]
+    fn set_alias_renames_the_display_name_without_moving_the_path() {
+        let mut state = state_with(vec![entry("a", 1, false)]);
+        let path = state.repos[0].path.clone();
+
+        set_alias(&mut state, "a", Some("  Payments API  ")).unwrap();
+        assert_eq!(state.repos[0].alias.as_deref(), Some("Payments API"));
+        assert_eq!(state.repos[0].display_name(), "Payments API");
+        assert_eq!(state.repos[0].path, path, "the folder never moves");
+
+        set_alias(&mut state, "a", Some("   ")).unwrap();
+        assert_eq!(state.repos[0].alias, None, "a blank value clears it");
+        assert_eq!(state.repos[0].display_name(), "a");
+
+        set_alias(&mut state, "a", None).unwrap();
+        assert_eq!(state.repos[0].alias, None);
+
+        let long = "x".repeat(200);
+        set_alias(&mut state, "a", Some(&long)).unwrap();
+        assert_eq!(
+            state.repos[0].alias.as_deref().unwrap().chars().count(),
+            120
+        );
+
+        let error = set_alias(&mut state, "missing", Some("x")).unwrap_err();
+        assert_eq!(error.code, "NotFound");
+    }
+
+    #[test]
+    fn touch_opened_stamps_only_existing_entries() {
+        let mut state = state_with(vec![entry("a", 1, false)]);
+        assert!(state.repos[0].last_opened_at.is_none());
+
+        assert!(touch_opened(&mut state, "a"));
+        let stamp = state.repos[0].last_opened_at.clone().unwrap();
+        assert!(stamp.contains('T'), "an RFC3339 timestamp: {stamp}");
+
+        assert!(!touch_opened(&mut state, "missing"));
+        assert_eq!(state.repos.len(), 1);
     }
 
     #[test]

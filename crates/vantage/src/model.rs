@@ -2,6 +2,11 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+use vantage_core::git::lfs::LfsInfo;
+use vantage_core::git::refs::TagInfo;
+use vantage_core::git::submodule::SubmoduleEntry;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileChangeStatus {
     Modified,
@@ -125,6 +130,65 @@ pub struct PreviewLine {
     pub text: String,
 }
 
+/// How much unchanged context a file's diff keeps around each hunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffContext {
+    /// Git's default three lines.
+    #[default]
+    Standard,
+    Expanded,
+    /// Every unchanged line (`-U` effectively unbounded, bounded by the caps).
+    WholeFile,
+}
+
+impl DiffContext {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Expanded, Self::WholeFile];
+
+    /// The `-U<n>` value passed to `git diff`.
+    pub fn git_u(self) -> u32 {
+        match self {
+            Self::Standard => 3,
+            Self::Expanded => 10,
+            Self::WholeFile => vantage_core::git::diff::FULL_CONTEXT_LINES,
+        }
+    }
+
+    /// Cap on preview lines for this context size. Whole-file diffs are allowed
+    /// to be much longer, but still bounded.
+    pub fn preview_line_cap(self) -> usize {
+        match self {
+            Self::Standard | Self::Expanded => 200,
+            Self::WholeFile => 2000,
+        }
+    }
+
+    /// Short label for the context chips.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "3",
+            Self::Expanded => "10",
+            Self::WholeFile => "All",
+        }
+    }
+}
+
+/// Whether the diff canvas shows one column or side-by-side pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffView {
+    #[default]
+    Unified,
+    Split,
+}
+
+/// How one file's patch is read: whitespace handling and context size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffOptions {
+    pub ignore_whitespace: bool,
+    pub context: DiffContext,
+}
+
 #[derive(Clone, Debug)]
 pub struct ChangedFile {
     pub path: String,
@@ -137,6 +201,10 @@ pub struct ChangedFile {
     pub diff_preview: Vec<PreviewLine>,
     /// The preview stopped at the line cap; the view says so.
     pub preview_truncated: bool,
+    /// The file is a Git LFS pointer (content is stored outside the repo).
+    pub lfs: bool,
+    /// The path is a submodule mount or lives inside one.
+    pub submodule: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +239,10 @@ pub struct CommitEntry {
     /// The author's email, used to look up their GitHub photo for the row icon.
     pub author_email: String,
     pub relative_time: String,
+    /// True when the commit has more than one parent (a merge commit).
+    pub is_merge: bool,
+    /// False only for the root commit, which has no parent to move past.
+    pub has_parent: bool,
 }
 
 /// Who git will attribute the next commit to in a repository.
@@ -187,7 +259,12 @@ pub struct CommitIdentity {
 #[derive(Clone, Debug)]
 pub struct Repository {
     pub id: String,
+    /// Display name: the user's alias when one is set, the folder name
+    /// otherwise.
     pub name: String,
+    /// The alias behind `name`, kept so the rename prompt can prefill it and
+    /// clearing it can fall back to the folder name.
+    pub alias: Option<String>,
     pub workspace: String,
     pub local_path: String,
     /// Commit at HEAD when the overview was read. Inspector details are cached
@@ -205,6 +282,9 @@ pub struct Repository {
     /// details.
     pub author: Option<CommitIdentity>,
     pub sync_state: RepoSyncState,
+    /// In-progress merge/rebase/cherry-pick/revert, if any. The operation
+    /// banner offers Continue and Abort for it.
+    pub operation: Option<vantage_core::state::OperationKind>,
     pub ahead_count: i32,
     pub behind_count: i32,
     /// The checked-out branch tracks a remote branch, so `Push` needs no
@@ -215,11 +295,25 @@ pub struct Repository {
     pub is_detached: bool,
     pub last_activity_label: String,
     pub last_activity_minutes: i64,
+    /// Whole minutes since the user last opened this repository, if ever.
+    /// `None` sorts by commit activity instead.
+    pub last_opened_minutes: Option<i64>,
     pub uncommitted_files: Vec<ChangedFile>,
     /// Lazily loaded for the selected repository; empty in overview snapshots.
     pub branches: Vec<BranchInfo>,
     /// Lazily loaded for the selected repository; empty in overview snapshots.
     pub recent_commits: Vec<CommitEntry>,
+    /// Every local tag of the selected repository. Loaded with its details.
+    pub tags: Vec<TagInfo>,
+    /// Worktrees sharing this repository, primary checkout first. Loaded with
+    /// the selected repository's details, not during the overview scan.
+    pub worktrees: Vec<vantage_core::git::worktrees::WorktreeInfo>,
+    /// True when the repository's attributes or LFS metadata mention LFS.
+    pub uses_lfs: bool,
+    /// Lazily loaded LFS status for the selected repository.
+    pub lfs: Option<LfsInfo>,
+    /// Lazily loaded submodule entries for the selected repository.
+    pub submodules: Vec<SubmoduleEntry>,
     /// Full SHAs of commits reachable from HEAD that the upstream does not
     /// have — or, when the branch tracks nothing, that no remote has.
     ///
@@ -231,6 +325,18 @@ pub struct Repository {
 }
 
 impl Repository {
+    /// Paths git reports as unmerged in this working tree.
+    pub fn conflict_files(&self) -> impl Iterator<Item = &ChangedFile> {
+        self.uncommitted_files
+            .iter()
+            .filter(|file| file.status == FileChangeStatus::Conflicted)
+    }
+
+    /// Number of unmerged paths blocking a commit or the operation's Continue.
+    pub fn conflict_count(&self) -> usize {
+        self.conflict_files().count()
+    }
+
     /// Whether this commit has not reached the upstream (or, on a branch that
     /// tracks nothing, any remote). A repository with no remote has nothing to
     /// push to, so it gets no badges.
@@ -252,6 +358,22 @@ impl Repository {
             .count()
     }
 
+    /// Whether the tip commit can be undone safely: HEAD is on a branch, there
+    /// is a parent to reset to, and the commit has not reached a remote.
+    ///
+    /// A repository with no remote has nothing published, so its tip is
+    /// undoable. The engine re-checks the pushed state under the repository
+    /// lock; this is only the menu's gate.
+    pub fn can_undo_tip(&self) -> bool {
+        if self.is_detached || self.recent_commits.len() < 2 {
+            return false;
+        }
+        let Some(tip) = self.recent_commits.first() else {
+            return false;
+        };
+        !self.has_remote || self.commit_is_local_only(tip)
+    }
+
     /// Why `Push`/`Publish` cannot run, beyond the busy and remote checks.
     ///
     /// A detached HEAD has no branch to send, and `git push -u origin HEAD`
@@ -268,6 +390,26 @@ impl Repository {
             self.sync_state,
             RepoSyncState::Conflict | RepoSyncState::Behind
         ) || !self.uncommitted_files.is_empty()
+    }
+
+    /// Tags that point at this commit, in tag-list order.
+    ///
+    /// [`TagInfo::target`] is the peeled commit SHA, so an annotated tag matches
+    /// the commit row it decorates rather than the tag object.
+    pub fn tags_for_commit(&self, full_sha: &str) -> Vec<&TagInfo> {
+        self.tags
+            .iter()
+            .filter(|tag| tag.target == full_sha)
+            .collect()
+    }
+
+    /// Whether a tag with this exact name exists locally.
+    ///
+    /// Part of the tag model API; the Tags UI currently matches tags through
+    /// [`Self::tags_for_commit`].
+    #[allow(dead_code)]
+    pub fn has_tag(&self, name: &str) -> bool {
+        self.tags.iter().any(|tag| tag.name == name)
     }
 }
 
@@ -295,6 +437,8 @@ mod tests {
             author: "QA".to_string(),
             author_email: "qa@example.com".to_string(),
             relative_time: "just now".to_string(),
+            is_merge: false,
+            has_parent: true,
         }
     }
 
@@ -302,6 +446,7 @@ mod tests {
         Repository {
             id: "repo-1".to_string(),
             name: "fixture".to_string(),
+            alias: None,
             workspace: "Ungrouped".to_string(),
             local_path: "/tmp/fixture".to_string(),
             head_sha: Some("abc123".to_string()),
@@ -310,15 +455,22 @@ mod tests {
             current_branch: "main".to_string(),
             author: None,
             sync_state: RepoSyncState::Ahead,
+            operation: None,
             ahead_count: 0,
             behind_count: 0,
             has_upstream,
             is_detached: false,
             last_activity_label: "just now".to_string(),
             last_activity_minutes: 0,
+            last_opened_minutes: None,
             uncommitted_files: Vec::new(),
             branches: Vec::new(),
             recent_commits: Vec::new(),
+            tags: Vec::new(),
+            worktrees: Vec::new(),
+            uses_lfs: false,
+            lfs: None,
+            submodules: Vec::new(),
             local_only_commits: HashSet::new(),
         }
     }
@@ -432,6 +584,44 @@ mod tests {
         assert_eq!(repo.local_only_prefix_len(), 0);
     }
 
+    fn repo_with_history(has_remote: bool) -> Repository {
+        let mut repo = repo(has_remote, has_remote);
+        repo.recent_commits = vec![
+            commit("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            commit("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ];
+        repo
+    }
+
+    #[test]
+    fn a_repository_without_a_remote_can_undo_its_tip() {
+        assert!(repo_with_history(false).can_undo_tip());
+    }
+
+    #[test]
+    fn an_unpushed_tip_can_be_undone() {
+        let mut repo = repo_with_history(true);
+        repo.local_only_commits
+            .insert(repo.recent_commits[0].full_sha.clone());
+        assert!(repo.can_undo_tip());
+    }
+
+    #[test]
+    fn a_pushed_tip_cannot_be_undone() {
+        assert!(!repo_with_history(true).can_undo_tip());
+    }
+
+    #[test]
+    fn a_detached_head_or_single_commit_cannot_be_undone() {
+        let mut detached = repo_with_history(false);
+        detached.is_detached = true;
+        assert!(!detached.can_undo_tip(), "detached HEAD has no branch tip");
+
+        let mut single = repo_with_history(false);
+        single.recent_commits.truncate(1);
+        assert!(!single.can_undo_tip(), "the root commit has no parent");
+    }
+
     #[test]
     fn a_detached_head_blocks_push_with_an_actionable_reason() {
         let mut repo = repo(true, true);
@@ -448,6 +638,40 @@ mod tests {
         assert_eq!(repo.push_blocked_reason(), None);
     }
 
+    fn tag(name: &str, target: &str, annotated: bool) -> TagInfo {
+        TagInfo {
+            name: name.to_string(),
+            target: target.to_string(),
+            annotated,
+            message: annotated.then(|| format!("{name} message")),
+            date: None,
+        }
+    }
+
+    #[test]
+    fn tags_match_a_commit_by_their_peeled_target() {
+        let mut repo = repo(true, true);
+        repo.tags = vec![
+            tag("v1.0", "aaaaaaaa", false),
+            tag("release/1.0", "aaaaaaaa", true),
+            tag("v2.0", "bbbbbbbb", false),
+        ];
+
+        let at_first = repo.tags_for_commit("aaaaaaaa");
+        assert_eq!(
+            at_first
+                .iter()
+                .map(|tag| tag.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["v1.0", "release/1.0"],
+            "annotated tags match the commit they peel to"
+        );
+        assert!(repo.tags_for_commit("cccccccc").is_empty());
+
+        assert!(repo.has_tag("v2.0"));
+        assert!(!repo.has_tag("v2"));
+    }
+
     fn changed_file(path: &str) -> ChangedFile {
         ChangedFile {
             path: path.to_string(),
@@ -458,7 +682,32 @@ mod tests {
             staged: false,
             diff_preview: Vec::new(),
             preview_truncated: false,
+            lfs: false,
+            submodule: false,
         }
+    }
+
+    #[test]
+    fn conflict_count_only_counts_unmerged_files() {
+        let mut repo = repo(true, true);
+        repo.uncommitted_files = vec![
+            changed_file("a.rs"),
+            ChangedFile {
+                status: FileChangeStatus::Conflicted,
+                ..changed_file("b.rs")
+            },
+            ChangedFile {
+                status: FileChangeStatus::Conflicted,
+                ..changed_file("c.rs")
+            },
+        ];
+        assert_eq!(repo.conflict_count(), 2);
+        assert_eq!(
+            repo.conflict_files()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b.rs", "c.rs"]
+        );
     }
 
     fn repo_with_status(id: &str, state: RepoSyncState) -> Repository {

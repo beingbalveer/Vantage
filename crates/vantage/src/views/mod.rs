@@ -4,7 +4,11 @@
 //! them without reaching across view modules directly.
 
 pub mod add_repo_modal;
+pub mod commit_extras;
 pub mod dashboard;
+pub mod diff_search;
+pub mod diff_syntax;
+pub mod diff_view;
 #[allow(dead_code)]
 pub mod inspector;
 #[allow(dead_code)]

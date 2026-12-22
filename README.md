@@ -77,7 +77,7 @@ Vantage watches each repository and re-reads only the working trees that changed
   sizes for the interface, commit list, and code/diff.
 - **Git** — pull strategy, auto-fetch interval, fetch on launch, default branch for empty repos.
 - **Data** — state-file location, reveal the state file, reset preferences.
-- **About** — version, build, Git, system and architecture diagnostics, plus copyable diagnostics and links.
+- **About** — version, build, Git, system and architecture diagnostics, manual and optional launch-time update checks against GitHub Releases (with a link to the download page; no in-app installer), plus copyable diagnostics and links.
 
 Sidebar state is remembered automatically. Preferences are stored separately from the legacy v1 settings, which remain untouched.
 
@@ -167,6 +167,23 @@ cargo build --release -p vantage
 ```
 
 The release binary is written to `target/release/vantage`.
+
+### Opening a repository from the command line
+
+`vantage [PATH ...]` opens the app with those repositories, adding them to the workspace first when they are new:
+
+```bash
+cargo run -p vantage -- ~/Projects/my-repo
+```
+
+`scripts/vantage` is a small launcher that finds the binary (`VANTAGE_BIN`, the installed `Vantage.app`, or a local `target` build) and passes the paths through. Link it once:
+
+```bash
+ln -sf "$(pwd)/scripts/vantage" /usr/local/bin/vantage
+vantage ~/Projects/my-repo
+```
+
+Starting the launcher while Vantage is already open starts a second instance, which warns that both windows share the same state file.
 
 The workspace has two crates:
 

@@ -14,8 +14,8 @@ use gpui::{
 use crate::app::{FieldId, ScanPreview, VantageApp, MODAL_KEY_CONTEXT};
 use crate::icons::icon;
 use crate::theme::{
-    RepoglanceTokens, StatusPair, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_BOLD,
-    W_MEDIUM, W_SEMIBOLD,
+    RepoglanceTokens, StatusPair, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM,
+    W_SEMIBOLD,
 };
 use crate::ui::{
     checkbox, disabled_button, field_label, icon_button, keyboard_hint, primary_button,
@@ -196,6 +196,7 @@ impl VantageApp {
                                     .text_size(px(13.0))
                                     .font_weight(W_MEDIUM)
                                     .text_color(g.accent)
+                                    .when(crate::theme::link_underlines(), |d| d.underline())
                                     .hover(|style| style.underline())
                                     .child("Scan Folder for Repositories…"),
                             )
