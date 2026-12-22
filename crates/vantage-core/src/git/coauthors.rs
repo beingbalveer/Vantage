@@ -163,6 +163,106 @@ pub fn co_author_trailer_block(
     }
 }
 
+/// Validate a fully formatted extra trailer line such as
+/// `Signed-off-by: Ada Lovelace <ada@example.com>`.
+///
+/// The key must be a plain trailer token (letters, digits and dashes) and the
+/// value must stay on one line, so a crafted entry can never smuggle in an
+/// extra header. The value is otherwise free-form; co-authors go through
+/// [`validate_co_author`] instead.
+pub fn validate_trailer(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::other("Trailer cannot be empty"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c.is_control())
+    {
+        return Err(AppError::other(format!(
+            "Invalid trailer \"{}\": newlines and control characters are not allowed",
+            trimmed.escape_debug()
+        )));
+    }
+    let Some((key, value)) = trimmed.split_once(':') else {
+        return Err(AppError::other(format!(
+            "Invalid trailer \"{}\": expected the form \"Key: value\"",
+            trimmed
+        )));
+    };
+    let key = key.trim();
+    let value = value.trim();
+    if key.is_empty()
+        || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        || value.is_empty()
+    {
+        return Err(AppError::other(format!(
+            "Invalid trailer \"{}\": expected the form \"Key: value\"",
+            trimmed
+        )));
+    }
+    Ok(format!("{}: {}", key, value))
+}
+
+/// A trailer line's lowercased key and the email it mentions, if any.
+fn trailer_identity(line: &str) -> Option<(String, Option<String>)> {
+    let line = line.trim();
+    let (key, value) = line.split_once(':')?;
+    let key = key.trim().to_ascii_lowercase();
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let email = match (value.rfind('<'), value.rfind('>')) {
+        (Some(open), Some(close)) if close > open => {
+            let email = value[open + 1..close].trim().to_ascii_lowercase();
+            (!email.is_empty()).then_some(email)
+        }
+        _ => None,
+    };
+    Some((key, email))
+}
+
+/// Merge co-author entries and extra trailers into one trailer paragraph.
+///
+/// Entries already present in `message` are skipped, so the composer is
+/// idempotent when a commit is retried or amended. A trailer counts as a
+/// duplicate when its key matches and either side has no email, or both
+/// emails are equal: a second `Signed-off-by` for another person is
+/// legitimate, a second one for the same person is not.
+pub fn merged_trailer_block(
+    message: &str,
+    co_authors: &[String],
+    extra_trailers: &[String],
+) -> Result<Option<String>, AppError> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(block) = co_author_trailer_block(message, co_authors)? {
+        lines.extend(block.lines().map(str::to_string));
+    }
+
+    let mut seen: Vec<(String, Option<String>)> =
+        message.lines().filter_map(trailer_identity).collect();
+    seen.extend(lines.iter().filter_map(|line| trailer_identity(line)));
+
+    for raw in extra_trailers {
+        let trailer = validate_trailer(raw)?;
+        let (key, email) = trailer_identity(&trailer)
+            .ok_or_else(|| AppError::other(format!("Invalid trailer \"{}\"", trailer)))?;
+        let duplicate = seen.iter().any(|(seen_key, seen_email)| {
+            *seen_key == key
+                && match (&email, seen_email) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        });
+        if !duplicate {
+            seen.push((key, email));
+            lines.push(trailer);
+        }
+    }
+
+    Ok((!lines.is_empty()).then(|| lines.join("\n")))
+}
+
 /// Fetch recent contributors from a bounded `git log` window.
 ///
 /// Output is parsed from a machine format (`%an%x1f%ae`, one commit per line),
@@ -306,5 +406,87 @@ mod tests {
     #[test]
     fn pending_empty_input_is_noop() {
         assert_eq!(co_author_trailer_block("add feature", &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn validate_trailer_accepts_and_normalizes() {
+        assert_eq!(
+            validate_trailer("  Signed-off-by:  Ada <ada@example.com> ").unwrap(),
+            "Signed-off-by: Ada <ada@example.com>"
+        );
+        assert_eq!(
+            validate_trailer("Reviewed-by: Sam").unwrap(),
+            "Reviewed-by: Sam"
+        );
+    }
+
+    #[test]
+    fn validate_trailer_rejects_malformed_or_injected_entries() {
+        for bad in [
+            "",
+            "   ",
+            "Signed-off-by",
+            ": Ada <ada@example.com>",
+            "Signed off by: Ada <ada@example.com>",
+            "Signed-off-by:",
+            "Signed-off-by: Ada\nCo-authored-by: Evil <evil@example.com>",
+            "Signed-off-by: Ada\r<ada@example.com>",
+        ] {
+            assert!(validate_trailer(bad).is_err(), "{bad:?} should be invalid");
+        }
+    }
+
+    #[test]
+    fn merged_appends_extra_trailers_after_co_authors() {
+        let co = vec!["Jane Doe <jane@example.com>".to_string()];
+        let extra = vec!["Signed-off-by: Ada <ada@example.com>".to_string()];
+        let block = merged_trailer_block("add feature", &co, &extra)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            block,
+            "Co-authored-by: Jane Doe <jane@example.com>\nSigned-off-by: Ada <ada@example.com>"
+        );
+    }
+
+    #[test]
+    fn merged_skips_a_trailer_already_typed_by_hand() {
+        let message = "add feature\n\nSigned-off-by: Ada <ada@example.com>";
+        let extra = vec!["Signed-off-by: Ada <ADA@example.com>".to_string()];
+        assert_eq!(
+            merged_trailer_block(message, &[], &extra).unwrap(),
+            None,
+            "the same sign-off must not be appended twice"
+        );
+    }
+
+    #[test]
+    fn merged_keeps_a_second_sign_off_for_another_person() {
+        let message = "add feature\n\nSigned-off-by: Ada <ada@example.com>";
+        let extra = vec!["Signed-off-by: Sam <sam@example.com>".to_string()];
+        assert_eq!(
+            merged_trailer_block(message, &[], &extra).unwrap().unwrap(),
+            "Signed-off-by: Sam <sam@example.com>"
+        );
+    }
+
+    #[test]
+    fn merged_dedups_within_the_extra_list() {
+        let extra = vec![
+            "Signed-off-by: Ada <ada@example.com>".to_string(),
+            "Signed-off-by: Ada <ada@example.com>".to_string(),
+        ];
+        assert_eq!(
+            merged_trailer_block("add feature", &[], &extra)
+                .unwrap()
+                .unwrap(),
+            "Signed-off-by: Ada <ada@example.com>"
+        );
+    }
+
+    #[test]
+    fn merged_rejects_an_invalid_trailer() {
+        let extra = vec!["not a trailer".to_string()];
+        assert!(merged_trailer_block("add feature", &[], &extra).is_err());
     }
 }
