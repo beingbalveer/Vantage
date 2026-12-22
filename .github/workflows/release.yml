@@ -235,11 +235,15 @@ jobs:
         if: steps.signing-policy.outputs.mode == 'signed'
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_PAT: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
           TAG: ${{ steps.release-tag.outputs.tag }}
         run: |
           tag="$TAG"
           version="${tag#v}"
+          if [ "$HAS_PAT" != "true" ]; then
+            echo "::warning::RELEASE_PLEASE_TOKEN is not set; GITHUB_TOKEN cannot bypass protected main. The cask push may be rejected; configure RELEASE_PLEASE_TOKEN or open a cask update PR."
+          fi
           gh auth setup-git
           git fetch --no-tags origin main
           if git show origin/main:Casks/vantage.rb 2>/dev/null \

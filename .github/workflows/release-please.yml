@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
 
 permissions:
+  # The GITHUB_TOKEN fallback dispatches release.yml when no PAT is set.
+  actions: write
   contents: write
   pull-requests: write
   issues: write
