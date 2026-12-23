@@ -183,9 +183,27 @@ else
     else
         existing_pr="$(gh pr list --head "$current_branch" --base "$base_branch" --state open --json url --jq '.[0].url // empty' 2>/dev/null | head -n 1 || true)"
         if [ -z "$existing_pr" ]; then
-            existing_pr="$(gh pr view "$current_branch" --json url --jq .url 2>/dev/null || true)"
-            if [ "$existing_pr" = "null" ]; then
-                existing_pr=""
+            fallback_info="$(gh pr view "$current_branch" \
+              --json url,baseRefName,state \
+              --jq 'select(.state == "OPEN") | "\(.url)\t\(.baseRefName)"' \
+              2>/dev/null || true)"
+            fallback_url=""
+            fallback_base=""
+            if [ -n "$fallback_info" ]; then
+                IFS=$'\t' read -r fallback_url fallback_base <<<"$fallback_info"
+            fi
+            if [ "$fallback_url" = "null" ]; then
+                fallback_url=""
+            fi
+            if [ -n "$fallback_url" ]; then
+                if [ "$fallback_base" != "$base_branch" ]; then
+                    printf 'task-finish: retargeting existing PR %s from %s to %s\n' \
+                        "$fallback_url" "$fallback_base" "$base_branch"
+                    if ! gh pr edit "$fallback_url" --base "$base_branch" >/dev/null; then
+                        die "could not retarget pull request $fallback_url to $base_branch"
+                    fi
+                fi
+                existing_pr="$fallback_url"
             fi
         fi
         if [ -z "$existing_pr" ]; then

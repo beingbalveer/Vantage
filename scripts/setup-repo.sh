@@ -352,7 +352,8 @@ else
   gh api "repos/$REPO/rulesets" | python3 -c '
 import json, sys
 for r in json.load(sys.stdin):
-    print(f"  {r[\"id\"]}\t{r.get(\"name\")}\t{r.get(\"enforcement\")}\t{r.get(\"target\")}")
+    print("  {}\t{}\t{}\t{}".format(
+        r.get("id"), r.get("name"), r.get("enforcement"), r.get("target")))
 '
 fi
 
