@@ -97,8 +97,10 @@ body="$(build_body)"
 existing_pr="$(gh pr list --head staging --base main --state open --json url --jq '.[0].url // empty' 2>/dev/null | head -n 1 || true)"
 
 pr_url=""
+reused_pr=0
 if [ -n "$existing_pr" ]; then
     pr_url="$existing_pr"
+    reused_pr=1
     printf 'promote: reusing existing pull request: %s\n' "$pr_url"
 else
     printf 'promote: creating pull request (staging -> main)...\n'
@@ -115,12 +117,21 @@ else
             die "gh pr create failed"
         fi
         pr_url="$existing_pr"
+        reused_pr=1
         printf 'promote: pull request already exists, reusing: %s\n' "$pr_url"
     fi
 fi
 
 if [ -z "$pr_url" ]; then
     die "could not determine the pull request URL"
+fi
+
+if [ "$reused_pr" -eq 1 ]; then
+    if gh pr edit "$pr_url" --body "$body" >/dev/null 2>&1; then
+        printf 'promote: refreshed pull request body with included commits\n'
+    else
+        printf 'promote: warning: could not refresh the pull request body.\n' >&2
+    fi
 fi
 
 merge_failed=0

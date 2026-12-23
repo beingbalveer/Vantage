@@ -128,22 +128,26 @@ macOS 13 or newer, Apple silicon or Intel. Download the latest DMG from the
 [releases page](https://github.com/beingbalveer/Vantage/releases), open it and
 drag **Vantage** into Applications.
 
-Each release publishes four files:
+Each release publishes:
 
 | Asset | What it is |
 |---|---|
 | `Vantage_<version>_universal.dmg` | Drag-to-Applications installer, arm64 + x86_64 |
 | `Vantage_<version>_universal.app.zip` | The same bundle, zipped |
 | `SHA256SUMS` | Checksums for both artifacts |
-| `vantage.rb` | Homebrew cask for that exact build, pinned to its `sha256` |
+| `latest.json` | Signed update manifest for the zipped bundle and its `sha256` |
+| `vantage.rb` | Homebrew cask for that exact build, pinned to its `sha256` (signed releases) |
 
-Release builds are signed with a Developer ID certificate and notarized by
-Apple when those credentials are configured. Builds made without them are
-ad-hoc signed; Gatekeeper blocks them, so first launch needs **right-click →
-Open**. The Homebrew cask intentionally leaves the quarantine attribute in
-place instead of bypassing Gatekeeper, so a published build needs to be signed
-and notarized to open normally. Vantage has no account, no telemetry and no
-updater daemon: check the releases page for new versions.
+Release builds must be signed with a Developer ID certificate and notarized by
+Apple. If any signing or notarization secret is missing, the release workflow
+fails unless the repository variable `ALLOW_ADHOC_RELEASE=true` is set. That
+opt-in publishes an ad-hoc prerelease preview with the DMG, zip, `SHA256SUMS`
+and `latest.json` (no cask asset and no cask-sync commit); Gatekeeper blocks
+ad-hoc builds, so first launch needs **right-click → Open**. The Homebrew cask
+intentionally leaves the quarantine attribute in place instead of bypassing
+Gatekeeper, so a published build needs to be signed and notarized to open
+normally. Vantage has no account, no telemetry and no updater daemon: check the
+releases page for new versions.
 
 Linux builds from source (below); the release pipeline currently publishes
 macOS only.

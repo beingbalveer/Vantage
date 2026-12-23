@@ -63,9 +63,11 @@ jobs:
       # are opt-in for manual runs: they compile the whole workspace in a
       # disposable target and add several minutes to a macOS runner.
       - name: Run performance budgets
+        env:
+          WITH_CARGO: ${{ inputs.with_cargo || 'false' }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.with_cargo || 'false' }}" = "true" ]; then
+          if [ "$WITH_CARGO" = "true" ]; then
             scripts/benchmark.sh --check --with-cargo --out performance.tsv
           else
             scripts/benchmark.sh --check --out performance.tsv
