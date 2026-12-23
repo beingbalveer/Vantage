@@ -655,6 +655,7 @@ pub fn codesign_verify_args(app: &Path) -> Result<Vec<String>, String> {
 }
 
 /// `open` arguments that launch a fresh instance of the installed bundle.
+#[cfg(any(target_os = "macos", test))]
 pub fn open_relaunch_args(app: &Path) -> Result<Vec<String>, String> {
     let app = validate_tool_argument_path(app, "app bundle")?;
     Ok(vec!["-n".to_string(), app])
@@ -706,6 +707,7 @@ fn is_real_directory(path: &Path) -> bool {
 ///
 /// Refuses translocated bundles (opened straight from Downloads or a mounted
 /// image) because their path is read-only and replaced on every launch.
+#[cfg(any(target_os = "macos", test))]
 pub fn app_bundle_path_from_executable(executable: &Path) -> Result<PathBuf, String> {
     if executable.to_string_lossy().contains("AppTranslocation") {
         return Err(
