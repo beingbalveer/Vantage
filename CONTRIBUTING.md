@@ -134,13 +134,20 @@ Releases are universal (arm64 + x86_64) signed DMGs, published from a tag by
 
 Releases are automated with release-please from Conventional Commits merged to
 `main`; see `docs/RELEASING.md` for the full automated flow, configuration and
-release PR process. The manual tag process below remains available as a
-fallback.
+release PR process. `RELEASE_PLEASE_TOKEN` is required for CI checks to run on
+release PRs and for the release workflow to push the cask-sync commit to
+protected `main`. The release workflow signs `latest.json` with
+`UPDATE_SIGNING_PRIVATE_KEY`; missing that secret fails the release. The manual
+tag process below remains available as a fallback.
 
 ### Manual release fallback
 
-1. Bump `version` in the workspace `Cargo.toml`. Both crates inherit it, so
-   there is exactly one number to change.
+1. Bump the version in both `Cargo.toml` and `Cargo.lock`: change
+   `[workspace.package] version` in `Cargo.toml`, then refresh the lockfile
+   with `cargo update -p vantage --precise X.Y.Z` (and the same for
+   `vantage-core`), or run `cargo check` so Cargo records the new version in
+   `Cargo.lock`. Both crates inherit the workspace version, and CI builds with
+   `--locked`, so a stale lockfile fails the build.
 2. Update the README if the install story changed, and commit.
 3. Open and merge the `staging` → `main` promotion PR with `scripts/promote.sh`,
    and wait for CI to go green.
@@ -153,21 +160,27 @@ fallback.
 
    The workflow refuses to build when the tag and the workspace version
    disagree, cross-compiles both slices, packages the bundle, verifies
-   `codesign`/checksums and uploads the DMG, the zipped bundle, `SHA256SUMS`
-   and `vantage.rb`.
+   `codesign`/checksums and uploads the DMG, the zipped bundle, `SHA256SUMS`,
+   `vantage.rb` and `latest.json`. When release-please owns the release it is a
+   draft; the workflow uploads assets first and then publishes it with
+   `gh release edit --draft=false --latest` (or `--prerelease --latest=false`
+   for an ad-hoc preview).
 5. The workflow then commits `Casks/vantage.rb` back to `main`, so the in-repo
    cask always pins the published DMG.
 
 ### Signing and notarization
 
-The workflow signs with a Developer ID and notarizes when these repository
-secrets exist; without them it falls back to ad-hoc signing and prints a
-warning, which is fine for local builds but not for distribution. Published
-releases rely on signing and notarization: the generated Homebrew cask does not
-strip the quarantine attribute, so an ad-hoc build installed from it needs
-right-click → Open on first launch.
+The workflow requires a Developer ID signature and notarization. If any of the
+Apple secrets below is missing, the release fails before building unless the
+repository variable `ALLOW_ADHOC_RELEASE=true` is set. That escape hatch is
+for previews only: it publishes an ad-hoc signed prerelease with the DMG, zip,
+`SHA256SUMS` and `latest.json`, no `vantage.rb` cask asset, and no cask-sync
+commit (the in-repo `Casks/vantage.rb` stays on the last notarized release).
+Ad-hoc builds are blocked by Gatekeeper on first launch and need
+**right-click → Open**. Published builds rely on signing and notarization: the
+generated Homebrew cask does not strip the quarantine attribute.
 
-| Secret | Contents |
+| Secret / variable | Contents |
 |---|---|
 | `APPLE_SIGNING_IDENTITY` | `Developer ID Application: Name (TEAMID)` |
 | `APPLE_CERTIFICATE` | base64 of the exported `.p12` |
@@ -175,3 +188,5 @@ right-click → Open on first launch.
 | `APPLE_ID` | Apple ID email used for notarytool |
 | `APPLE_TEAM_ID` | Apple developer team id |
 | `APPLE_APP_PASSWORD` | app-specific password for notarytool |
+| `UPDATE_SIGNING_PRIVATE_KEY` | Ed25519 private key (PEM PKCS#8) used to sign `latest.json`; matches the public key embedded in the app |
+| `ALLOW_ADHOC_RELEASE` (variable) | Set to `true` to permit an ad-hoc preview prerelease when Apple secrets are missing |
