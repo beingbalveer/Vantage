@@ -638,6 +638,24 @@ impl VantageApp {
             }),
         );
 
+        let update = self.update_state.update_tooltip().map(|tooltip| {
+            div()
+                .id("workbench-update")
+                .debug_selector(|| "workbench-update".to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(7.0))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.sidebar))
+                .app_tooltip(crate::ui::text_tooltip(theme, tooltip))
+                .on_click(cx.listener(|this, _e, _w, cx| this.open_update_dialog(cx)))
+                .child(icon("download", IconSize::Sm, t.text_secondary))
+        });
+
         div()
             .debug_selector(|| "workbench-toolbar".to_string())
             .relative()
@@ -681,6 +699,7 @@ impl VantageApp {
             .child(nav)
             .child(div().flex_1().min_w(px(8.0)))
             .child(seg)
+            .when_some(update, |toolbar, update| toolbar.child(update))
             .child(terminal)
             .child(github)
             .child(more)

@@ -384,6 +384,23 @@ impl VantageApp {
         if let Some(live) = live_indicator(self, g) {
             actions = actions.child(live);
         }
+        if let Some(tooltip) = self.update_state.update_tooltip() {
+            actions = actions.child(
+                icon_action(
+                    "overview-update",
+                    "download",
+                    17.0,
+                    g.accent,
+                    32.0,
+                    30.0,
+                    g.hover,
+                    cx,
+                    |this, _e, _w, cx| this.open_update_dialog(cx),
+                )
+                .debug_selector(|| "overview-update".to_string())
+                .app_tooltip(crate::ui::text_tooltip(theme, tooltip)),
+            );
+        }
         actions = actions
             .child(
                 icon_action(

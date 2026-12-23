@@ -31,12 +31,14 @@ Status: complete for `integration/desktop-parity`.
 - [x] Settings - prompt/accessibility toggles, pane sizing, zoom, relative/absolute dates
 - [x] Change primary remote URL in repository settings
 - [x] Recover discarded changes - backup refs and trash browser with safe restore
-- [x] Auto-update check against GitHub Releases
+- [x] Auto-update check against GitHub Releases with signed in-app install on macOS
 - [x] Split diff view, line-local syntax highlighting and tab width
 
 ## Known limitations / skipped
 
-- No in-app update install; the update dialog links to the download page only.
+- In-app update install is macOS-only and requires a signed `latest.json`
+  release asset plus a non-translocated `.app`; other builds fall back to the
+  release page.
 - No drag-and-drop or checkbox multi-select for commit reorder; use context-menu
   "Squash commits up to here" and "Move commit up/down". Reordering refuses
   ranges containing merges.
