@@ -26,7 +26,7 @@ What it configures:
     preserving the current default GITHUB_TOKEN permission).
   * Rulesets `protect-main` and `protect-staging`: block deletion and
     force-pushes, require PRs, require checks `Check & Test (ubuntu-latest)`,
-    `Check & Test (macos-15)`, `Package app (macos-15)`, and `pr-title`.
+    `Check & Test (macos-15-intel)`, `Package app (macos-15)`, and `pr-title`.
     Repository admins can bypass.
   * Labels used by release-please and the PR workflow.
 EOF
@@ -207,7 +207,7 @@ ruleset_payload() {
             "context": "Check & Test (ubuntu-latest)"
           },
           {
-            "context": "Check & Test (macos-15)"
+            "context": "Check & Test (macos-15-intel)"
           },
           {
             "context": "Package app (macos-15)"

@@ -75,9 +75,6 @@ jobs:
 
   package-app:
     name: Package app (macos-15)
-    # Run after the test matrix so the macOS test job never waits behind the
-    # packaging job for a macOS runner.
-    needs: lint-and-test
     runs-on: macos-15
     timeout-minutes: 60
 
