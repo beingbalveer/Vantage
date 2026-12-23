@@ -9,6 +9,7 @@ use gpui::{div, prelude::*, px, Context, IntoElement, MouseButton, Styled, Windo
 
 use crate::app::VantageApp;
 use crate::theme::{TextArea, FONT_MONO};
+use crate::ui::DelayedTooltip;
 use crate::ui::Txt;
 use crate::ui::{icon_button, label_tooltip};
 
@@ -193,7 +194,7 @@ impl VantageApp {
                     .border_color(theme.border_strong)
                     .bg(theme.text_app)
                     .cursor_pointer()
-                    .tooltip(label_tooltip(theme, "Settings (⌘,)"))
+                    .app_tooltip(label_tooltip(theme, "Settings (⌘,)"))
                     .text_size(px(9.5))
                     .medium()
                     .fg(theme.panel)

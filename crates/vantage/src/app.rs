@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    deferred, div, point, prelude::*, px, rgba, App, BoxShadow, ClipboardItem, Context,
-    FocusHandle, IntoElement, KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, Window,
-    WindowAppearance,
+    deferred, div, ease_out_quint, point, prelude::*, px, rgba, Animation, AnimationExt, App,
+    BoxShadow, ClipboardItem, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    PathPromptOptions, ScrollHandle, Window, WindowAppearance,
 };
 
 use crate::backend::details::RepoDetails;
@@ -26,7 +26,7 @@ use crate::settings::{
     UiSettings,
 };
 use crate::theme::{
-    alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM, W_SEMIBOLD,
+    alpha, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM, W_SEMIBOLD,
 };
 use crate::ui::{apply_field_key, FieldKey, FieldState, Txt};
 use crate::update_check::{UpdateOutcome, UpdateState};
@@ -48,6 +48,14 @@ pub enum InspectorTab {
     Changes,
     Commits,
     Branches,
+}
+
+/// Which section the repository details drawer is focused on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RepoDrawerMode {
+    Changes,
+    Branches,
+    Worktrees,
 }
 
 /// The git network operation a repository is currently running.
@@ -344,7 +352,69 @@ fn format_failure_message(prefix: &str, error: &anyhow::Error) -> String {
     }
 }
 
+/// Turn raw Git/backend error text into a short, user-readable message.
+fn friendly_git_error(raw: &str) -> String {
+    let cleaned = raw.replace('\r', "");
+    let lower = cleaned.to_lowercase();
+    if lower.contains("repository not found")
+        || (lower.contains("repository") && lower.contains("not found"))
+    {
+        return "Repository not found. Check the remote URL or your access permissions."
+            .to_string();
+    }
+    if lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("permission denied")
+        || lower.contains("access denied")
+        || lower.contains("support for password authentication was removed")
+    {
+        return "Git needs credentials. Run `git fetch` in a terminal once to sign in.".to_string();
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("network is unreachable")
+        || lower.contains("failed to connect")
+        || lower.contains("connection timed out")
+    {
+        return "Could not reach the remote. Check your network connection.".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for line in cleaned.lines() {
+        let mut line = line.trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some((_, after)) = rest.split_once("]: ") {
+                line = after.trim();
+            }
+        }
+        for prefix in ["remote:", "fatal:", "error:"] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest.trim();
+            }
+        }
+        if line.is_empty() || parts.iter().any(|existing| existing == line) {
+            continue;
+        }
+        parts.push(line.to_string());
+    }
+    if parts.is_empty() {
+        "The fetch failed.".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// How long a plain success toast stays up.
+/// Subtle fade/slide used by popup menus and toasts.
+const OVERLAY_ANIM_MS: u64 = if cfg!(test) { 1 } else { 150 };
+
+fn anim_delta(delta: f32) -> f32 {
+    if cfg!(test) {
+        1.0
+    } else {
+        delta
+    }
+}
+
 const TOAST_INFO_DURATION: Duration = Duration::from_millis(2600);
 /// A short, single-line failure still clears itself, just not as quickly.
 const TOAST_ERROR_DURATION: Duration = Duration::from_millis(6000);
@@ -659,11 +729,11 @@ const OVERLAY_BOX_RADIUS: f32 = 10.0;
 /// Hoverable menu/list row radius.
 const OVERLAY_ROW_RADIUS: f32 = 8.0;
 /// Context-menu row height.
-const OVERLAY_ROW_HEIGHT: f32 = 30.0;
+const OVERLAY_ROW_HEIGHT: f32 = 34.0;
 /// Padding of a dialog's header, body and footer bands.
 const OVERLAY_CARD_PADDING: f32 = 18.0;
 /// Context-menu panel width.
-const CONTEXT_MENU_WIDTH: f32 = 220.0;
+const CONTEXT_MENU_WIDTH: f32 = 240.0;
 
 /// macOS-style elevation shared by the floating surfaces.
 fn overlay_shadow(theme: &Theme) -> BoxShadow {
@@ -1312,10 +1382,16 @@ pub struct VantageApp {
     pub settings_section: SettingsSection,
     pub settings_reset_confirm: bool,
     pub diagnostics: Option<Diagnostics>,
-    /// Result of the most recent GitHub Releases update check.
+    /// Result of the most recent GitHub Releases update check and install.
     pub update_state: UpdateState,
     /// The update dialog is open over the app (and over Settings if it is up).
     pub update_dialog_open: bool,
+    /// Set just before launching the freshly installed app bundle; cleared if
+    /// the relaunch command fails.
+    pub update_relaunching: bool,
+    /// Test seam: replaces the background download/install spawn.
+    #[cfg(test)]
+    pub(crate) update_install_hook: Option<fn(&mut VantageApp, &mut Context<VantageApp>)>,
     did_initial_update_check: bool,
     /// When the last automatic fetch (launch, focus or interval) was started.
     pub last_auto_fetch: Option<Instant>,
@@ -1328,6 +1404,13 @@ pub struct VantageApp {
     /// When each repository last reached its remote (fetch, pull or push).
     /// The overview uses it for the per-card "Fetched 2 minutes ago" label.
     pub last_fetch_by_repo: std::collections::HashMap<String, Instant>,
+    /// Most recent fetch failure per repository, shown as a small card icon
+    /// instead of a global error toast.
+    pub fetch_errors: std::collections::HashMap<String, String>,
+    /// Repository card currently under the pointer while a tile is being
+    /// dragged. Resolved on drop so reordering does not depend on a fresh
+    /// hover hit-test at mouse-up.
+    pub drag_over_repo: Option<String>,
     pub did_initial_fetch: bool,
     pub repos: Vec<Repository>,
     pub groups: Vec<String>,
@@ -1341,6 +1424,13 @@ pub struct VantageApp {
     /// transient view state (not persisted): clicking a tile opens it and the
     /// close button, the scrim or Escape dismisses it.
     pub repo_drawer_open: bool,
+    /// Repository id kept painted while the close animation runs after
+    /// `repo_drawer_open` drops.
+    pub(crate) repo_drawer_closing: Option<String>,
+    /// Which single section the drawer is showing: changes or branches.
+    pub(crate) repo_drawer_mode: RepoDrawerMode,
+    /// Guards the delayed close-animation timer against stale completions.
+    repo_drawer_close_seq: u64,
     pub is_add_modal_open: bool,
     pub is_refreshing: bool,
     pub toast: Option<Toast>,
@@ -1681,11 +1771,16 @@ impl VantageApp {
             diagnostics: None,
             update_state: UpdateState::Idle,
             update_dialog_open: false,
+            update_relaunching: false,
+            #[cfg(test)]
+            update_install_hook: None,
             did_initial_update_check: false,
             last_auto_fetch: None,
             fetch_all_in_flight: false,
             last_fetch_at: None,
             last_fetch_by_repo: std::collections::HashMap::new(),
+            fetch_errors: std::collections::HashMap::new(),
+            drag_over_repo: None,
             did_initial_fetch: false,
             // Repositories come exclusively from the engine scan; a fresh
             // install starts empty so the viewport can render its empty state.
@@ -1696,6 +1791,9 @@ impl VantageApp {
             summary_filter: None,
             selected_repo_id: None,
             repo_drawer_open: false,
+            repo_drawer_closing: None,
+            repo_drawer_mode: RepoDrawerMode::Changes,
+            repo_drawer_close_seq: 0,
             is_add_modal_open: false,
             is_refreshing: false,
             toast: None,
@@ -2285,6 +2383,8 @@ impl VantageApp {
         }
 
         match self.settings.sort {
+            // Keep the scan order (persisted manual drag order).
+            SortOrder::Manual => {}
             // Most recently opened first; repositories never opened fall back
             // to their newest commit activity.
             SortOrder::Recent => list.sort_by(|a, b| {
@@ -2769,6 +2869,9 @@ impl VantageApp {
             // The details drawer belongs to the overview; switching sections
             // must not leave it floating over a different view.
             self.repo_drawer_open = false;
+            self.repo_drawer_mode = RepoDrawerMode::Changes;
+            self.repo_drawer_closing = None;
+            self.repo_drawer_close_seq = self.repo_drawer_close_seq.wrapping_add(1);
         }
         cx.notify();
     }
@@ -2869,19 +2972,63 @@ impl VantageApp {
 
     /// Open the repository details drawer over the overview for `id`.
     pub fn open_repo_drawer(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_repo_drawer_mode(id, RepoDrawerMode::Changes, cx);
+    }
+
+    /// Open the details drawer focused on the repository's branch list.
+    pub fn open_repo_branches(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_repo_drawer_mode(id, RepoDrawerMode::Branches, cx);
+    }
+
+    /// Open the details drawer focused on the repository's worktrees.
+    pub fn open_repo_worktrees(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_repo_drawer_mode(id, RepoDrawerMode::Worktrees, cx);
+    }
+
+    fn open_repo_drawer_mode(&mut self, id: String, mode: RepoDrawerMode, cx: &mut Context<Self>) {
         self.select_repo(id, cx);
         self.repo_drawer_open = true;
+        self.repo_drawer_mode = mode;
+        self.repo_drawer_closing = None;
+        self.repo_drawer_close_seq = self.repo_drawer_close_seq.wrapping_add(1);
         cx.notify();
     }
 
-    /// Dismiss the details drawer and clear the tile selection ring.
+    /// Dismiss the details drawer and clear the tile selection ring. The
+    /// overlay stays mounted for the close animation and unmounts afterwards.
     pub fn close_repo_drawer(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.repo_drawer_open;
         self.repo_drawer_open = false;
+        let closing_id = if was_open {
+            self.selected_repo_id.clone()
+        } else {
+            None
+        };
         self.composers.leave();
         self.selected_repo_id = None;
         self.group_menu_open = false;
         self.expanded_file = None;
         self.line_selection = None;
+        if let Some(id) = closing_id {
+            self.repo_drawer_closing = Some(id);
+            self.repo_drawer_close_seq = self.repo_drawer_close_seq.wrapping_add(1);
+            let seq = self.repo_drawer_close_seq;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(
+                        crate::views::dashboard::DRAWER_ANIM_MS,
+                    ))
+                    .await;
+                this.update(cx, |app, cx| {
+                    if app.repo_drawer_close_seq == seq {
+                        app.repo_drawer_closing = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -3271,6 +3418,49 @@ impl VantageApp {
         cx.notify();
     }
 
+    /// Move one repository in the manual overview order and persist the new
+    /// sequence. Dragging a card switches the sort back to Manual so the
+    /// chosen arrangement stays put.
+    pub fn reorder_repo(&mut self, dragged_id: &str, target_id: &str, cx: &mut Context<Self>) {
+        if dragged_id == target_id {
+            return;
+        }
+        let Some(from) = self.repos.iter().position(|repo| repo.id == dragged_id) else {
+            return;
+        };
+        let Some(to) = self.repos.iter().position(|repo| repo.id == target_id) else {
+            return;
+        };
+        let repo = self.repos.remove(from);
+        self.repos.insert(to, repo);
+        let ordered_ids: Vec<String> = self.repos.iter().map(|repo| repo.id.clone()).collect();
+        if self.settings.sort != SortOrder::Manual {
+            self.settings.sort = SortOrder::Manual;
+            self.save_settings(cx);
+        }
+        if let Some(backend) = self.backend.clone() {
+            let ids = ordered_ids.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { backend.reorder_repos(&ids) })
+                    .await;
+                this.update(cx, |app, cx| {
+                    if let Err(error) = result {
+                        app.show_error_toast(
+                            format!("Could not save repository order: {error}"),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     pub fn set_sort(&mut self, sort: SortOrder, cx: &mut Context<Self>) {
         self.settings.sort = sort;
         self.save_settings(cx);
@@ -3307,7 +3497,10 @@ impl VantageApp {
 
     /// Manual "Check for Updates" from the app menu or Settings -> About.
     pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Checking) {
+        if matches!(self.update_state, UpdateState::Checking)
+            || self.update_state.is_installing()
+            || matches!(self.update_state, UpdateState::ReadyToRestart { .. })
+        {
             return;
         }
         self.start_update_check(true, cx);
@@ -3385,13 +3578,191 @@ impl VantageApp {
             return;
         }
         self.did_initial_update_check = true;
+        crate::updater::cleanup_stale_update_artifacts();
         if self.settings.check_for_updates_on_launch {
             self.start_update_check(false, cx);
         }
     }
 
+    /// Start the in-app download, verification and install for the release in
+    /// `update_state`. Unavailable in the release-page-only fallback.
+    pub fn start_update_install(&mut self, cx: &mut Context<Self>) {
+        let release = match &self.update_state {
+            UpdateState::Available(release) | UpdateState::InstallFailed { release, .. } => {
+                release.clone()
+            }
+            _ => return,
+        };
+        let Some(manifest) = release.update.clone() else {
+            self.open_update_download(cx);
+            return;
+        };
+        self.update_state = UpdateState::Downloading(release.clone());
+        self.update_dialog_open = true;
+        if self.toast.is_some() {
+            self.dismiss_toast(cx);
+        }
+        cx.notify();
+
+        #[cfg(test)]
+        if let Some(hook) = self.update_install_hook {
+            hook(self, cx);
+            return;
+        }
+
+        self.spawn_update_install(release, manifest, cx);
+    }
+
+    fn spawn_update_install(
+        &mut self,
+        release: crate::update_check::ReleaseInfo,
+        manifest: crate::updater::UpdateManifest,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let manifest_for_download = manifest.clone();
+            let download = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::updater::preflight_install()?;
+                    crate::updater::download_update(&manifest_for_download)
+                })
+                .await;
+            let downloaded = match download {
+                Ok(downloaded) => downloaded,
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        app.apply_update_install_failed(&release, error, cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            if this
+                .update(cx, |app, cx| {
+                    app.apply_update_install_state(UpdateState::Verifying(release.clone()), cx)
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let manifest_for_verify = manifest.clone();
+            let verify = cx
+                .background_executor()
+                .spawn(async move {
+                    let current_app = crate::updater::current_app_bundle()?;
+                    crate::updater::install_archive(
+                        &manifest_for_verify,
+                        downloaded.archive_path(),
+                        &current_app,
+                        &crate::updater::SystemCommandRunner,
+                    )
+                })
+                .await;
+            let prepared = match verify {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        app.apply_update_install_failed(&release, error, cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            if this
+                .update(cx, |app, cx| {
+                    app.apply_update_install_state(UpdateState::Installing(release.clone()), cx)
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let install = cx
+                .background_executor()
+                .spawn(async move { crate::updater::install_prepared(prepared) })
+                .await;
+            match install {
+                Ok(installed) => {
+                    this.update(cx, |app, cx| {
+                        app.apply_update_installed(release, installed.app_path, cx)
+                    })
+                    .ok();
+                }
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        app.apply_update_install_failed(&release, error, cx)
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_update_install_state(
+        &mut self,
+        state: UpdateState,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_state = state;
+        self.update_dialog_open = true;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_update_install_failed(
+        &mut self,
+        release: &crate::update_check::ReleaseInfo,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_state = UpdateState::InstallFailed {
+            release: release.clone(),
+            error: error.clone(),
+        };
+        self.update_dialog_open = true;
+        self.show_error_toast(format!("Could not install the update: {error}"), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_update_installed(
+        &mut self,
+        release: crate::update_check::ReleaseInfo,
+        app_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_state = UpdateState::ReadyToRestart { release, app_path };
+        self.update_dialog_open = true;
+        if self.toast.is_some() {
+            self.dismiss_toast(cx);
+        }
+        cx.notify();
+    }
+
+    /// Flush persisted state and launch the freshly installed bundle, then quit
+    /// the running instance.
+    pub fn restart_to_apply_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::ReadyToRestart { app_path, .. } = &self.update_state else {
+            return;
+        };
+        let app_path = app_path.clone();
+        self.update_relaunching = true;
+        self.flush_state();
+        match crate::updater::relaunch_app(&app_path) {
+            Ok(()) => cx.quit(),
+            Err(error) => {
+                self.update_relaunching = false;
+                self.show_error_toast(format!("Could not relaunch Vantage: {error}"), cx);
+                cx.notify();
+            }
+        }
+    }
+
     pub fn open_update_dialog(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Available(_)) {
+        if self.update_state.release().is_some() {
             self.update_dialog_open = true;
             cx.notify();
         }
@@ -3403,7 +3774,7 @@ impl VantageApp {
     }
 
     pub fn open_update_download(&mut self, cx: &mut Context<Self>) {
-        let UpdateState::Available(release) = &self.update_state else {
+        let Some(release) = self.update_state.release().cloned() else {
             return;
         };
         let url = release.html_url.clone();
@@ -3965,29 +4336,20 @@ impl VantageApp {
                 if failures.len() < attempted {
                     app.last_fetch_at = Some(now);
                 }
-                // Only repositories the batch actually reached are fresh.
+                let failed_ids: std::collections::HashSet<String> =
+                    failures.iter().map(|(id, _)| id.clone()).collect();
+                // Only repositories the batch actually reached are fresh, and
+                // a successful fetch clears an earlier failure marker.
                 for id in &stamp_ids {
-                    if failures.iter().all(|(failed_id, _)| failed_id != id) {
+                    if !failed_ids.contains(id) {
                         app.last_fetch_by_repo.insert(id.clone(), now);
+                        app.fetch_errors.remove(id);
                     }
                 }
-                if !failures.is_empty() {
-                    let failures: Vec<String> = failures
-                        .into_iter()
-                        .map(|(id, error)| {
-                            let name = app
-                                .repos
-                                .iter()
-                                .find(|repo| repo.id == id)
-                                .map(|repo| repo.name.clone())
-                                .unwrap_or(id);
-                            format!("{name}: {error}")
-                        })
-                        .collect();
-                    app.show_error_toast(
-                        format!("Background fetch failed — {}", failures.join("; ")),
-                        cx,
-                    );
+                // Background failures stay quiet on the card: a small icon
+                // carries the message until the user clicks it.
+                for (id, error) in failures {
+                    app.fetch_errors.insert(id, friendly_git_error(&error));
                 }
                 app.start_scan_silent(cx);
             })
@@ -5152,6 +5514,10 @@ impl VantageApp {
                 } else {
                     self.close_file_menu(cx);
                 }
+            }
+            ContextAction::SwitchToBranch { repo_id, branch } => {
+                self.close_file_menu(cx);
+                self.switch_branch(repo_id, branch, cx);
             }
             ContextAction::MergeBranch { repo_id, branch } => {
                 self.ask_merge_branch(repo_id, branch, cx);
@@ -8167,6 +8533,33 @@ impl VantageApp {
             name: name.to_string(),
             is_current,
             is_default,
+            x,
+            y,
+        });
+        cx.notify();
+    }
+
+    /// Open the branch picker for a card, listing every other local branch.
+    pub fn open_card_branch_menu(&mut self, repo_id: &str, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let current = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == repo_id)
+            .map(|repo| repo.current_branch.clone())
+            .unwrap_or_default();
+        let branches = match backend.branch_list(repo_id, &current) {
+            Ok(list) => list,
+            Err(error) => {
+                self.show_error_toast(format!("Could not read branches: {error}"), cx);
+                return;
+            }
+        };
+        self.context_menu = Some(ContextMenu::Branches {
+            repo_id: repo_id.to_string(),
+            branches,
             x,
             y,
         });
@@ -11635,6 +12028,7 @@ impl VantageApp {
                             if op_kind == RepoOp::Fetch {
                                 app.last_fetch_at = Some(now);
                             }
+                            app.fetch_errors.remove(&id);
                         }
                         if matches!(
                             op_kind,
@@ -11698,7 +12092,16 @@ impl VantageApp {
                             false
                         };
                         if !prompted {
-                            app.show_error_toast(format_failure_message(&fail_message, &error), cx);
+                            if op_kind == RepoOp::Fetch {
+                                app.fetch_errors
+                                    .insert(id.clone(), friendly_git_error(&error.to_string()));
+                                cx.notify();
+                            } else {
+                                app.show_error_toast(
+                                    format_failure_message(&fail_message, &error),
+                                    cx,
+                                );
+                            }
                         }
                     }
                 }
@@ -12317,16 +12720,17 @@ impl VantageApp {
             .map(|name| name.to_string_lossy().into_owned())
     }
 
-    /// Modal shown when GitHub Releases has a newer Vantage. It names the
-    /// version, shows the release notes and links to the download page; it
-    /// never downloads or installs anything itself.
+    /// Modal shown for an available update, live install progress, a ready
+    /// restart or a failed install. When the release carries a verified
+    /// manifest it offers in-place installation; otherwise it falls back to
+    /// the release page.
     fn render_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
         let t = theme.repoglance;
-        let UpdateState::Available(release) = &self.update_state else {
+        let state = self.update_state.clone();
+        let Some(release) = state.release().cloned() else {
             return div();
         };
-        let release = release.clone();
         if !self.modal_focus.contains_focused(window, cx) {
             window.focus(&self.modal_focus, cx);
         }
@@ -12336,10 +12740,214 @@ impl VantageApp {
         } else {
             release.notes.clone()
         };
-        let title = match &release.name {
-            Some(name) => format!("Update available — {name}"),
-            None => format!("Update available — v{}", release.version),
+        let title = match &state {
+            UpdateState::ReadyToRestart { .. } => {
+                format!("Update installed — v{}", release.version)
+            }
+            UpdateState::InstallFailed { .. } => {
+                format!("Update failed — v{}", release.version)
+            }
+            UpdateState::Downloading(_)
+            | UpdateState::Verifying(_)
+            | UpdateState::Installing(_) => {
+                format!("Updating Vantage — v{}", release.version)
+            }
+            _ => match &release.name {
+                Some(name) => format!("Update available — {name}"),
+                None => format!("Update available — v{}", release.version),
+            },
         };
+
+        let progress = |message: String| {
+            div()
+                .debug_selector(|| "update-progress".to_string())
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(crate::ui::spinner(
+                    "update-install",
+                    "refresh-cw",
+                    crate::ui::IconSize::Sm,
+                    t.accent,
+                ))
+                .child(overlay_body(&theme, message))
+        };
+
+        let mut content = overlay_content();
+        let mut footer = overlay_footer(&theme);
+        match &state {
+            UpdateState::Available(release) => {
+                let has_manifest = release.update.is_some();
+                let body = if has_manifest {
+                    format!(
+                        "Vantage v{} is available. You're currently on v{current}. \
+                         Update now to download and install it in place; you can restart \
+                         when it's ready.",
+                        release.version
+                    )
+                } else {
+                    format!(
+                        "Vantage v{} is available. You're currently on v{current}.",
+                        release.version
+                    )
+                };
+                content = content
+                    .child(overlay_body(&theme, body))
+                    .child(
+                        div()
+                            .id("update-notes")
+                            .max_h(px(240.0))
+                            .overflow_y_scroll()
+                            .p(px(12.0))
+                            .rounded(px(OVERLAY_BOX_RADIUS))
+                            .bg(t.field)
+                            .border_1()
+                            .border_color(t.line)
+                            .font_family(REPOGLANCE_FONT_SANS)
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(t.text2)
+                            .whitespace_normal()
+                            .child(notes.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family(REPOGLANCE_FONT_MONO)
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(t.muted)
+                            .truncate()
+                            .child(release.html_url.clone()),
+                    );
+                footer = footer.child(
+                    crate::ui::secondary_button(&theme, "Later", None)
+                        .debug_selector(|| "update-later".to_string())
+                        .id("update-later")
+                        .on_click(cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx))),
+                );
+                if has_manifest {
+                    footer = footer
+                        .child(
+                            crate::ui::secondary_button(&theme, "Open release page", None)
+                                .debug_selector(|| "update-download".to_string())
+                                .id("update-download")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.open_update_download(cx)),
+                                ),
+                        )
+                        .child(
+                            crate::ui::primary_button(&theme, "Update Now", Some("download"))
+                                .debug_selector(|| "update-install".to_string())
+                                .id("update-install")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.start_update_install(cx)),
+                                ),
+                        );
+                } else {
+                    footer = footer.child(
+                        crate::ui::primary_button(
+                            &theme,
+                            "Open download page",
+                            Some("external-link"),
+                        )
+                        .debug_selector(|| "update-download".to_string())
+                        .id("update-download")
+                        .on_click(cx.listener(|this, _e, _w, cx| this.open_update_download(cx))),
+                    );
+                }
+            }
+            UpdateState::Downloading(release) => {
+                content = content.child(progress(format!(
+                    "Downloading Vantage v{}…",
+                    release.version
+                )));
+            }
+            UpdateState::Verifying(release) => {
+                content = content.child(progress(format!(
+                    "Verifying the download and preparing Vantage v{}…",
+                    release.version
+                )));
+            }
+            UpdateState::Installing(release) => {
+                content = content.child(progress(format!(
+                    "Installing Vantage v{}…",
+                    release.version
+                )));
+            }
+            UpdateState::ReadyToRestart { release, .. } => {
+                content = content.child(overlay_body(
+                    &theme,
+                    format!(
+                        "Vantage v{} is installed. Restart to finish updating — the app \
+                         will quit and reopen automatically.",
+                        release.version
+                    ),
+                ));
+                footer = footer
+                    .child(
+                        crate::ui::secondary_button(&theme, "Later", None)
+                            .debug_selector(|| "update-later".to_string())
+                            .id("update-later")
+                            .on_click(cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx))),
+                    )
+                    .child(
+                        crate::ui::primary_button(&theme, "Restart to Update", Some("rotate-ccw"))
+                            .debug_selector(|| "update-restart".to_string())
+                            .id("update-restart")
+                            .on_click(
+                                cx.listener(|this, _e, _w, cx| this.restart_to_apply_update(cx)),
+                            ),
+                    );
+            }
+            UpdateState::InstallFailed { release, error } => {
+                content = content
+                    .child(overlay_body(
+                        &theme,
+                        format!("Could not install Vantage v{}.", release.version),
+                    ))
+                    .child(
+                        overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
+                            .debug_selector(|| "update-error".to_string())
+                            .child(error.clone()),
+                    );
+                footer = footer
+                    .child(
+                        crate::ui::secondary_button(&theme, "Later", None)
+                            .debug_selector(|| "update-later".to_string())
+                            .id("update-later")
+                            .on_click(cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx))),
+                    )
+                    .child(
+                        crate::ui::secondary_button(&theme, "Open release page", None)
+                            .debug_selector(|| "update-download".to_string())
+                            .id("update-download")
+                            .on_click(
+                                cx.listener(|this, _e, _w, cx| this.open_update_download(cx)),
+                            ),
+                    )
+                    .child(
+                        crate::ui::primary_button(&theme, "Retry", Some("refresh-cw"))
+                            .debug_selector(|| "update-retry".to_string())
+                            .id("update-retry")
+                            .on_click(
+                                cx.listener(|this, _e, _w, cx| this.start_update_install(cx)),
+                            ),
+                    );
+            }
+            _ => {}
+        }
+
+        if matches!(
+            state,
+            UpdateState::Downloading(_) | UpdateState::Verifying(_) | UpdateState::Installing(_)
+        ) {
+            footer = footer.child(
+                crate::ui::secondary_button(&theme, "Hide", None)
+                    .debug_selector(|| "update-later".to_string())
+                    .id("update-later")
+                    .on_click(cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx))),
+            );
+        }
 
         overlay_backdrop(&theme)
             .on_mouse_down(
@@ -12357,67 +12965,8 @@ impl VantageApp {
                         cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
                     )
                     .child(overlay_header(&theme, title))
-                    .child(
-                        overlay_content()
-                            .child(overlay_body(
-                                &theme,
-                                format!(
-                                    "Vantage v{} is available. You're currently on v{current}.",
-                                    release.version
-                                ),
-                            ))
-                            .child(
-                                div()
-                                    .id("update-notes")
-                                    .max_h(px(240.0))
-                                    .overflow_y_scroll()
-                                    .p(px(12.0))
-                                    .rounded(px(OVERLAY_BOX_RADIUS))
-                                    .bg(t.field)
-                                    .border_1()
-                                    .border_color(t.line)
-                                    .font_family(REPOGLANCE_FONT_SANS)
-                                    .text_size(px(12.5))
-                                    .line_height(px(18.0))
-                                    .text_color(t.text2)
-                                    .whitespace_normal()
-                                    .child(notes),
-                            )
-                            .child(
-                                div()
-                                    .font_family(REPOGLANCE_FONT_MONO)
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.0))
-                                    .text_color(t.muted)
-                                    .truncate()
-                                    .child(release.html_url.clone()),
-                            ),
-                    )
-                    .child(
-                        overlay_footer(&theme)
-                            .child(
-                                crate::ui::secondary_button(&theme, "Later", None)
-                                    .debug_selector(|| "update-later".to_string())
-                                    .id("update-later")
-                                    .on_click(
-                                        cx.listener(|this, _e, _w, cx| {
-                                            this.close_update_dialog(cx)
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                crate::ui::primary_button(
-                                    &theme,
-                                    "Open download page",
-                                    Some("external-link"),
-                                )
-                                .debug_selector(|| "update-download".to_string())
-                                .id("update-download")
-                                .on_click(
-                                    cx.listener(|this, _e, _w, cx| this.open_update_download(cx)),
-                                ),
-                            ),
-                    ),
+                    .child(content)
+                    .child(footer),
             )
     }
 
@@ -12518,7 +13067,15 @@ impl VantageApp {
             );
         }
 
-        Some(card.into_any_element())
+        Some(
+            card.with_animation(
+                "toast-anim",
+                Animation::new(Duration::from_millis(OVERLAY_ANIM_MS))
+                    .with_easing(ease_out_quint()),
+                |card, delta| card.opacity(anim_delta(delta)),
+            )
+            .into_any_element(),
+        )
     }
 
     /// The full text of a long toast, in a scrollable dialog. The toast itself
@@ -13589,6 +14146,7 @@ impl Render for VantageApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
+                    this.drag_over_repo = None;
                     if std::mem::take(&mut this.text_click_claimed) {
                         return;
                     }
@@ -13632,103 +14190,188 @@ impl Render for VantageApp {
         if let Some(menu) = self.context_menu.clone() {
             let t = theme.repoglance;
             let bounds = window.bounds();
-            let (anchor_x, anchor_y, title) = match &menu {
-                ContextMenu::File { path, x, y, .. } => {
-                    let name = path
-                        .rsplit_once('/')
-                        .map_or(path.as_str(), |(_, name)| name)
-                        .to_string();
-                    (*x, *y, name)
-                }
-                ContextMenu::Repo { name, x, y, .. } => (*x, *y, name.clone()),
-                ContextMenu::Branch { name, x, y, .. } => (*x, *y, name.clone()),
-                ContextMenu::Commit {
-                    short,
-                    subject,
-                    x,
-                    y,
-                    ..
-                } => (*x, *y, format!("{short}  {subject}")),
-                ContextMenu::Tag { name, x, y, .. } => (*x, *y, name.clone()),
-            };
-            let items = menu.rows();
-            let width = CONTEXT_MENU_WIDTH;
-            let height = 56.0 + OVERLAY_ROW_HEIGHT * items.len() as f32;
-            let x = anchor_x
-                .min(f32::from(bounds.size.width) - width - 8.0)
-                .max(8.0);
-            let y = anchor_y
-                .min(f32::from(bounds.size.height) - height - 8.0)
-                .max(8.0);
-
-            let mut panel = div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(width))
-                .flex()
-                .flex_col()
-                .p(px(6.0))
-                .bg(t.win)
-                .text_color(t.text)
-                .font_family(REPOGLANCE_FONT_SANS)
-                .text_size(px(13.0))
-                .border_1()
-                .border_color(t.line)
-                .rounded(px(OVERLAY_PANEL_RADIUS))
-                .shadow(vec![overlay_shadow(&theme)])
-                .child(
-                    div()
-                        .px(px(10.0))
-                        .pt(px(4.0))
-                        .pb(px(6.0))
-                        .text_size(px(11.5))
-                        .font_weight(W_SEMIBOLD)
-                        .text_color(t.muted)
-                        .truncate()
-                        .child(title),
-                )
-                .child(div().h(px(1.0)).mx(px(2.0)).my(px(4.0)).bg(t.line));
-
-            for (label, action, destructive) in items {
-                let row = div()
-                    .id(gpui::SharedString::from(format!("ctx-{label}")))
+            if let ContextMenu::Branches {
+                repo_id,
+                branches,
+                x: anchor_x,
+                y: anchor_y,
+            } = &menu
+            {
+                let width = 300.0;
+                let max_height = (f32::from(bounds.size.height) - 16.0).min(420.0);
+                let height = (90.0 + 34.0 * branches.len() as f32).min(max_height);
+                let x = (*anchor_x)
+                    .min(f32::from(bounds.size.width) - width - 8.0)
+                    .max(8.0);
+                let y = (*anchor_y)
+                    .min(f32::from(bounds.size.height) - height - 8.0)
+                    .max(8.0);
+                let panel = div()
+                    .id("card-branch-menu-scroll")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .max_h(px(max_height))
                     .flex()
-                    .items_center()
-                    .w_full()
-                    .min_h(px(OVERLAY_ROW_HEIGHT))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(OVERLAY_ROW_RADIUS))
-                    .cursor_pointer()
+                    .flex_col()
+                    .p(px(8.0))
+                    .overflow_y_scroll()
+                    .bg(t.tile)
+                    .text_color(t.text)
+                    .font_family(REPOGLANCE_FONT_SANS)
                     .text_size(px(13.0))
-                    .text_color(if destructive { t.diverged.fg } else { t.text })
-                    .child(label)
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.run_context_action(&action, cx);
-                    }));
-                let row = if destructive {
-                    row.hover(move |s| s.bg(t.diverged.bg))
-                } else {
-                    row.hover(move |s| s.bg(t.hover))
+                    .border_1()
+                    .border_color(t.line)
+                    .rounded(px(OVERLAY_PANEL_RADIUS))
+                    .shadow(vec![overlay_shadow(&theme)])
+                    .child(crate::views::repo_drawer::render_branch_list(
+                        t,
+                        branches,
+                        repo_id,
+                        "card-branch-menu",
+                        true,
+                        cx,
+                    ));
+                let animated = panel.with_animation(
+                    "card-branch-menu-anim",
+                    Animation::new(Duration::from_millis(OVERLAY_ANIM_MS))
+                        .with_easing(ease_out_quint()),
+                    move |panel, delta| {
+                        let delta = anim_delta(delta);
+                        panel.opacity(delta).top(px(y + (1.0 - delta) * 4.0))
+                    },
+                );
+                root = root
+                    .child(
+                        div()
+                            .id("context-menu-dismiss")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .size_full()
+                            .bg(rgba(0x00000000))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.close_file_menu(cx);
+                            })),
+                    )
+                    .child(deferred(animated));
+            } else {
+                let (anchor_x, anchor_y, title) = match &menu {
+                    ContextMenu::File { path, x, y, .. } => {
+                        let name = path
+                            .rsplit_once('/')
+                            .map_or(path.as_str(), |(_, name)| name)
+                            .to_string();
+                        (*x, *y, name)
+                    }
+                    ContextMenu::Repo { name, x, y, .. } => (*x, *y, name.clone()),
+                    ContextMenu::Branch { name, x, y, .. } => (*x, *y, name.clone()),
+                    ContextMenu::Branches { x, y, .. } => (*x, *y, "Switch branch".to_string()),
+                    ContextMenu::Commit {
+                        short,
+                        subject,
+                        x,
+                        y,
+                        ..
+                    } => (*x, *y, format!("{short}  {subject}")),
+                    ContextMenu::Tag { name, x, y, .. } => (*x, *y, name.clone()),
                 };
-                panel = panel.child(row);
-            }
+                let items = menu.rows();
+                let width = CONTEXT_MENU_WIDTH;
+                let height = 62.0 + OVERLAY_ROW_HEIGHT * items.len() as f32;
+                let x = anchor_x
+                    .min(f32::from(bounds.size.width) - width - 8.0)
+                    .max(8.0);
+                let y = anchor_y
+                    .min(f32::from(bounds.size.height) - height - 8.0)
+                    .max(8.0);
 
-            root = root
-                .child(
-                    div()
-                        .id("context-menu-dismiss")
-                        .absolute()
-                        .top(px(0.0))
-                        .left(px(0.0))
-                        .size_full()
-                        .bg(rgba(0x00000000))
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.close_file_menu(cx);
-                        })),
-                )
-                .child(deferred(panel));
+                let mut panel = div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .flex()
+                    .flex_col()
+                    .p(px(8.0))
+                    .bg(t.tile)
+                    .text_color(t.text)
+                    .font_family(REPOGLANCE_FONT_SANS)
+                    .text_size(px(13.0))
+                    .border_1()
+                    .border_color(t.line)
+                    .rounded(px(12.0))
+                    .shadow(vec![overlay_shadow(&theme)])
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(4.0))
+                            .pb(px(6.0))
+                            .text_size(px(12.5))
+                            .font_weight(W_BOLD)
+                            .text_color(t.text)
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(div().h(px(1.0)).mx(px(2.0)).my(px(4.0)).bg(t.line));
+
+                for (label, action, destructive) in items {
+                    let label: gpui::SharedString = match &action {
+                        ContextAction::SwitchToBranch { branch, .. } => {
+                            gpui::SharedString::from(branch.clone())
+                        }
+                        _ => gpui::SharedString::from(label),
+                    };
+                    let row = div()
+                        .id(gpui::SharedString::from(format!("ctx-{label}")))
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .min_h(px(OVERLAY_ROW_HEIGHT))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .text_size(px(13.0))
+                        .font_weight(W_MEDIUM)
+                        .text_color(if destructive { t.diverged.fg } else { t.text })
+                        .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.run_context_action(&action, cx);
+                        }));
+                    let row = if destructive {
+                        row.hover(move |s| s.bg(t.diverged.bg))
+                    } else {
+                        row.hover(move |s| s.bg(t.hover))
+                    };
+                    panel = panel.child(row);
+                }
+
+                let animated = panel.with_animation(
+                    "context-menu-anim",
+                    Animation::new(Duration::from_millis(OVERLAY_ANIM_MS))
+                        .with_easing(ease_out_quint()),
+                    move |panel, delta| {
+                        let delta = anim_delta(delta);
+                        panel.opacity(delta).top(px(y + (1.0 - delta) * 4.0))
+                    },
+                );
+                root = root
+                    .child(
+                        div()
+                            .id("context-menu-dismiss")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .size_full()
+                            .bg(rgba(0x00000000))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.close_file_menu(cx);
+                            })),
+                    )
+                    .child(deferred(animated));
+            }
         }
         if self.stash_modal.is_some() {
             let modal = self.render_stash_modal(window, cx);
@@ -14797,6 +15440,13 @@ pub enum ContextMenu {
         x: f32,
         y: f32,
     },
+    /// Picker listing the local branches a card can switch to.
+    Branches {
+        repo_id: String,
+        branches: Vec<crate::model::BranchInfo>,
+        x: f32,
+        y: f32,
+    },
     /// Actions for one commit.
     Commit {
         repo_id: String,
@@ -14942,6 +15592,16 @@ impl ContextMenu {
                 }
                 actions
             }
+            Self::Branches {
+                repo_id, branches, ..
+            } => branches
+                .iter()
+                .filter(|branch| !branch.is_current)
+                .map(|branch| ContextAction::SwitchToBranch {
+                    repo_id: repo_id.clone(),
+                    branch: branch.name.clone(),
+                })
+                .collect(),
             Self::Branch {
                 repo_id,
                 name,
@@ -15164,6 +15824,10 @@ pub enum ContextAction {
         repo_id: String,
         branch: String,
     },
+    SwitchToBranch {
+        repo_id: String,
+        branch: String,
+    },
     MergeBranch {
         repo_id: String,
         branch: String,
@@ -15270,6 +15934,7 @@ impl ContextAction {
             Self::OpenInEditor { .. } => "Open in editor",
             Self::CloseDetailsPanel { .. } => "Close details panel",
             Self::CheckoutBranch { .. } => "Checkout branch",
+            Self::SwitchToBranch { .. } => "Switch branch",
             Self::MergeBranch { .. } => "Merge into current branch",
             Self::RebaseCurrentOnto { .. } => "Rebase current onto this",
             Self::SquashMergeBranch { .. } => "Squash merge into current",
@@ -15330,6 +15995,7 @@ impl ContextAction {
             | Self::OpenInEditor { repo_id }
             | Self::CloseDetailsPanel { repo_id }
             | Self::CheckoutBranch { repo_id, .. }
+            | Self::SwitchToBranch { repo_id, .. }
             | Self::MergeBranch { repo_id, .. }
             | Self::RebaseCurrentOnto { repo_id, .. }
             | Self::SquashMergeBranch { repo_id, .. }
@@ -16001,6 +16667,7 @@ pub fn expand_home(path: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
 
+    use base64::Engine as _;
     use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
@@ -16047,6 +16714,8 @@ mod tests {
             has_remote: true,
             stash_count: 0,
             current_branch: "main".to_string(),
+            branch_count: 0,
+            worktree_count: 0,
             author: None,
             sync_state: RepoSyncState::Modified,
             operation: None,
@@ -16557,7 +17226,215 @@ mod tests {
             name: Some(format!("Vantage {version}")),
             notes: "## Features\n\n- A newer release".to_string(),
             html_url: format!("https://github.com/beingbalveer/Vantage/releases/tag/v{version}"),
+            update: None,
         }
+    }
+
+    fn sample_manifest(version: &str) -> crate::updater::UpdateManifest {
+        crate::updater::UpdateManifest {
+            version: crate::update_check::SemVer::parse(version).unwrap(),
+            pub_date: "2026-12-23T00:00:00Z".to_string(),
+            download_url: format!(
+                "https://github.com/beingbalveer/Vantage/releases/download/v{version}/Vantage_{version}_universal.app.zip"
+            ),
+            sha256: "a".repeat(64),
+            signature: base64::engine::general_purpose::STANDARD.encode([0u8; 64]),
+        }
+    }
+
+    fn sample_installable_release(version: &str) -> crate::update_check::ReleaseInfo {
+        let mut release = sample_release(version);
+        release.update = Some(sample_manifest(version));
+        release
+    }
+
+    #[gpui::test]
+    fn update_icon_is_shown_on_overview_and_workbench_only_when_relevant(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        draw(window);
+        assert!(
+            window.debug_bounds("overview-update").is_none(),
+            "no update icon when there is nothing to install"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.update_state = UpdateState::Available(sample_installable_release("9.9.9"));
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("overview-update").is_some(),
+            "the overview header offers an update icon"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("workbench-update").is_some(),
+            "the workbench toolbar mirrors the update icon"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.update_state = UpdateState::Failed("offline".to_string());
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(window.debug_bounds("workbench-update").is_none());
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = None;
+                app.update_state = UpdateState::ReadyToRestart {
+                    release: sample_installable_release("9.9.9"),
+                    app_path: PathBuf::from("/Applications/Vantage.app"),
+                };
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("overview-update").is_some(),
+            "a ready-to-restart update keeps the icon visible"
+        );
+    }
+
+    #[gpui::test]
+    fn update_now_starts_install_and_modal_reaches_restart_prompt(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("update_install_ui");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        let release = sample_installable_release("9.9.9");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(
+                    Ok(UpdateOutcome::Available {
+                        current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+                        release,
+                    }),
+                    true,
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("update-install").is_some());
+        assert!(cx.debug_bounds("update-download").is_some());
+        assert!(cx.debug_bounds("update-later").is_some());
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                app.update_install_hook = Some(|app, cx| {
+                    let Some(release) = app.update_state.release().cloned() else {
+                        return;
+                    };
+                    app.apply_update_install_state(UpdateState::Installing(release), cx);
+                });
+            });
+        });
+        let install = cx
+            .debug_bounds("update-install")
+            .expect("Update Now button");
+        cx.simulate_click(install.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(matches!(
+            cx.read(|cx| app.read(cx).update_state.clone()),
+            UpdateState::Installing(_)
+        ));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("update-progress").is_some(),
+            "install progress replaces the available actions"
+        );
+        assert!(cx.debug_bounds("update-install").is_none());
+
+        let release = cx
+            .read(|cx| app.read(cx).update_state.release().cloned())
+            .expect("installing release");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_installed(release, PathBuf::from("/Applications/Vantage.app"), cx);
+            });
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("update-restart").is_some(),
+            "ReadyToRestart offers Restart to Update"
+        );
+        assert!(cx.debug_bounds("update-install").is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn failed_update_install_shows_the_error_and_retry_starts_again(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("update_failed_install_ui");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        let release = sample_installable_release("9.9.9");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.update_state = UpdateState::Available(release.clone());
+                app.apply_update_install_failed(
+                    &release,
+                    "update signature verification failed".to_string(),
+                    cx,
+                );
+            });
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("update-error").is_some());
+        assert!(cx.debug_bounds("update-retry").is_some());
+        assert!(cx.debug_bounds("update-download").is_some());
+        assert!(
+            matches!(
+                cx.read(|cx| app.read(cx).update_state.clone()),
+                UpdateState::InstallFailed { error, .. } if error.contains("signature")
+            ),
+            "the failed install state carries the error"
+        );
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                app.update_install_hook = Some(|app, cx| {
+                    let Some(release) = app.update_state.release().cloned() else {
+                        return;
+                    };
+                    app.apply_update_install_state(UpdateState::Verifying(release), cx);
+                });
+            });
+        });
+        let retry = cx.debug_bounds("update-retry").expect("Retry button");
+        cx.simulate_click(retry.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(matches!(
+            cx.read(|cx| app.read(cx).update_state.clone()),
+            UpdateState::Verifying(_)
+        ));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[gpui::test]
@@ -19964,6 +20841,23 @@ mod tests {
             "checkbox target is {}×{}, expected at least 32×32",
             f32::from(bounds.size.width),
             f32::from(bounds.size.height)
+        );
+    }
+
+    #[test]
+    fn friendly_git_error_turns_missing_remote_into_readable_message() {
+        let raw = "[Other]: remote: Repository not found.\nfatal: repository 'https://github.com/estbalveer/rag_system.git/' not found\n";
+        assert_eq!(
+            friendly_git_error(raw),
+            "Repository not found. Check the remote URL or your access permissions."
+        );
+        assert_eq!(
+            friendly_git_error("fatal: Authentication failed for 'https://example.test/repo'"),
+            "Git needs credentials. Run `git fetch` in a terminal once to sign in."
+        );
+        assert_eq!(
+            friendly_git_error("fatal: unable to access: Could not resolve host: github.com"),
+            "Could not reach the remote. Check your network connection."
         );
     }
 

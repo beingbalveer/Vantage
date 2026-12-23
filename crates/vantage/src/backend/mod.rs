@@ -336,6 +336,15 @@ impl Backend {
         self.update_now(move |state| repos::set_alias(state, &repo_id, alias.as_deref()))
     }
 
+    /// Persist the manual card order for the overview grid.
+    pub fn reorder_repos(&self, ordered_ids: &[String]) -> Result<()> {
+        let ordered_ids = ordered_ids.to_vec();
+        self.update_now(move |state| {
+            repos::reorder(state, &ordered_ids);
+            Ok(())
+        })
+    }
+
     /// Record that `repo_id` was opened, feeding the Recent sort. Debounced:
     /// opening a repository is a frequent, low-priority preference change.
     pub fn touch_repo_opened(&self, repo_id: &str) -> Result<()> {
@@ -629,6 +638,17 @@ impl Backend {
             ))
             .map(|_| ())?;
         Ok(())
+    }
+
+    /// Local branches with UI metadata for the card's branch picker.
+    pub fn branch_list(
+        &self,
+        repo_id: &str,
+        current_branch: &str,
+    ) -> Result<Vec<crate::model::BranchInfo>> {
+        let path = self.known_path(repo_id)?;
+        details::branch_list(&self.runtime, &self.runner, &path, current_branch)
+            .map_err(anyhow::Error::msg)
     }
 
     /// Local branches, freshly read from git for one repository.

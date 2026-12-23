@@ -51,6 +51,8 @@ pub fn map_repo(
         .and_then(parse_rfc3339_seconds)
         .map(|then| now_seconds().saturating_sub(then).max(0) / SECONDS_PER_MINUTE);
     let uncommitted_files = details::changed_files(rt, runner, path, records);
+    let branch_count = details::branch_count(rt, runner, path);
+    let worktree_count = details::worktree_count(rt, runner, path);
 
     Repository {
         id: entry.id.clone(),
@@ -62,6 +64,8 @@ pub fn map_repo(
         has_remote: false,
         stash_count: 0,
         current_branch,
+        branch_count,
+        worktree_count,
         author: None,
         sync_state: sync_state(status),
         operation: status.operation,
@@ -517,8 +521,8 @@ mod tests {
         );
         assert_eq!(
             runner.commands_run() - before,
-            4,
-            "overview paid for more than status, activity, the remote probe and the operation probe"
+            6,
+            "overview paid for more than status, activity, the remote probe, the operation probe, the branch count and the worktree count"
         );
         assert_eq!(clean.id, "repo-fixture");
         assert_eq!(clean.name, "fixture");
@@ -542,6 +546,8 @@ mod tests {
         );
         assert!(!clean.local_path.is_empty());
         assert!(clean.head_sha.is_some());
+        assert_eq!(clean.branch_count, 1, "the overview counts local branches");
+        assert_eq!(clean.worktree_count, 1, "the overview counts worktrees");
         assert!(
             clean.branches.is_empty()
                 && clean.recent_commits.is_empty()
@@ -551,7 +557,7 @@ mod tests {
             "the overview must not read inspector details"
         );
 
-        // Selecting the row is what pays for branches, history, stashes,
+        // Selecting the row is what pays for the branch list, history, stashes,
         // identity and remote capability.
         let before = runner.commands_run();
         let details = repo_details(
@@ -656,8 +662,8 @@ mod tests {
         );
         assert_eq!(
             runner.commands_run() - before,
-            3,
-            "a clean repo with an upstream costs one status, one activity log and the operation probe"
+            5,
+            "a clean repo with an upstream costs one status, one activity log, the operation probe, the branch count and the worktree count"
         );
         assert!(published.has_upstream, "push -u sets the upstream");
         assert_eq!(published.ahead_count, 0);

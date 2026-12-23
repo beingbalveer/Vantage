@@ -1,16 +1,13 @@
+---
 name: Release Please
 
-on:
+"on":
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  # The GITHUB_TOKEN fallback dispatches release.yml when no PAT is set.
-  actions: write
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 # Serialize runs for main so two release PRs are never prepared at once.
 concurrency:
@@ -22,6 +19,12 @@ jobs:
     name: Prepare release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      # The GITHUB_TOKEN fallback dispatches release.yml when no PAT is set.
+      actions: write
+      contents: write
+      pull-requests: write
+      issues: write
     env:
       # A PAT lets release-please's release tags and PR branches trigger other
       # workflows; events created with GITHUB_TOKEN do not. Without it we
@@ -30,11 +33,12 @@ jobs:
     steps:
       - name: Run release-please
         id: release
-        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc  # v5.0.4
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          target-branch: main
 
       # Turning on auto-merge is best effort: the repository may not have
       # auto-merge enabled, so warn instead of failing the workflow.

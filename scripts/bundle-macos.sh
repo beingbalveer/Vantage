@@ -6,7 +6,7 @@
 #   scripts/bundle-macos.sh [version]
 #
 # `version` defaults to the workspace version in Cargo.toml, or to
-# `$GITHUB_REF_NAME` without its leading `v` in Actions.
+# `$GITHUB_REF_NAME` without its leading `v` if that is unavailable.
 #
 # Inputs: `target/{aarch64,x86_64}-apple-darwin/release/vantage`. Build them with
 #
@@ -52,11 +52,22 @@ step() {
     echo "bundle-macos: $*"
 }
 
+work_dir=""
+iconset_root=""
+cleanup() {
+    if [ -n "$work_dir" ]; then rm -rf "$work_dir"; fi
+    if [ -n "$iconset_root" ]; then rm -rf "$iconset_root"; fi
+}
+trap cleanup EXIT
+
 # ---- version ---------------------------------------------------------------
 
 version="${1:-}"
 if [ -z "$version" ]; then
     version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+fi
+if [ -z "$version" ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
+    version="${GITHUB_REF_NAME#v}"
 fi
 [ -n "$version" ] || die "could not determine the version"
 # The release workflow passes the tag; accept both `0.6.0` and `v0.6.0`.
@@ -68,6 +79,15 @@ if [ -f "$ARM64_BIN" ] && [ -f "$X86_64_BIN" ]; then
     work_dir="$(mktemp -d)"
     universal="$work_dir/vantage"
     lipo -create "$ARM64_BIN" "$X86_64_BIN" -output "$universal"
+    merged_archs="$(lipo -archs "$universal")"
+    case " $merged_archs " in
+        *" arm64 "*) ;;
+        *) die "universal binary is missing arm64 (got: $merged_archs)" ;;
+    esac
+    case " $merged_archs " in
+        *" x86_64 "*) ;;
+        *) die "universal binary is missing x86_64 (got: $merged_archs)" ;;
+    esac
     archs="universal"
 elif [ -f "$ARM64_BIN" ]; then
     universal="$ARM64_BIN"
@@ -87,6 +107,8 @@ step "packaging $APP_NAME $version ($(lipo -archs "$universal"))"
 
 rm -rf "$DIST/$APP_NAME.app" "$DIST/dmg"
 mkdir -p "$DIST"
+# Remove artifacts from earlier builds so globs match only this version.
+rm -f "$DIST"/Vantage_*_universal.dmg "$DIST"/Vantage_*_universal.app.zip
 
 # ---- bundle ----------------------------------------------------------------
 
@@ -95,7 +117,8 @@ cp "$universal" "$DIST/$APP_NAME.app/Contents/MacOS/vantage"
 chmod +x "$DIST/$APP_NAME.app/Contents/MacOS/vantage"
 printf 'APPL????' >"$DIST/$APP_NAME.app/Contents/PkgInfo"
 
-iconset="$(mktemp -d)/Vantage.iconset"
+iconset_root="$(mktemp -d)"
+iconset="$iconset_root/Vantage.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" "$ICON_SRC" --out "$iconset/icon_${size}x${size}.png" >/dev/null

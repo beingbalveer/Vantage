@@ -11,8 +11,8 @@ described in [`ARCHITECTURE.md`](ARCHITECTURE.md#state).
 
 ## Artifacts, signing and notarization
 
-Download `Vantage_<version>_universal.dmg`, the matching `.app.zip` and
-`SHA256SUMS` from the GitHub release, then:
+Download `Vantage_<version>_universal.dmg`, the matching `.app.zip`,
+`SHA256SUMS` and `latest.json` from the GitHub release, then:
 
 ```bash
 shasum -a 256 -c SHA256SUMS
@@ -36,11 +36,17 @@ xcrun stapler validate Vantage_<version>_universal.dmg
 - [ ] `stapler validate` passes for both the installed app and the downloaded
       DMG.
 - [ ] The release is not a preview: the title has no `preview` marker, it is
-      not marked prerelease, and the assets include the DMG, zip, `SHA256SUMS`
-      and `vantage.rb`. If `ALLOW_ADHOC_RELEASE=true` was used, stop: the build
-      is not a supported release.
+      not marked prerelease, and the assets include the DMG, zip, `SHA256SUMS`,
+      `vantage.rb` and `latest.json`.
+- [ ] `latest.json` has the released `version`, a `download_url` for the
+      uploaded `.app.zip`, and a `sha256` matching that zip.
 - [ ] The cask-sync commit is on `main`, and `Casks/vantage.rb` matches the
       released version and DMG checksum.
+- [ ] If `ALLOW_ADHOC_RELEASE=true` was used, stop: the build is a prerelease
+      preview, not a supported release. It should contain only the DMG, zip,
+      `SHA256SUMS` and `latest.json` (no `vantage.rb` asset and no cask-sync
+      commit), and `Casks/vantage.rb` should still point at the last signed
+      release.
 
 ## App smoke test
 
