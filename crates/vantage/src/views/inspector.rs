@@ -4,6 +4,7 @@ use gpui::{deferred, div, prelude::*, px, Context, Div, IntoElement, Styled, Win
 
 use crate::app::{BranchPromptKind, DetailsState, InspectorTab, RepoOp, VantageApp};
 use crate::theme::Theme;
+use crate::ui::DelayedTooltip;
 use crate::ui::{
     accent_button, accent_button_with, checkbox, disabled_button, label_tooltip, secondary_button,
     secondary_button_with, spinner, Txt, HIT_TARGET_MIN,
@@ -212,7 +213,7 @@ impl VantageApp {
                     .font_family(crate::theme::FONT_MONO)
                     .fg(theme.label_muted)
                     .truncate()
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, branch_tip.clone()))
                             .into()
                     })
@@ -934,7 +935,7 @@ impl VantageApp {
                             .flex_shrink_0()
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.nav_hover_bg))
-                            .tooltip(label_tooltip(theme, "Changes actions"))
+                            .app_tooltip(label_tooltip(theme, "Changes actions"))
                             .child(icon("more-horizontal", IconSize::Sm, theme.label_muted))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
@@ -1018,7 +1019,7 @@ impl VantageApp {
                                             "stage-{}",
                                             file.path
                                         )))
-                                        .tooltip(label_tooltip(
+                                        .app_tooltip(label_tooltip(
                                             theme,
                                             if file.staged {
                                                 "Unstage file"
@@ -1415,7 +1416,7 @@ impl VantageApp {
                     .id("commit-author-avatar")
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _event, _window, cx| this.open_author_prompt(cx)))
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| {
                             crate::ui::IdentityTooltip::new(theme, name.clone(), email.clone())
                         })
@@ -1439,7 +1440,7 @@ impl VantageApp {
                         Some(error) => {
                             let error = error.to_string();
                             warning
-                                .tooltip(move |_window, cx| {
+                                .app_tooltip(move |_window, cx| {
                                     cx.new(|_| {
                                         crate::ui::TextTooltip::new(
                                             theme,
@@ -1684,7 +1685,7 @@ impl VantageApp {
                     .cursor_pointer()
                     .flex_shrink_0()
                     .hover(move |s| s.bg(theme.nav_hover_bg))
-                    .tooltip(label_tooltip(theme, "Toggle wide commit view"))
+                    .app_tooltip(label_tooltip(theme, "Toggle wide commit view"))
                     .child(icon("panel-right", IconSize::Sm, theme.label_muted))
                     .on_click(cx.listener(|this, _e, _w, cx| this.toggle_commit_wide(cx))),
             );
@@ -1737,7 +1738,7 @@ impl VantageApp {
                     .when(selected, |d| d.bg(theme.accent_soft))
                     .when(!selected, |d| d.hover(move |s| s.bg(theme.row_hover_bg)))
                     // No room for the folder: it appears on hover.
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, tooltip_path.clone()))
                             .into()
                     })
@@ -2147,7 +2148,7 @@ impl VantageApp {
                                                         theme.label_muted,
                                                         0.16,
                                                     ))
-                                                    .tooltip(label_tooltip(
+                                                    .app_tooltip(label_tooltip(
                                                         theme,
                                                         "Not pushed to remote",
                                                     ))
@@ -2296,7 +2297,7 @@ impl VantageApp {
                     .w_full()
                     .bg(theme.panel)
                     .hover(move |s| s.bg(theme.row_hover_bg))
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, tooltip.clone()))
                             .into()
                     })
@@ -2498,7 +2499,7 @@ impl VantageApp {
                         )
                         .debug_selector(|| "pull-selected".to_string())
                         .id("pull-selected")
-                        .tooltip(move |_window, cx| {
+                        .app_tooltip(move |_window, cx| {
                             cx.new(|_| crate::ui::TextTooltip::new(theme, "Pulling…"))
                                 .into()
                         })
@@ -2507,7 +2508,7 @@ impl VantageApp {
                         secondary_button(&theme, pull_label, Some("arrow-down"))
                             .debug_selector(|| "pull-selected".to_string())
                             .id("pull-selected")
-                            .tooltip(move |_window, cx| {
+                            .app_tooltip(move |_window, cx| {
                                 cx.new(|_| crate::ui::TextTooltip::new(theme, pull_tooltip.clone()))
                                     .into()
                             })
@@ -2531,7 +2532,7 @@ impl VantageApp {
                         .id("pull-selected")
                         .h(px(HIT_TARGET_MIN))
                         .px(px(12.0))
-                        .tooltip(move |_window, cx| {
+                        .app_tooltip(move |_window, cx| {
                             cx.new(|_| crate::ui::TextTooltip::new(theme, pull_tooltip.clone()))
                                 .into()
                         })
@@ -2560,7 +2561,7 @@ impl VantageApp {
                         )
                         .debug_selector(|| "push-selected".to_string())
                         .id("push-selected")
-                        .tooltip(move |_window, cx| {
+                        .app_tooltip(move |_window, cx| {
                             cx.new(|_| crate::ui::TextTooltip::new(theme, "Pushing…"))
                                 .into()
                         })
@@ -2569,7 +2570,7 @@ impl VantageApp {
                         secondary_button(&theme, push_label, Some("arrow-up"))
                             .debug_selector(|| "push-selected".to_string())
                             .id("push-selected")
-                            .tooltip(move |_window, cx| {
+                            .app_tooltip(move |_window, cx| {
                                 cx.new(|_| crate::ui::TextTooltip::new(theme, push_tooltip.clone()))
                                     .into()
                             })
@@ -2591,7 +2592,7 @@ impl VantageApp {
                         .id("push-selected")
                         .h(px(HIT_TARGET_MIN))
                         .px(px(12.0))
-                        .tooltip(move |_window, cx| {
+                        .app_tooltip(move |_window, cx| {
                             cx.new(|_| crate::ui::TextTooltip::new(theme, push_tooltip.clone()))
                                 .into()
                         })
@@ -2605,7 +2606,7 @@ impl VantageApp {
                         )
                         .debug_selector(|| "fetch-origin".to_string())
                         .id("fetch-origin")
-                        .tooltip(move |_window, cx| {
+                        .app_tooltip(move |_window, cx| {
                             cx.new(|_| crate::ui::TextTooltip::new(theme, "Fetching…"))
                                 .into()
                         })
@@ -2622,7 +2623,7 @@ impl VantageApp {
                         )
                         .debug_selector(|| "fetch-origin".to_string())
                         .id("fetch-origin")
-                        .tooltip(move |_window, cx| {
+                        .app_tooltip(move |_window, cx| {
                             cx.new(|_| crate::ui::TextTooltip::new(theme, fetch_tip.clone()))
                                 .into()
                         })

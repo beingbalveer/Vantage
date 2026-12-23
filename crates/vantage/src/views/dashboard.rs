@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use gpui::{
     div, ease_out_quint, point, prelude::*, px, Animation, AnimationExt, AnyElement, BoxShadow,
-    ClickEvent, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Rgba, SharedString,
-    Stateful, Styled, Window,
+    ClickEvent, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Render, Rgba,
+    SharedString, Stateful, Styled, Window,
 };
 
 use crate::app::{recent_key, FieldId, RepoOp, SummaryFilter, VantageApp, TEXT_FIELD_KEY_CONTEXT};
@@ -32,10 +32,10 @@ use crate::icons::icon as glyph;
 use crate::model::{FileChangeStatus, RepoSyncState, Repository};
 use crate::settings::SortOrder;
 use crate::theme::{
-    alpha, RepoglanceTokens, Theme, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_MEDIUM,
-    W_REGULAR, W_SEMIBOLD,
+    alpha, RepoglanceTokens, Theme, REPOGLANCE_FONT_SANS, W_MEDIUM, W_REGULAR, W_SEMIBOLD,
 };
-use crate::ui::{label_tooltip, spinner_at, FieldState, Txt};
+use crate::ui::DelayedTooltip;
+use crate::ui::{label_tooltip, spinner_at, FieldState, FieldVariant, Txt};
 
 /// Window left inset that keeps the header clear of the macOS traffic lights.
 const MACOS_TRAFFIC_LIGHT_CLEARANCE: f32 = 84.0;
@@ -66,37 +66,255 @@ const FOOTER_PAD_TOP: f32 = 6.0;
 const ACTION_HEIGHT: f32 = 28.0;
 const ACTION_RADIUS: f32 = 8.0;
 
-/// Height of the pill filter row (the tallest chip, `h(px(32.0))`).
-const FILTER_ROW_HEIGHT: f32 = 32.0;
-
-/// A stretched row never grows past this, so a lone card on a tall window
-/// stays a card instead of becoming a column.
-const MAX_TILE_ROW_HEIGHT: f32 = 340.0;
-
-/// The bottom rule of the header shell, outside its 52 px row.
-const HEADER_BORDER: f32 = 1.0;
-
-/// One pixel kept out of the height budget so float rounding in layout can
-/// never turn an exactly-fitting grid into a one-pixel scrollbar.
-const FIT_SLACK: f32 = 1.0;
-
-/// The compact tile at its natural height: header, divider and three more
-/// stacked sections, vertical padding and the footer's top rule. Rows below
-/// this fall back to natural content height inside the scroll container.
-const TILE_COMPACT_MIN_HEIGHT: f32 = 2.0 * TILE_PADDING
-    + 4.0 * TILE_GAP
-    + TILE_HEADER_MIN_HEIGHT
-    + TILE_DIVIDER_HEIGHT
-    + SIGNAL_CHIP_HEIGHT
-    + DETAIL_MIN_HEIGHT
-    + FOOTER_PAD_TOP
-    + TILE_BORDER
-    + ACTION_HEIGHT;
+/// Every overview card uses this fixed height; extra rows scroll vertically.
+const TILE_FIXED_HEIGHT: f32 = 184.0;
 const DRAWER_MAX_WIDTH: f32 = 440.0;
 
-/// Open animation for the repository drawer. Tests use a tiny duration and
-/// force the final frame so geometry assertions see the settled drawer.
-const DRAWER_ANIM_MS: u64 = if cfg!(test) { 1 } else { 220 };
+/// Payload for dragging a repository card in the overview grid.
+#[derive(Clone)]
+struct RepoDrag {
+    id: String,
+    repo: Repository,
+    tile_width: f32,
+}
+
+/// Full-size card that follows the pointer from the exact grab point while a
+/// repository tile is dragged.
+struct RepoDragPreview {
+    repo: Repository,
+    theme: Theme,
+    tile_width: f32,
+}
+
+impl Render for RepoDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let g = self.theme.repoglance;
+        let repo = &self.repo;
+        let kind = sync_kind(repo);
+        let pair = sync_pair(g, kind);
+        let (sync_icon, sync_word) = sync_icon_word(kind);
+        let branch = if repo.is_detached {
+            "detached HEAD".to_string()
+        } else {
+            repo.current_branch.clone()
+        };
+
+        let mut signal_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .min_h(px(SIGNAL_CHIP_HEIGHT));
+        let files = repo.uncommitted_files.len();
+        if files > 0 {
+            signal_row = signal_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(SIGNAL_CHIP_HEIGHT))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(g.dirty.bg)
+                    .fg(g.dirty.fg)
+                    .text_size(px(12.5))
+                    .font_weight(W_SEMIBOLD)
+                    .child(glyph("file-text", 14.0, g.dirty.fg))
+                    .child(files.to_string()),
+            );
+        }
+        if repo.branch_count > 0 {
+            signal_row = signal_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(SIGNAL_CHIP_HEIGHT))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(g.behind.bg)
+                    .fg(g.behind.fg)
+                    .text_size(px(12.5))
+                    .font_weight(W_SEMIBOLD)
+                    .child(glyph("git-branch", 14.0, g.behind.fg))
+                    .child(repo.branch_count.to_string()),
+            );
+        }
+        if repo.worktree_count > 1 {
+            signal_row = signal_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(SIGNAL_CHIP_HEIGHT))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(g.merged.bg)
+                    .fg(g.merged.fg)
+                    .text_size(px(12.5))
+                    .font_weight(W_SEMIBOLD)
+                    .child(glyph("layers", 14.0, g.merged.fg))
+                    .child(repo.worktree_count.to_string()),
+            );
+        }
+
+        let mut footer_actions = div().flex().items_center().gap(px(2.0));
+        for icon_name in ["refresh-cw", "terminal"] {
+            footer_actions = footer_actions.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(ACTION_HEIGHT))
+                    .h(px(ACTION_HEIGHT))
+                    .rounded(px(7.0))
+                    .child(glyph(icon_name, 16.0, g.muted)),
+            );
+        }
+        if repo.has_remote {
+            footer_actions = footer_actions.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(ACTION_HEIGHT))
+                    .h(px(ACTION_HEIGHT))
+                    .rounded(px(7.0))
+                    .child(glyph("external-link", 16.0, g.muted)),
+            );
+        }
+        footer_actions = footer_actions.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(ACTION_HEIGHT))
+                .h(px(ACTION_HEIGHT))
+                .rounded(px(7.0))
+                .child(glyph("panel-right", 16.0, g.muted)),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(TILE_GAP))
+            .w(px(self.tile_width))
+            .h(px(TILE_FIXED_HEIGHT))
+            .p(px(TILE_PADDING))
+            .rounded(px(TILE_RADIUS))
+            .border_1()
+            .border_color(g.accent)
+            .bg(g.tile)
+            .shadow_sm()
+            .overflow_hidden()
+            .font_family(REPOGLANCE_FONT_SANS)
+            .text_size(px(13.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(TILE_HEADER_GAP))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_size(px(TILE_NAME_SIZE))
+                                    .line_height(px(19.0))
+                                    .font_weight(W_SEMIBOLD)
+                                    .fg(g.text)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(repo.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w(px(0.0))
+                                    .child(glyph("git-branch", 13.0, g.text2))
+                                    .child(
+                                        sans(12.5, W_MEDIUM, g.text2)
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .child(branch),
+                                    )
+                                    .child(glyph("chevron-down", 12.0, g.muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .h(px(SYNC_STRIP_HEIGHT))
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .rounded(px(SYNC_STRIP_RADIUS))
+                            .bg(pair.bg)
+                            .fg(pair.fg)
+                            .child(glyph(sync_icon, 16.0, pair.fg))
+                            .child(
+                                sans(12.5, W_SEMIBOLD, pair.fg)
+                                    .whitespace_nowrap()
+                                    .child(sync_word),
+                            ),
+                    ),
+            )
+            .child(div().w_full().h(px(TILE_DIVIDER_HEIGHT)).bg(g.line))
+            .when(
+                files > 0 || repo.branch_count > 0 || repo.worktree_count > 1,
+                |card| card.child(signal_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_h(px(DETAIL_MIN_HEIGHT))
+                    .flex_1()
+                    .child(
+                        sans(12.5, W_REGULAR, g.text2)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(tile_detail(repo)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .mt_auto()
+                    .pt(px(FOOTER_PAD_TOP))
+                    .border_t_1()
+                    .border_color(g.line)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w(px(140.0))
+                            .child(glyph("clock", 13.0, g.muted))
+                            .child(sans(12.0, W_REGULAR, g.muted).child("Dragging to reorder")),
+                    )
+                    .child(footer_actions),
+            )
+            .into_any_element()
+    }
+}
+
+/// Open/close animation for the repository drawer. Tests use a tiny duration
+/// and force the final frame so geometry assertions see the settled drawer.
+pub(crate) const DRAWER_ANIM_MS: u64 = if cfg!(test) { 1 } else { 220 };
 
 impl VantageApp {
     /// Render the repository overview: header, scrolling body and, when open,
@@ -179,7 +397,7 @@ impl VantageApp {
                     cx,
                     |this, _e, _w, cx| this.fetch_all_quiet(cx),
                 )
-                .tooltip(label_tooltip(theme, "Fetch all repositories now")),
+                .app_tooltip(label_tooltip(theme, "Fetch all repositories now")),
             )
             .child(
                 icon_action(
@@ -196,7 +414,7 @@ impl VantageApp {
                         window.focus(&this.field_focus(FieldId::ModalPath), cx);
                     },
                 )
-                .tooltip(label_tooltip(theme, "Add repository (⌘O)")),
+                .app_tooltip(label_tooltip(theme, "Add repository (⌘O)")),
             )
             .child(
                 icon_action(
@@ -210,7 +428,7 @@ impl VantageApp {
                     cx,
                     |this, _e, _w, cx| this.open_settings(cx),
                 )
-                .tooltip(label_tooltip(theme, "Settings (⌘,)")),
+                .app_tooltip(label_tooltip(theme, "Settings (⌘,)")),
             );
 
         div()
@@ -390,11 +608,10 @@ impl VantageApp {
     fn render_overview_body(
         &self,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let window_width = f32::from(window.bounds().size.width);
-        let window_height = f32::from(window.bounds().size.height);
         let cols = grid_cols_for(window_width);
         let query = self.repo_search.value.trim().to_lowercase();
         let counts = overview_counts_in_group(&self.repos, &self.active_group);
@@ -402,14 +619,13 @@ impl VantageApp {
             visible_repos(&self.repos, &query, self.summary_filter, &self.active_group);
         sort_tiles(&mut visible, self.settings.sort);
 
-        let filter_row = self.render_overview_filters(theme, counts, cx);
+        let filter_row = self.render_overview_filters(theme, counts, window, cx);
         let content: Div = if self.repos.is_empty() {
             self.render_overview_empty(theme, cx)
         } else if visible.is_empty() {
             render_overview_no_matches(theme, &self.repo_search.value)
         } else {
             let selected_id = self.selected_repo_id.clone();
-            let row_height = overview_row_height(window_height, visible.len(), cols);
             let mut grid = div()
                 .debug_selector(|| "repo-tile-grid".to_string())
                 .grid()
@@ -422,9 +638,7 @@ impl VantageApp {
                     / f32::from(cols.max(1));
             for repo in visible {
                 let selected = selected_id.as_deref() == Some(repo.id.as_str());
-                grid = grid.child(
-                    self.render_repo_tile(theme, repo, selected, tile_width, row_height, cx),
-                );
+                grid = grid.child(self.render_repo_tile(theme, repo, selected, tile_width, cx));
             }
             grid
         };
@@ -438,6 +652,10 @@ impl VantageApp {
             .min_h(px(0.0))
             .overflow_y_scroll()
             .track_scroll(&self.repo_list_scroll)
+            .on_drop(cx.listener(|this, _dragged: &RepoDrag, _window, cx| {
+                this.drag_over_repo = None;
+                cx.notify();
+            }))
             .child(
                 div()
                     .flex()
@@ -456,60 +674,132 @@ impl VantageApp {
         &self,
         theme: Theme,
         counts: OverviewCounts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let g = theme.repoglance;
         let mut nav = div().flex().flex_wrap().items_center().gap(px(8.0));
 
         let groups = filter_groups(&self.groups, &self.repos);
-        if !groups.is_empty() {
-            let all_groups_count = self
+        let all_groups_count = self
+            .repos
+            .iter()
+            .filter(|repo| tile_matches(repo, "", self.summary_filter))
+            .count();
+        nav = nav.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(sans(12.0, W_MEDIUM, g.muted).child("Groups")),
+        );
+        nav = nav.child(self.render_overview_group_chip(
+            theme,
+            "all".to_string(),
+            "tile-filter-all-groups".to_string(),
+            Some("layers"),
+            "All groups".to_string(),
+            all_groups_count,
+            self.active_group == "All",
+            "All".to_string(),
+            "Show repositories from every group".to_string(),
+            cx,
+        ));
+        for group in groups {
+            let count = self
                 .repos
                 .iter()
-                .filter(|repo| tile_matches(repo, "", self.summary_filter))
+                .filter(|repo| {
+                    repo.workspace == group && tile_matches(repo, "", self.summary_filter)
+                })
                 .count();
+            let debug = format!("tile-filter-group-{group}");
+            let tooltip = format!("Show only {group} repositories");
+            nav = nav.child(self.render_overview_group_chip(
+                theme,
+                group.clone(),
+                debug,
+                None,
+                group.clone(),
+                count,
+                self.active_group == group,
+                group,
+                tooltip,
+                cx,
+            ));
+        }
+        nav = nav.child(
+            div()
+                .debug_selector(|| "tile-filter-add-group".to_string())
+                .id("overview-add-group")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(if self.is_adding_group {
+                    g.accent
+                } else {
+                    g.line
+                })
+                .bg(if self.is_adding_group {
+                    g.accent
+                } else {
+                    g.tile
+                })
+                .cursor_pointer()
+                .hover(move |style| style.bg(g.hover))
+                .app_tooltip(label_tooltip(theme, "New group"))
+                .on_click(cx.listener(|this, _e, _w, cx| this.toggle_new_group(cx)))
+                .child(glyph(
+                    "plus",
+                    14.0,
+                    if self.is_adding_group {
+                        g.on_accent
+                    } else {
+                        g.text2
+                    },
+                )),
+        );
+        if self.is_adding_group {
             nav = nav.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(sans(12.0, W_MEDIUM, g.muted).child("Groups")),
+                    .gap(px(4.0))
+                    .child(div().w(px(150.0)).child(self.text_field(
+                        FieldId::NewGroup,
+                        "Group name…",
+                        FieldVariant::Small,
+                        window,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .id("overview-new-group-submit")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(999.0))
+                            .bg(g.accent)
+                            .fg(g.on_accent)
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .font_weight(W_MEDIUM)
+                            .hover(move |style| style.bg(g.accent))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                let name = this.group_field.value.clone();
+                                this.group_field.clear();
+                                this.is_adding_group = false;
+                                this.create_group(name, cx);
+                            }))
+                            .child("Add"),
+                    ),
             );
-            nav = nav.child(self.render_overview_group_chip(
-                theme,
-                "all".to_string(),
-                "tile-filter-all-groups".to_string(),
-                Some("layers"),
-                "All groups".to_string(),
-                all_groups_count,
-                self.active_group == "All",
-                "All".to_string(),
-                "Show repositories from every group".to_string(),
-                cx,
-            ));
-            for group in groups {
-                let count = self
-                    .repos
-                    .iter()
-                    .filter(|repo| {
-                        repo.workspace == group && tile_matches(repo, "", self.summary_filter)
-                    })
-                    .count();
-                let debug = format!("tile-filter-group-{group}");
-                let tooltip = format!("Show only {group} repositories");
-                nav = nav.child(self.render_overview_group_chip(
-                    theme,
-                    group.clone(),
-                    debug,
-                    None,
-                    group.clone(),
-                    count,
-                    self.active_group == group,
-                    group,
-                    tooltip,
-                    cx,
-                ));
-            }
         }
 
         let behind_repos = self
@@ -545,7 +835,7 @@ impl VantageApp {
                     .text_size(px(13.0))
                     .font_weight(W_SEMIBOLD)
                     .cursor_pointer()
-                    .tooltip(label_tooltip(theme, "Pull every repository that is behind"))
+                    .app_tooltip(label_tooltip(theme, "Pull every repository that is behind"))
                     .on_click(cx.listener(|this, _e, _w, cx| this.pull_all_repos(cx)))
                     .child(glyph("arrow-down", 15.0, g.on_accent))
                     .child(format!("Pull all {behind_repos}")),
@@ -594,18 +884,18 @@ impl VantageApp {
             .font_weight(W_MEDIUM)
             .cursor_pointer()
             .whitespace_nowrap()
-            .bg(if active { g.text } else { g.tile })
-            .fg(if active { g.tile } else { g.text2 })
+            .bg(if active { g.accent } else { g.tile })
+            .fg(if active { g.on_accent } else { g.text2 })
             .border_1()
-            .border_color(if active { g.text } else { g.line })
+            .border_color(if active { g.accent } else { g.line })
             .hover(move |style| {
                 if active {
-                    style.bg(g.text)
+                    style.bg(g.accent)
                 } else {
                     style.bg(g.hover)
                 }
             })
-            .tooltip(move |_window, cx| {
+            .app_tooltip(move |_window, cx| {
                 cx.new(|_| crate::ui::TextTooltip::new(theme, tooltip.clone()))
                     .into()
             })
@@ -616,7 +906,7 @@ impl VantageApp {
             element = element.child(glyph(
                 icon_name,
                 14.0,
-                if active { g.tile } else { g.text2 },
+                if active { g.on_accent } else { g.text2 },
             ));
         }
         element
@@ -676,10 +966,10 @@ impl VantageApp {
         repo: &Repository,
         selected: bool,
         tile_width: f32,
-        row_height: Option<f32>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> AnyElement {
         let g = theme.repoglance;
+        let tile_anim_id = SharedString::from(format!("repo-tile-anim-{}", repo.id));
         let op = self.repo_op(&repo.id);
 
         let menu_repo = repo.id.clone();
@@ -720,10 +1010,10 @@ impl VantageApp {
             repo.current_branch.clone()
         };
 
-        // Only the identity header (name and branch) opens the workbench; the
-        // rest of the card keeps its own controls.
-        let identity_repo_id = repo.id.clone();
+        // The name opens the workbench; the branch line opens a branch picker.
         let identity_debug = format!("repo-tile-identity-{}", repo.id);
+        let branch_repo_id = repo.id.clone();
+        let branch_debug = format!("repo-tile-branch-{}", repo.id);
         let header_row = div()
             .flex()
             .items_center()
@@ -741,34 +1031,47 @@ impl VantageApp {
                     .gap(px(3.0))
                     .flex_1()
                     .min_w(px(0.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.open_workspace(identity_repo_id.clone(), cx);
-                        cx.stop_propagation();
-                    }))
                     .child(name_button)
                     .child(
                         div()
+                            .debug_selector(move || branch_debug)
+                            .id(SharedString::from(format!("repo-tile-branch-{}", repo.id)))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .min_w(px(0.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |style| style.text_color(g.text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
+                                    this.open_card_branch_menu(
+                                        &branch_repo_id,
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(glyph("git-branch", 13.0, g.text2))
                             .child(
-                                mono(12.5, W_MEDIUM, g.text2)
+                                sans(12.5, W_MEDIUM, g.text2)
                                     .min_w(px(0.0))
                                     .truncate()
                                     .child(branch),
-                            ),
+                            )
+                            .child(glyph("chevron-down", 12.0, g.muted)),
                     ),
             )
             .child(self.render_sync_strip(theme, repo, op, cx));
 
         let selection_ring = BoxShadow {
-            color: g.accent.into(),
+            color: g.text2.into(),
             offset: point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
-            spread_radius: px(2.0),
+            spread_radius: px(1.0),
             inset: false,
         };
         let signal_row = self.render_signal_row(theme, repo, cx);
@@ -789,7 +1092,8 @@ impl VantageApp {
             .border_1()
             .border_color(g.line)
             .bg(g.tile)
-            .when_some(row_height, |tile, height| tile.min_h(px(height)))
+            .h(px(TILE_FIXED_HEIGHT))
+            .overflow_hidden()
             .when(selected, move |tile| tile.shadow(vec![selection_ring]))
             .on_mouse_down(
                 MouseButton::Right,
@@ -807,6 +1111,47 @@ impl VantageApp {
                     cx.stop_propagation();
                 }),
             )
+            .on_drag(
+                RepoDrag {
+                    id: repo.id.clone(),
+                    repo: repo.clone(),
+                    tile_width,
+                },
+                move |dragged, _offset, _window, cx| {
+                    let repo = dragged.repo.clone();
+                    let width = dragged.tile_width;
+                    cx.new(|_| RepoDragPreview {
+                        repo,
+                        theme,
+                        tile_width: width,
+                    })
+                },
+            )
+            .on_drag_move(cx.listener({
+                let target_id = repo.id.clone();
+                move |this, event: &gpui::DragMoveEvent<RepoDrag>, _window, cx| {
+                    if event.bounds.contains(&event.event.position)
+                        && event.drag(cx).id != target_id
+                        && this.drag_over_repo.as_deref() != Some(target_id.as_str())
+                    {
+                        let dragged_id = event.drag(cx).id.clone();
+                        this.drag_over_repo = Some(target_id.clone());
+                        this.reorder_repo(&dragged_id, &target_id, cx);
+                    }
+                }
+            }))
+            .on_drop(cx.listener({
+                let target_id = repo.id.clone();
+                move |this, dragged: &RepoDrag, _window, cx| {
+                    // Fallback for a very fast drag released before a move
+                    // event after the drag became active.
+                    if this.drag_over_repo.is_none() {
+                        this.reorder_repo(&dragged.id, &target_id, cx);
+                    }
+                    this.drag_over_repo = None;
+                    cx.stop_propagation();
+                }
+            }))
             .child(header_row)
             .child(
                 div()
@@ -819,8 +1164,15 @@ impl VantageApp {
                     .bg(g.line),
             )
             .when_some(signal_row, |tile, row| tile.child(row))
-            .child(self.render_detail_row(theme, repo))
+            .child(self.render_detail_row(theme, repo, cx))
             .child(self.render_tile_footer(theme, repo, op, cx))
+            .with_animation(
+                tile_anim_id,
+                Animation::new(Duration::from_millis(if cfg!(test) { 1 } else { 180 }))
+                    .with_easing(ease_out_quint()),
+                |tile, delta| tile.opacity(if cfg!(test) { 1.0 } else { delta }),
+            )
+            .into_any_element()
     }
 
     /// The compact top-right sync pill: state word plus the pull/push actions
@@ -863,7 +1215,7 @@ impl VantageApp {
                     .text_size(px(12.0))
                     .font_weight(W_SEMIBOLD)
                     .cursor_pointer()
-                    .tooltip(label_tooltip(theme, "Pull from remote"))
+                    .app_tooltip(label_tooltip(theme, "Pull from remote"))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         cx.stop_propagation();
                         if this.repo_op(&pull_repo.id).is_some() {
@@ -902,7 +1254,7 @@ impl VantageApp {
                     .text_size(px(12.0))
                     .font_weight(W_SEMIBOLD)
                     .cursor_pointer()
-                    .tooltip(label_tooltip(theme, "Push to remote"))
+                    .app_tooltip(label_tooltip(theme, "Push to remote"))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         cx.stop_propagation();
                         if this.repo_op(&push_repo.id).is_some() {
@@ -958,9 +1310,9 @@ impl VantageApp {
         theme: Theme,
         repo: &Repository,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<AnyElement> {
         let files = repo.uncommitted_files.len();
-        if files == 0 && repo.stash_count == 0 {
+        if files == 0 && repo.branch_count == 0 && repo.worktree_count <= 1 {
             return None;
         }
         let g = theme.repoglance;
@@ -993,7 +1345,7 @@ impl VantageApp {
                     .text_size(px(12.5))
                     .font_weight(W_SEMIBOLD)
                     .cursor_pointer()
-                    .tooltip(label_tooltip(theme, "Review changed files"))
+                    .app_tooltip(label_tooltip(theme, "Review changed files"))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.open_repo_drawer(repo_id.clone(), cx);
                         cx.stop_propagation();
@@ -1003,9 +1355,14 @@ impl VantageApp {
             );
         }
 
-        if repo.stash_count > 0 {
+        if repo.branch_count > 0 {
+            let repo_id = repo.id.clone();
             row = row.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "repo-tile-branches-{}",
+                        repo.id
+                    )))
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -1013,28 +1370,73 @@ impl VantageApp {
                     .pl(px(7.0))
                     .pr(px(9.0))
                     .rounded(px(7.0))
-                    .bg(g.merged.bg)
-                    .fg(g.merged.fg)
+                    .bg(g.behind.bg)
+                    .fg(g.behind.fg)
                     .font_family(REPOGLANCE_FONT_SANS)
                     .text_size(px(12.5))
                     .font_weight(W_SEMIBOLD)
-                    .child(glyph("layers", 14.0, g.merged.fg))
-                    .child(repo.stash_count.to_string()),
+                    .cursor_pointer()
+                    .app_tooltip(label_tooltip(theme, "Browse branches"))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_repo_branches(repo_id.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(glyph("git-branch", 14.0, g.behind.fg))
+                    .child(repo.branch_count.to_string()),
             );
         }
 
-        Some(row)
+        if repo.worktree_count > 1 {
+            let repo_id = repo.id.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "repo-tile-worktrees-{}",
+                        repo.id
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(SIGNAL_CHIP_HEIGHT))
+                    .pl(px(7.0))
+                    .pr(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(g.ahead.bg)
+                    .fg(g.ahead.fg)
+                    .font_family(REPOGLANCE_FONT_SANS)
+                    .text_size(px(12.5))
+                    .font_weight(W_SEMIBOLD)
+                    .cursor_pointer()
+                    .app_tooltip(label_tooltip(theme, "Show worktrees"))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.open_repo_worktrees(repo_id.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(glyph("folder-git-2", 14.0, g.ahead.fg))
+                    .child(repo.worktree_count.to_string()),
+            );
+        }
+
+        Some(
+            row.with_animation(
+                SharedString::from(format!("repo-tile-signals-anim-{}", repo.id)),
+                Animation::new(Duration::from_millis(if cfg!(test) { 1 } else { 160 }))
+                    .with_easing(ease_out_quint()),
+                |row, delta| row.opacity(if cfg!(test) { 1.0 } else { delta }),
+            )
+            .into_any_element(),
+        )
     }
 
-    fn render_detail_row(&self, theme: Theme, repo: &Repository) -> Div {
+    fn render_detail_row(&self, theme: Theme, repo: &Repository, cx: &mut Context<Self>) -> Div {
         let g = theme.repoglance;
-        div()
+        let mut row = div()
             .debug_selector({
                 let id = format!("repo-tile-detail-{}", repo.id);
                 move || id.clone()
             })
             .flex()
-            .items_baseline()
+            .items_center()
             .gap(px(8.0))
             .min_h(px(DETAIL_MIN_HEIGHT))
             .flex_1()
@@ -1044,12 +1446,40 @@ impl VantageApp {
                     .min_w(px(0.0))
                     .truncate()
                     .child(tile_detail(repo)),
-            )
-            .child(
-                sans(12.0, W_REGULAR, g.muted)
-                    .flex_shrink_0()
-                    .child(tile_meta(repo)),
-            )
+            );
+
+        if let Some(error) = self.fetch_errors.get(&repo.id).cloned() {
+            let name = repo.name.clone();
+            let tip = "Fetch failed — click to view".to_string();
+            let debug_id = format!("repo-tile-fetch-error-{}", repo.id);
+            row = row.child(
+                div()
+                    .debug_selector(move || debug_id.clone())
+                    .id(SharedString::from(format!(
+                        "repo-tile-fetch-error-{}",
+                        repo.id
+                    )))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(g.hover))
+                    .app_tooltip(move |_window, cx| {
+                        cx.new(|_| crate::ui::TextTooltip::new(theme, tip.clone()))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.show_error_toast(format!("Could not fetch {name}: {error}"), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(glyph("alert-circle", 15.0, g.diverged.fg)),
+            );
+        }
+
+        row
     }
 
     fn render_tile_footer(
@@ -1095,7 +1525,7 @@ impl VantageApp {
                     this.fetch_repo(&fetch_repo, cx);
                 },
             )
-            .tooltip(label_tooltip(theme, "Fetch from remote")),
+            .app_tooltip(label_tooltip(theme, "Fetch from remote")),
         );
         actions = actions.child(
             icon_action(
@@ -1112,7 +1542,7 @@ impl VantageApp {
                     cx.stop_propagation();
                 },
             )
-            .tooltip(label_tooltip(theme, "Open in Terminal")),
+            .app_tooltip(label_tooltip(theme, "Open in Terminal")),
         );
         if repo.has_remote {
             actions = actions.child(
@@ -1130,7 +1560,7 @@ impl VantageApp {
                         cx.stop_propagation();
                     },
                 )
-                .tooltip(label_tooltip(theme, "Open remote page")),
+                .app_tooltip(label_tooltip(theme, "Open remote page")),
             );
         }
         actions = actions.child(
@@ -1149,8 +1579,26 @@ impl VantageApp {
                 },
             )
             .debug_selector(move || drawer_debug)
-            .tooltip(label_tooltip(theme, "Open details")),
+            .app_tooltip(label_tooltip(theme, "Open details")),
         );
+
+        let fetch_label = self
+            .repo_fetch_age(&repo.id)
+            .map(|age| format!("Fetched {age}"));
+        let fetch_text: AnyElement = match fetch_label {
+            Some(label) => sans(12.0, W_REGULAR, g.muted)
+                .min_w(px(0.0))
+                .truncate()
+                .child(label.clone())
+                .with_animation(
+                    SharedString::from(format!("repo-fetch-{}-{}", repo.id, label)),
+                    Animation::new(Duration::from_millis(if cfg!(test) { 1 } else { 160 }))
+                        .with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(if cfg!(test) { 1.0 } else { delta }),
+                )
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
 
         div()
             .flex()
@@ -1166,18 +1614,9 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .min_w(px(0.0))
+                    .min_w(px(140.0))
                     .child(glyph("clock", 13.0, g.muted))
-                    .child(
-                        sans(12.0, W_REGULAR, g.muted)
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(
-                                self.repo_fetch_age(&repo.id)
-                                    .map(|age| format!("Fetched {age}"))
-                                    .unwrap_or_else(|| activity_label(repo)),
-                            ),
-                    ),
+                    .child(fetch_text),
             )
             .child(actions)
     }
@@ -1198,10 +1637,12 @@ impl VantageApp {
         window_width: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.repo_drawer_open {
-            return None;
-        }
-        let repo_id = self.selected_repo_id.clone()?;
+        let closing = !self.repo_drawer_open;
+        let repo_id = if closing {
+            self.repo_drawer_closing.clone()?
+        } else {
+            self.selected_repo_id.clone()?
+        };
         let g = theme.repoglance;
         let width = DRAWER_MAX_WIDTH.min(window_width.max(0.0));
         let content = self.render_repo_drawer(&repo_id, cx);
@@ -1214,6 +1655,16 @@ impl VantageApp {
         };
 
         let duration = Duration::from_millis(DRAWER_ANIM_MS);
+        let scrim_anim_id = if closing {
+            "repo-drawer-scrim-close-anim"
+        } else {
+            "repo-drawer-scrim-anim"
+        };
+        let drawer_anim_id = if closing {
+            "repo-drawer-close-anim"
+        } else {
+            "repo-drawer-anim"
+        };
 
         let scrim = div()
             .id("repo-drawer-scrim")
@@ -1230,11 +1681,12 @@ impl VantageApp {
                 }),
             )
             .with_animation(
-                "repo-drawer-scrim-anim",
+                scrim_anim_id,
                 Animation::new(duration).with_easing(ease_out_quint()),
-                |scrim, delta| {
+                move |scrim, delta| {
                     let delta = if cfg!(test) { 1.0 } else { delta };
-                    scrim.opacity(delta)
+                    let progress = if closing { 1.0 - delta } else { delta };
+                    scrim.opacity(progress)
                 },
             );
 
@@ -1246,7 +1698,7 @@ impl VantageApp {
             .w(px(width))
             .flex()
             .flex_col()
-            .bg(g.win)
+            .bg(g.tile)
             .border_l_1()
             .border_color(g.line)
             .rounded_l(px(12.0))
@@ -1258,11 +1710,12 @@ impl VantageApp {
             )
             .child(content)
             .with_animation(
-                "repo-drawer-anim",
+                drawer_anim_id,
                 Animation::new(duration).with_easing(ease_out_quint()),
                 move |drawer, delta| {
                     let delta = if cfg!(test) { 1.0 } else { delta };
-                    drawer.right(px(-(1.0 - delta) * width))
+                    let progress = if closing { 1.0 - delta } else { delta };
+                    drawer.right(px(-(1.0 - progress) * width))
                 },
             );
 
@@ -1287,15 +1740,6 @@ fn sans(size: f32, weight: FontWeight, color: Rgba) -> Div {
         .font_family(REPOGLANCE_FONT_SANS)
         .text_size(px(size))
         .line_height(px(size * 1.25))
-        .font_weight(weight)
-        .fg(color)
-}
-
-fn mono(size: f32, weight: FontWeight, color: Rgba) -> Div {
-    div()
-        .font_family(REPOGLANCE_FONT_MONO)
-        .text_size(px(size))
-        .line_height(px(size * 1.3))
         .font_weight(weight)
         .fg(color)
 }
@@ -1384,34 +1828,6 @@ fn grid_cols_for(window_width: f32) -> u16 {
     let inner = (window_width - 2.0 * BODY_PAD_X).max(0.0);
     let fit = ((inner + GRID_GAP) / (MIN_TILE_WIDTH + GRID_GAP)).floor();
     fit.clamp(1.0, 6.0) as u16
-}
-
-/// Height one grid row should take so every visible tile fits the window
-/// without scrolling, or `None` when the rows would have to shrink below the
-/// compact tile: then the tiles keep their natural height and the scroll
-/// container handles the overflow.
-///
-/// The budget is the window minus the header, the body padding, the filter row,
-/// the gap under it, the gaps between grid rows and one pixel of float slack;
-/// the rest is split evenly across `ceil(visible / cols)` rows. A row is capped
-/// so one or two cards never stretch across a tall window.
-fn overview_row_height(window_height: f32, visible_count: usize, cols: u16) -> Option<f32> {
-    if visible_count == 0 || cols == 0 {
-        return None;
-    }
-    let cols = usize::from(cols);
-    let rows = visible_count.div_ceil(cols);
-    let row_height = (window_height
-        - HEADER_MIN_HEIGHT
-        - HEADER_BORDER
-        - BODY_PAD_TOP
-        - BODY_PAD_BOTTOM
-        - FILTER_ROW_HEIGHT
-        - BODY_GAP
-        - FIT_SLACK
-        - (rows - 1) as f32 * GRID_GAP)
-        / rows as f32;
-    (row_height >= TILE_COMPACT_MIN_HEIGHT).then(|| row_height.min(MAX_TILE_ROW_HEIGHT))
 }
 
 /// Fit the repository name into the tile's name column.
@@ -1609,6 +2025,7 @@ fn change_weight(repo: &Repository) -> (usize, u32) {
 /// choice also drives the overview instead of only the legacy list.
 fn sort_tiles(list: &mut [&Repository], sort: SortOrder) {
     match sort {
+        SortOrder::Manual => {}
         SortOrder::Recent => list.sort_by(|a, b| {
             recent_key(a)
                 .cmp(&recent_key(b))
@@ -1704,7 +2121,8 @@ fn plural_commits(n: i32, suffix: &str) -> String {
 }
 
 /// The detail line, in the mockup's precedence: sync work first, then local
-/// changes, then the newest commit.
+/// changes. Tile details come from the overview scan only, never from the
+/// drawer's per-repository details load.
 fn tile_detail(repo: &Repository) -> String {
     match sync_kind(repo) {
         SyncKind::Diverged => {
@@ -1726,45 +2144,8 @@ fn tile_detail(repo: &Repository) -> String {
     match sync_kind(repo) {
         SyncKind::Ahead => plural_commits(repo.ahead_count, "to push"),
         SyncKind::Local => "No remote configured".to_string(),
-        _ => repo
-            .recent_commits
-            .first()
-            .map(|commit| commit.message.clone())
-            .unwrap_or_else(|| "Up to date".to_string()),
+        _ => String::new(),
     }
-}
-
-fn short_sha(repo: &Repository) -> Option<String> {
-    let candidates = [
-        repo.recent_commits
-            .first()
-            .map(|commit| commit.sha.as_str()),
-        repo.head_sha.as_deref(),
-    ];
-    for raw in candidates.into_iter().flatten() {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && trimmed != "-" {
-            return Some(trimmed.chars().take(7).collect());
-        }
-    }
-    None
-}
-
-/// Right meta of the detail line: the short HEAD when known, else the activity
-/// label, so the row never invents a timestamp.
-fn tile_meta(repo: &Repository) -> String {
-    short_sha(repo).unwrap_or_else(|| activity_label(repo))
-}
-
-fn activity_label(repo: &Repository) -> String {
-    let raw = repo.last_activity_label.trim();
-    if raw.is_empty() || raw == "-" {
-        return "No activity".to_string();
-    }
-    if raw.eq_ignore_ascii_case("no commits") {
-        return "No commits".to_string();
-    }
-    raw.to_string()
 }
 
 fn render_overview_no_matches(theme: Theme, query: &str) -> Div {
@@ -1824,6 +2205,8 @@ mod tests {
             has_remote: true,
             stash_count: 0,
             current_branch: "main".to_string(),
+            branch_count: 0,
+            worktree_count: 0,
             author: None,
             sync_state: RepoSyncState::Clean,
             operation: None,
@@ -1911,32 +2294,8 @@ mod tests {
         assert_eq!(grid_cols_for(400.0), 1);
     }
 
-    #[test]
-    fn rows_share_the_window_height_until_the_tiles_would_shrink() {
-        // 10 repos in 4 columns is 3 rows; the budget is split evenly.
-        let row = overview_row_height(900.0, 10, 4).expect("three rows fit");
-        let budget = 900.0
-            - HEADER_MIN_HEIGHT
-            - HEADER_BORDER
-            - BODY_PAD_TOP
-            - BODY_PAD_BOTTOM
-            - FILTER_ROW_HEIGHT
-            - BODY_GAP
-            - FIT_SLACK
-            - 2.0 * GRID_GAP;
-        assert!((row - budget / 3.0).abs() < 0.01);
-
-        // A single card is capped instead of stretching across a tall window.
-        assert_eq!(overview_row_height(1400.0, 1, 1), Some(MAX_TILE_ROW_HEIGHT));
-
-        // Too many rows to fit at the compact height: keep natural height and
-        // let the scroll container take over.
-        assert_eq!(overview_row_height(500.0, 40, 2), None);
-        assert_eq!(overview_row_height(900.0, 0, 4), None);
-    }
-
     #[gpui::test]
-    fn tiles_fill_the_window_height_when_they_fit(cx: &mut gpui::TestAppContext) {
+    fn tiles_have_fixed_height_and_scroll_when_they_overflow(cx: &mut gpui::TestAppContext) {
         use crate::root::RootView;
 
         let app = cx.new(VantageApp::new);
@@ -1944,7 +2303,7 @@ mod tests {
         window.simulate_resize(gpui::size(px(1280.0), px(800.0)));
         window.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.repos = (0..6)
+                app.repos = (0..20)
                     .map(|i| repo(&format!("repo-{i}"), &format!("/work/repo-{i}")))
                     .collect();
                 app.selected_repo_id = None;
@@ -1970,20 +2329,19 @@ mod tests {
 
         assert!(
             second_row.origin.y > first.origin.y,
-            "six repos in four columns make two rows"
+            "twenty repos in four columns make multiple rows"
         );
-        let row_height = overview_row_height(800.0, 6, 4).expect("two rows fit");
         assert!(
-            (first.size.height - px(row_height)).abs() < px(0.5),
-            "the tile takes the shared row height instead of its content height"
+            (first.size.height - px(TILE_FIXED_HEIGHT)).abs() < px(0.5),
+            "the tile has the fixed overview height"
         );
         assert!(
             (second_row.size.height - first.size.height).abs() < px(0.5),
-            "every row shares the same height"
+            "every card has the same fixed height"
         );
         assert!(
-            grid.origin.y + grid.size.height <= scroll.origin.y + scroll.size.height + px(0.5),
-            "the grid fits inside the window instead of scrolling"
+            grid.origin.y + grid.size.height > scroll.origin.y + scroll.size.height,
+            "overflowing rows extend past the viewport and scroll vertically"
         );
     }
 
@@ -2099,8 +2457,9 @@ mod tests {
     #[test]
     fn the_detail_line_prioritises_sync_work_then_changes_then_history() {
         let mut r = repo("r", "/work/r");
+        // A clean, synced card shows no fallback text or latest-commit detail.
         r.recent_commits = vec![commit("aaaaaaa", "feat: last thing")];
-        assert_eq!(tile_detail(&r), "feat: last thing");
+        assert_eq!(tile_detail(&r), "");
 
         r.uncommitted_files = vec![
             file("a.rs", FileChangeStatus::Modified),
@@ -2303,6 +2662,90 @@ mod tests {
         assert!(window.debug_bounds("repo-tile-personal-repo").is_some());
     }
 
+    #[gpui::test]
+    fn all_groups_filter_and_add_group_stay_available_without_groups(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::root::RootView;
+        use gpui::Modifiers;
+
+        let app = cx.new(VantageApp::new);
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        window.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                let mut work = repo("work-repo", "/work/repo");
+                work.workspace = "Ungrouped".to_string();
+                app.repos = vec![work];
+                app.groups.clear();
+                app.active_group = "All".to_string();
+                app.selected_repo_id = None;
+                cx.notify();
+            });
+        });
+        let draw = |window: &mut gpui::VisualTestContext| {
+            window.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(window);
+
+        assert!(
+            window.debug_bounds("tile-filter-all-groups").is_some(),
+            "the All groups chip is always shown"
+        );
+        let add = window
+            .debug_bounds("tile-filter-add-group")
+            .expect("the add group button is shown");
+        window.simulate_click(add.center(), Modifiers::none());
+        draw(window);
+        assert!(
+            window.update(|_window, cx| app.read(cx).is_adding_group),
+            "clicking the plus starts creating a group"
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_a_tile_onto_another_reorders_the_manual_list(cx: &mut gpui::TestAppContext) {
+        use crate::root::RootView;
+        use gpui::{Modifiers, MouseButton};
+
+        let app = cx.new(VantageApp::new);
+        let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+        window.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.repos = vec![repo("alpha", "/work/alpha"), repo("beta", "/work/beta")];
+                app.settings.sort = SortOrder::Manual;
+                app.selected_repo_id = None;
+                cx.notify();
+            });
+        });
+        let draw = |window: &mut gpui::VisualTestContext| {
+            window.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(window);
+
+        let alpha = window.debug_bounds("repo-tile-alpha").expect("alpha tile");
+        let beta = window.debug_bounds("repo-tile-beta").expect("beta tile");
+        window.simulate_mouse_down(alpha.center(), MouseButton::Left, Modifiers::none());
+        window.simulate_mouse_move(beta.center(), MouseButton::Left, Modifiers::none());
+        window.simulate_mouse_move(beta.center(), MouseButton::Left, Modifiers::none());
+        window.simulate_mouse_up(beta.center(), MouseButton::Left, Modifiers::none());
+        draw(window);
+
+        let order: Vec<String> = window.update(|_window, cx| {
+            app.read(cx)
+                .repos
+                .iter()
+                .map(|repo| repo.id.clone())
+                .collect()
+        });
+        assert_eq!(order, vec!["beta".to_string(), "alpha".to_string()]);
+    }
+
     #[test]
     fn search_matches_name_path_branch_workspace_and_head() {
         let mut r = repo("alpha", "/work/alpha");
@@ -2384,14 +2827,11 @@ mod tests {
     }
 
     #[test]
-    fn short_sha_prefers_the_newest_commit_and_falls_back_to_head() {
+    fn card_detail_has_no_activity_or_commit_meta() {
         let mut r = repo("r", "/work/r");
-        assert_eq!(short_sha(&r).as_deref(), Some("a4f9c12"));
+        assert_eq!(tile_detail(&r), "");
+        // A drawer details load must not change the card's detail line.
         r.recent_commits = vec![commit("f4d7b63", "latest")];
-        assert_eq!(short_sha(&r).as_deref(), Some("f4d7b63"));
-        r.head_sha = None;
-        r.recent_commits.clear();
-        assert_eq!(short_sha(&r), None);
-        assert_eq!(tile_meta(&r), "2m ago");
+        assert_eq!(tile_detail(&r), "");
     }
 }

@@ -16,6 +16,7 @@ use crate::theme::{StatusPair, Theme};
 use crate::ui::icon::icon;
 use crate::ui::text::Txt;
 use crate::ui::tokens::IconSize;
+use crate::ui::DelayedTooltip;
 
 /// One indicator a repository currently deserves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,7 +171,7 @@ pub fn status_badges(
             row = row.child(
                 badge
                     .id(SharedString::from(format!("{id}-{}", kind.key())))
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, label.clone()))
                             .into()
                     }),
