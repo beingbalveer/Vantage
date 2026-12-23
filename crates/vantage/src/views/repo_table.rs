@@ -8,8 +8,8 @@ use gpui::{
 use crate::app::{FieldId, SummaryFilter, VantageApp, REPO_LIST_KEY_CONTEXT};
 use crate::model::RepoSyncState;
 use crate::theme::{alpha, Theme};
-use crate::ui::DelayedTooltip;
 use crate::ui::focus::focus_ring;
+use crate::ui::DelayedTooltip;
 use crate::ui::{
     hit_target, icon, label_tooltip, status_badges, BadgeDensity, FieldVariant, IconSize,
 };

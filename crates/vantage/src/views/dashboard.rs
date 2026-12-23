@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use gpui::{
     div, ease_out_quint, point, prelude::*, px, Animation, AnimationExt, AnyElement, BoxShadow,
-    ClickEvent, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Rgba, SharedString,
-    Render, Stateful, Styled, Window,
+    ClickEvent, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Render, Rgba,
+    SharedString, Stateful, Styled, Window,
 };
 
 use crate::app::{recent_key, FieldId, RepoOp, SummaryFilter, VantageApp, TEXT_FIELD_KEY_CONTEXT};
@@ -268,9 +268,10 @@ impl Render for RepoDragPreview {
                     ),
             )
             .child(div().w_full().h(px(TILE_DIVIDER_HEIGHT)).bg(g.line))
-            .when(files > 0 || repo.branch_count > 0 || repo.worktree_count > 1, |card| {
-                card.child(signal_row)
-            })
+            .when(
+                files > 0 || repo.branch_count > 0 || repo.worktree_count > 1,
+                |card| card.child(signal_row),
+            )
             .child(
                 div()
                     .flex()
@@ -738,8 +739,16 @@ impl VantageApp {
                 .h(px(32.0))
                 .rounded(px(999.0))
                 .border_1()
-                .border_color(if self.is_adding_group { g.accent } else { g.line })
-                .bg(if self.is_adding_group { g.accent } else { g.tile })
+                .border_color(if self.is_adding_group {
+                    g.accent
+                } else {
+                    g.line
+                })
+                .bg(if self.is_adding_group {
+                    g.accent
+                } else {
+                    g.tile
+                })
                 .cursor_pointer()
                 .hover(move |style| style.bg(g.hover))
                 .app_tooltip(label_tooltip(theme, "New group"))
@@ -760,17 +769,13 @@ impl VantageApp {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .child(self.text_field(
-                                FieldId::NewGroup,
-                                "Group name…",
-                                FieldVariant::Small,
-                                window,
-                                cx,
-                            )),
-                    )
+                    .child(div().w(px(150.0)).child(self.text_field(
+                        FieldId::NewGroup,
+                        "Group name…",
+                        FieldVariant::Small,
+                        window,
+                        cx,
+                    )))
                     .child(
                         div()
                             .id("overview-new-group-submit")
@@ -1423,12 +1428,7 @@ impl VantageApp {
         )
     }
 
-    fn render_detail_row(
-        &self,
-        theme: Theme,
-        repo: &Repository,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_detail_row(&self, theme: Theme, repo: &Repository, cx: &mut Context<Self>) -> Div {
         let g = theme.repoglance;
         let mut row = div()
             .debug_selector({
@@ -2708,7 +2708,7 @@ mod tests {
     #[gpui::test]
     fn dragging_a_tile_onto_another_reorders_the_manual_list(cx: &mut gpui::TestAppContext) {
         use crate::root::RootView;
-        use gpui::{MouseButton, Modifiers};
+        use gpui::{Modifiers, MouseButton};
 
         let app = cx.new(VantageApp::new);
         let (_root, window) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
@@ -2737,7 +2737,11 @@ mod tests {
         draw(window);
 
         let order: Vec<String> = window.update(|_window, cx| {
-            app.read(cx).repos.iter().map(|repo| repo.id.clone()).collect()
+            app.read(cx)
+                .repos
+                .iter()
+                .map(|repo| repo.id.clone())
+                .collect()
         });
         assert_eq!(order, vec!["beta".to_string(), "alpha".to_string()]);
     }

@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, AnyView, App, Context, IntoElement, InteractiveElement, Render, StatefulInteractiveElement,
-    Window,
+    div, prelude::*, px, AnyView, App, Context, InteractiveElement, IntoElement, Render,
+    StatefulInteractiveElement, Window,
 };
 
 use crate::theme::{

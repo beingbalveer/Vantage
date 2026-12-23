@@ -369,8 +369,7 @@ fn friendly_git_error(raw: &str) -> String {
         || lower.contains("access denied")
         || lower.contains("support for password authentication was removed")
     {
-        return "Git needs credentials. Run `git fetch` in a terminal once to sign in."
-            .to_string();
+        return "Git needs credentials. Run `git fetch` in a terminal once to sign in.".to_string();
     }
     if lower.contains("could not resolve host")
         || lower.contains("network is unreachable")
@@ -4160,8 +4159,7 @@ impl VantageApp {
                 // Background failures stay quiet on the card: a small icon
                 // carries the message until the user clicks it.
                 for (id, error) in failures {
-                    app.fetch_errors
-                        .insert(id, friendly_git_error(&error));
+                    app.fetch_errors.insert(id, friendly_git_error(&error));
                 }
                 app.start_scan_silent(cx);
             })

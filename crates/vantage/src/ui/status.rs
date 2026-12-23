@@ -13,10 +13,10 @@
 use gpui::{div, prelude::*, px, Div, Rgba, SharedString, Styled};
 
 use crate::theme::{StatusPair, Theme};
-use crate::ui::DelayedTooltip;
 use crate::ui::icon::icon;
 use crate::ui::text::Txt;
 use crate::ui::tokens::IconSize;
+use crate::ui::DelayedTooltip;
 
 /// One indicator a repository currently deserves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
