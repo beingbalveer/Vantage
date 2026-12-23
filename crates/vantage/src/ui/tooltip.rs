@@ -132,3 +132,13 @@ pub fn label_tooltip(
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_window, cx| cx.new(|_| TextTooltip::new(theme, label)).into()
 }
+
+/// [`label_tooltip`] for labels that include runtime values, such as the
+/// version in "Update available: v0.8.0".
+pub fn text_tooltip(
+    theme: Theme,
+    label: impl Into<String>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = label.into();
+    move |_window, cx| cx.new(|_| TextTooltip::new(theme, label.clone())).into()
+}

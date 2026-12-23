@@ -1382,10 +1382,16 @@ pub struct VantageApp {
     pub settings_section: SettingsSection,
     pub settings_reset_confirm: bool,
     pub diagnostics: Option<Diagnostics>,
-    /// Result of the most recent GitHub Releases update check.
+    /// Result of the most recent GitHub Releases update check and install.
     pub update_state: UpdateState,
     /// The update dialog is open over the app (and over Settings if it is up).
     pub update_dialog_open: bool,
+    /// Set just before launching the freshly installed app bundle; cleared if
+    /// the relaunch command fails.
+    pub update_relaunching: bool,
+    /// Test seam: replaces the background download/install spawn.
+    #[cfg(test)]
+    pub(crate) update_install_hook: Option<fn(&mut VantageApp, &mut Context<VantageApp>)>,
     did_initial_update_check: bool,
     /// When the last automatic fetch (launch, focus or interval) was started.
     pub last_auto_fetch: Option<Instant>,
@@ -1765,6 +1771,9 @@ impl VantageApp {
             diagnostics: None,
             update_state: UpdateState::Idle,
             update_dialog_open: false,
+            update_relaunching: false,
+            #[cfg(test)]
+            update_install_hook: None,
             did_initial_update_check: false,
             last_auto_fetch: None,
             fetch_all_in_flight: false,
@@ -3488,7 +3497,10 @@ impl VantageApp {
 
     /// Manual "Check for Updates" from the app menu or Settings -> About.
     pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Checking) {
+        if matches!(self.update_state, UpdateState::Checking)
+            || self.update_state.is_installing()
+            || matches!(self.update_state, UpdateState::ReadyToRestart { .. })
+        {
             return;
         }
         self.start_update_check(true, cx);
@@ -3566,13 +3578,191 @@ impl VantageApp {
             return;
         }
         self.did_initial_update_check = true;
+        crate::updater::cleanup_stale_update_artifacts();
         if self.settings.check_for_updates_on_launch {
             self.start_update_check(false, cx);
         }
     }
 
+    /// Start the in-app download, verification and install for the release in
+    /// `update_state`. Unavailable in the release-page-only fallback.
+    pub fn start_update_install(&mut self, cx: &mut Context<Self>) {
+        let release = match &self.update_state {
+            UpdateState::Available(release) | UpdateState::InstallFailed { release, .. } => {
+                release.clone()
+            }
+            _ => return,
+        };
+        let Some(manifest) = release.update.clone() else {
+            self.open_update_download(cx);
+            return;
+        };
+        self.update_state = UpdateState::Downloading(release.clone());
+        self.update_dialog_open = true;
+        if self.toast.is_some() {
+            self.dismiss_toast(cx);
+        }
+        cx.notify();
+
+        #[cfg(test)]
+        if let Some(hook) = self.update_install_hook {
+            hook(self, cx);
+            return;
+        }
+
+        self.spawn_update_install(release, manifest, cx);
+    }
+
+    fn spawn_update_install(
+        &mut self,
+        release: crate::update_check::ReleaseInfo,
+        manifest: crate::updater::UpdateManifest,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let manifest_for_download = manifest.clone();
+            let download = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::updater::preflight_install()?;
+                    crate::updater::download_update(&manifest_for_download)
+                })
+                .await;
+            let downloaded = match download {
+                Ok(downloaded) => downloaded,
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        app.apply_update_install_failed(&release, error, cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            if this
+                .update(cx, |app, cx| {
+                    app.apply_update_install_state(UpdateState::Verifying(release.clone()), cx)
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let manifest_for_verify = manifest.clone();
+            let verify = cx
+                .background_executor()
+                .spawn(async move {
+                    let current_app = crate::updater::current_app_bundle()?;
+                    crate::updater::install_archive(
+                        &manifest_for_verify,
+                        downloaded.archive_path(),
+                        &current_app,
+                        &crate::updater::SystemCommandRunner,
+                    )
+                })
+                .await;
+            let prepared = match verify {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        app.apply_update_install_failed(&release, error, cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            if this
+                .update(cx, |app, cx| {
+                    app.apply_update_install_state(UpdateState::Installing(release.clone()), cx)
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let install = cx
+                .background_executor()
+                .spawn(async move { crate::updater::install_prepared(prepared) })
+                .await;
+            match install {
+                Ok(installed) => {
+                    this.update(cx, |app, cx| {
+                        app.apply_update_installed(release, installed.app_path, cx)
+                    })
+                    .ok();
+                }
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        app.apply_update_install_failed(&release, error, cx)
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_update_install_state(
+        &mut self,
+        state: UpdateState,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_state = state;
+        self.update_dialog_open = true;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_update_install_failed(
+        &mut self,
+        release: &crate::update_check::ReleaseInfo,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_state = UpdateState::InstallFailed {
+            release: release.clone(),
+            error: error.clone(),
+        };
+        self.update_dialog_open = true;
+        self.show_error_toast(format!("Could not install the update: {error}"), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_update_installed(
+        &mut self,
+        release: crate::update_check::ReleaseInfo,
+        app_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_state = UpdateState::ReadyToRestart { release, app_path };
+        self.update_dialog_open = true;
+        if self.toast.is_some() {
+            self.dismiss_toast(cx);
+        }
+        cx.notify();
+    }
+
+    /// Flush persisted state and launch the freshly installed bundle, then quit
+    /// the running instance.
+    pub fn restart_to_apply_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::ReadyToRestart { app_path, .. } = &self.update_state else {
+            return;
+        };
+        let app_path = app_path.clone();
+        self.update_relaunching = true;
+        self.flush_state();
+        match crate::updater::relaunch_app(&app_path) {
+            Ok(()) => cx.quit(),
+            Err(error) => {
+                self.update_relaunching = false;
+                self.show_error_toast(format!("Could not relaunch Vantage: {error}"), cx);
+                cx.notify();
+            }
+        }
+    }
+
     pub fn open_update_dialog(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Available(_)) {
+        if self.update_state.release().is_some() {
             self.update_dialog_open = true;
             cx.notify();
         }
@@ -3584,7 +3774,7 @@ impl VantageApp {
     }
 
     pub fn open_update_download(&mut self, cx: &mut Context<Self>) {
-        let UpdateState::Available(release) = &self.update_state else {
+        let Some(release) = self.update_state.release().cloned() else {
             return;
         };
         let url = release.html_url.clone();
@@ -12530,16 +12720,17 @@ impl VantageApp {
             .map(|name| name.to_string_lossy().into_owned())
     }
 
-    /// Modal shown when GitHub Releases has a newer Vantage. It names the
-    /// version, shows the release notes and links to the download page; it
-    /// never downloads or installs anything itself.
+    /// Modal shown for an available update, live install progress, a ready
+    /// restart or a failed install. When the release carries a verified
+    /// manifest it offers in-place installation; otherwise it falls back to
+    /// the release page.
     fn render_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme;
         let t = theme.repoglance;
-        let UpdateState::Available(release) = &self.update_state else {
+        let state = self.update_state.clone();
+        let Some(release) = state.release().cloned() else {
             return div();
         };
-        let release = release.clone();
         if !self.modal_focus.contains_focused(window, cx) {
             window.focus(&self.modal_focus, cx);
         }
@@ -12549,10 +12740,214 @@ impl VantageApp {
         } else {
             release.notes.clone()
         };
-        let title = match &release.name {
-            Some(name) => format!("Update available — {name}"),
-            None => format!("Update available — v{}", release.version),
+        let title = match &state {
+            UpdateState::ReadyToRestart { .. } => {
+                format!("Update installed — v{}", release.version)
+            }
+            UpdateState::InstallFailed { .. } => {
+                format!("Update failed — v{}", release.version)
+            }
+            UpdateState::Downloading(_)
+            | UpdateState::Verifying(_)
+            | UpdateState::Installing(_) => {
+                format!("Updating Vantage — v{}", release.version)
+            }
+            _ => match &release.name {
+                Some(name) => format!("Update available — {name}"),
+                None => format!("Update available — v{}", release.version),
+            },
         };
+
+        let progress = |message: String| {
+            div()
+                .debug_selector(|| "update-progress".to_string())
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(crate::ui::spinner(
+                    "update-install",
+                    "refresh-cw",
+                    crate::ui::IconSize::Sm,
+                    t.accent,
+                ))
+                .child(overlay_body(&theme, message))
+        };
+
+        let mut content = overlay_content();
+        let mut footer = overlay_footer(&theme);
+        match &state {
+            UpdateState::Available(release) => {
+                let has_manifest = release.update.is_some();
+                let body = if has_manifest {
+                    format!(
+                        "Vantage v{} is available. You're currently on v{current}. \
+                         Update now to download and install it in place; you can restart \
+                         when it's ready.",
+                        release.version
+                    )
+                } else {
+                    format!(
+                        "Vantage v{} is available. You're currently on v{current}.",
+                        release.version
+                    )
+                };
+                content = content
+                    .child(overlay_body(&theme, body))
+                    .child(
+                        div()
+                            .id("update-notes")
+                            .max_h(px(240.0))
+                            .overflow_y_scroll()
+                            .p(px(12.0))
+                            .rounded(px(OVERLAY_BOX_RADIUS))
+                            .bg(t.field)
+                            .border_1()
+                            .border_color(t.line)
+                            .font_family(REPOGLANCE_FONT_SANS)
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(t.text2)
+                            .whitespace_normal()
+                            .child(notes.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family(REPOGLANCE_FONT_MONO)
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(t.muted)
+                            .truncate()
+                            .child(release.html_url.clone()),
+                    );
+                footer = footer.child(
+                    crate::ui::secondary_button(&theme, "Later", None)
+                        .debug_selector(|| "update-later".to_string())
+                        .id("update-later")
+                        .on_click(cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx))),
+                );
+                if has_manifest {
+                    footer = footer
+                        .child(
+                            crate::ui::secondary_button(&theme, "Open release page", None)
+                                .debug_selector(|| "update-download".to_string())
+                                .id("update-download")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.open_update_download(cx)),
+                                ),
+                        )
+                        .child(
+                            crate::ui::primary_button(&theme, "Update Now", Some("download"))
+                                .debug_selector(|| "update-install".to_string())
+                                .id("update-install")
+                                .on_click(
+                                    cx.listener(|this, _e, _w, cx| this.start_update_install(cx)),
+                                ),
+                        );
+                } else {
+                    footer = footer.child(
+                        crate::ui::primary_button(
+                            &theme,
+                            "Open download page",
+                            Some("external-link"),
+                        )
+                        .debug_selector(|| "update-download".to_string())
+                        .id("update-download")
+                        .on_click(cx.listener(|this, _e, _w, cx| this.open_update_download(cx))),
+                    );
+                }
+            }
+            UpdateState::Downloading(release) => {
+                content = content.child(progress(format!(
+                    "Downloading Vantage v{}…",
+                    release.version
+                )));
+            }
+            UpdateState::Verifying(release) => {
+                content = content.child(progress(format!(
+                    "Verifying the download and preparing Vantage v{}…",
+                    release.version
+                )));
+            }
+            UpdateState::Installing(release) => {
+                content = content.child(progress(format!(
+                    "Installing Vantage v{}…",
+                    release.version
+                )));
+            }
+            UpdateState::ReadyToRestart { release, .. } => {
+                content = content.child(overlay_body(
+                    &theme,
+                    format!(
+                        "Vantage v{} is installed. Restart to finish updating — the app \
+                         will quit and reopen automatically.",
+                        release.version
+                    ),
+                ));
+                footer = footer
+                    .child(
+                        crate::ui::secondary_button(&theme, "Later", None)
+                            .debug_selector(|| "update-later".to_string())
+                            .id("update-later")
+                            .on_click(cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx))),
+                    )
+                    .child(
+                        crate::ui::primary_button(&theme, "Restart to Update", Some("rotate-ccw"))
+                            .debug_selector(|| "update-restart".to_string())
+                            .id("update-restart")
+                            .on_click(
+                                cx.listener(|this, _e, _w, cx| this.restart_to_apply_update(cx)),
+                            ),
+                    );
+            }
+            UpdateState::InstallFailed { release, error } => {
+                content = content
+                    .child(overlay_body(
+                        &theme,
+                        format!("Could not install Vantage v{}.", release.version),
+                    ))
+                    .child(
+                        overlay_notice(t.diverged.bg, alpha(t.diverged.fg, 0.35), t.diverged.fg)
+                            .debug_selector(|| "update-error".to_string())
+                            .child(error.clone()),
+                    );
+                footer = footer
+                    .child(
+                        crate::ui::secondary_button(&theme, "Later", None)
+                            .debug_selector(|| "update-later".to_string())
+                            .id("update-later")
+                            .on_click(cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx))),
+                    )
+                    .child(
+                        crate::ui::secondary_button(&theme, "Open release page", None)
+                            .debug_selector(|| "update-download".to_string())
+                            .id("update-download")
+                            .on_click(
+                                cx.listener(|this, _e, _w, cx| this.open_update_download(cx)),
+                            ),
+                    )
+                    .child(
+                        crate::ui::primary_button(&theme, "Retry", Some("refresh-cw"))
+                            .debug_selector(|| "update-retry".to_string())
+                            .id("update-retry")
+                            .on_click(
+                                cx.listener(|this, _e, _w, cx| this.start_update_install(cx)),
+                            ),
+                    );
+            }
+            _ => {}
+        }
+
+        if matches!(
+            state,
+            UpdateState::Downloading(_) | UpdateState::Verifying(_) | UpdateState::Installing(_)
+        ) {
+            footer = footer.child(
+                crate::ui::secondary_button(&theme, "Hide", None)
+                    .debug_selector(|| "update-later".to_string())
+                    .id("update-later")
+                    .on_click(cx.listener(|this, _e, _w, cx| this.close_update_dialog(cx))),
+            );
+        }
 
         overlay_backdrop(&theme)
             .on_mouse_down(
@@ -12570,67 +12965,8 @@ impl VantageApp {
                         cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
                     )
                     .child(overlay_header(&theme, title))
-                    .child(
-                        overlay_content()
-                            .child(overlay_body(
-                                &theme,
-                                format!(
-                                    "Vantage v{} is available. You're currently on v{current}.",
-                                    release.version
-                                ),
-                            ))
-                            .child(
-                                div()
-                                    .id("update-notes")
-                                    .max_h(px(240.0))
-                                    .overflow_y_scroll()
-                                    .p(px(12.0))
-                                    .rounded(px(OVERLAY_BOX_RADIUS))
-                                    .bg(t.field)
-                                    .border_1()
-                                    .border_color(t.line)
-                                    .font_family(REPOGLANCE_FONT_SANS)
-                                    .text_size(px(12.5))
-                                    .line_height(px(18.0))
-                                    .text_color(t.text2)
-                                    .whitespace_normal()
-                                    .child(notes),
-                            )
-                            .child(
-                                div()
-                                    .font_family(REPOGLANCE_FONT_MONO)
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.0))
-                                    .text_color(t.muted)
-                                    .truncate()
-                                    .child(release.html_url.clone()),
-                            ),
-                    )
-                    .child(
-                        overlay_footer(&theme)
-                            .child(
-                                crate::ui::secondary_button(&theme, "Later", None)
-                                    .debug_selector(|| "update-later".to_string())
-                                    .id("update-later")
-                                    .on_click(
-                                        cx.listener(|this, _e, _w, cx| {
-                                            this.close_update_dialog(cx)
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                crate::ui::primary_button(
-                                    &theme,
-                                    "Open download page",
-                                    Some("external-link"),
-                                )
-                                .debug_selector(|| "update-download".to_string())
-                                .id("update-download")
-                                .on_click(
-                                    cx.listener(|this, _e, _w, cx| this.open_update_download(cx)),
-                                ),
-                            ),
-                    ),
+                    .child(content)
+                    .child(footer),
             )
     }
 
@@ -16331,6 +16667,7 @@ pub fn expand_home(path: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
 
+    use base64::Engine as _;
     use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
@@ -16889,7 +17226,215 @@ mod tests {
             name: Some(format!("Vantage {version}")),
             notes: "## Features\n\n- A newer release".to_string(),
             html_url: format!("https://github.com/beingbalveer/Vantage/releases/tag/v{version}"),
+            update: None,
         }
+    }
+
+    fn sample_manifest(version: &str) -> crate::updater::UpdateManifest {
+        crate::updater::UpdateManifest {
+            version: crate::update_check::SemVer::parse(version).unwrap(),
+            pub_date: "2026-12-23T00:00:00Z".to_string(),
+            download_url: format!(
+                "https://github.com/beingbalveer/Vantage/releases/download/v{version}/Vantage_{version}_universal.app.zip"
+            ),
+            sha256: "a".repeat(64),
+            signature: base64::engine::general_purpose::STANDARD.encode([0u8; 64]),
+        }
+    }
+
+    fn sample_installable_release(version: &str) -> crate::update_check::ReleaseInfo {
+        let mut release = sample_release(version);
+        release.update = Some(sample_manifest(version));
+        release
+    }
+
+    #[gpui::test]
+    fn update_icon_is_shown_on_overview_and_workbench_only_when_relevant(cx: &mut TestAppContext) {
+        let (app, window) = open_test_window(cx, vec![list_repo("repo-1", "alpha", 0)]);
+        draw(window);
+        assert!(
+            window.debug_bounds("overview-update").is_none(),
+            "no update icon when there is nothing to install"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.update_state = UpdateState::Available(sample_installable_release("9.9.9"));
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("overview-update").is_some(),
+            "the overview header offers an update icon"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = Some("repo-1".to_string());
+                app.active_section = NavSection::Changes;
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("workbench-update").is_some(),
+            "the workbench toolbar mirrors the update icon"
+        );
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.update_state = UpdateState::Failed("offline".to_string());
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(window.debug_bounds("workbench-update").is_none());
+
+        window.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.selected_repo_id = None;
+                app.update_state = UpdateState::ReadyToRestart {
+                    release: sample_installable_release("9.9.9"),
+                    app_path: PathBuf::from("/Applications/Vantage.app"),
+                };
+                cx.notify();
+            });
+        });
+        draw(window);
+        assert!(
+            window.debug_bounds("overview-update").is_some(),
+            "a ready-to-restart update keeps the icon visible"
+        );
+    }
+
+    #[gpui::test]
+    fn update_now_starts_install_and_modal_reaches_restart_prompt(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("update_install_ui");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        let release = sample_installable_release("9.9.9");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_check_result(
+                    Ok(UpdateOutcome::Available {
+                        current: crate::update_check::SemVer::parse("0.0.1").unwrap(),
+                        release,
+                    }),
+                    true,
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("update-install").is_some());
+        assert!(cx.debug_bounds("update-download").is_some());
+        assert!(cx.debug_bounds("update-later").is_some());
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                app.update_install_hook = Some(|app, cx| {
+                    let Some(release) = app.update_state.release().cloned() else {
+                        return;
+                    };
+                    app.apply_update_install_state(UpdateState::Installing(release), cx);
+                });
+            });
+        });
+        let install = cx
+            .debug_bounds("update-install")
+            .expect("Update Now button");
+        cx.simulate_click(install.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(matches!(
+            cx.read(|cx| app.read(cx).update_state.clone()),
+            UpdateState::Installing(_)
+        ));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("update-progress").is_some(),
+            "install progress replaces the available actions"
+        );
+        assert!(cx.debug_bounds("update-install").is_none());
+
+        let release = cx
+            .read(|cx| app.read(cx).update_state.release().cloned())
+            .expect("installing release");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_update_installed(release, PathBuf::from("/Applications/Vantage.app"), cx);
+            });
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("update-restart").is_some(),
+            "ReadyToRestart offers Restart to Update"
+        );
+        assert!(cx.debug_bounds("update-install").is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn failed_update_install_shows_the_error_and_retry_starts_again(cx: &mut TestAppContext) {
+        let dir = temp_state_dir("update_failed_install_ui");
+        let backend = Backend::with_state_path(dir.join("state.json")).unwrap();
+        let app = cx.new(|cx| VantageApp::with_backend(cx, backend));
+        let (_root, cx) = cx.add_window_view(|_window, _cx| RootView::new(app.clone()));
+
+        let release = sample_installable_release("9.9.9");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.update_state = UpdateState::Available(release.clone());
+                app.apply_update_install_failed(
+                    &release,
+                    "update signature verification failed".to_string(),
+                    cx,
+                );
+            });
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("update-error").is_some());
+        assert!(cx.debug_bounds("update-retry").is_some());
+        assert!(cx.debug_bounds("update-download").is_some());
+        assert!(
+            matches!(
+                cx.read(|cx| app.read(cx).update_state.clone()),
+                UpdateState::InstallFailed { error, .. } if error.contains("signature")
+            ),
+            "the failed install state carries the error"
+        );
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                app.update_install_hook = Some(|app, cx| {
+                    let Some(release) = app.update_state.release().cloned() else {
+                        return;
+                    };
+                    app.apply_update_install_state(UpdateState::Verifying(release), cx);
+                });
+            });
+        });
+        let retry = cx.debug_bounds("update-retry").expect("Retry button");
+        cx.simulate_click(retry.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(matches!(
+            cx.read(|cx| app.read(cx).update_state.clone()),
+            UpdateState::Verifying(_)
+        ));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[gpui::test]
