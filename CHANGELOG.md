@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.0](https://github.com/beingbalveer/Vantage/compare/v0.7.0...v0.8.0) (2026-12-28)
+
+
+### Features
+
+* **app:** add signed in-app update installer ([#25](https://github.com/beingbalveer/Vantage/issues/25)) ([4416e19](https://github.com/beingbalveer/Vantage/commit/4416e196020dcd374937ff5662f9fdb9f1cf5124))
+* **overview:** add manual drag ordering and polish overview interactions ([#22](https://github.com/beingbalveer/Vantage/issues/22)) ([da88560](https://github.com/beingbalveer/Vantage/commit/da885600943d730a5fe6f548b24decad94b8cdd0))
+
+
+### Bug Fixes
+
+* **ci:** repair release pipeline and workflow drift ([#24](https://github.com/beingbalveer/Vantage/issues/24)) ([c4f7175](https://github.com/beingbalveer/Vantage/commit/c4f717558bc0001243e95126390f3aa09d1ebc15))
+* **tests:** stabilize flaky git signing and clone cancellation tests ([#15](https://github.com/beingbalveer/Vantage/issues/15)) ([6c16cc6](https://github.com/beingbalveer/Vantage/commit/6c16cc68ed2ef0e884c68f714154fd81c9227247))
+* **text:** render text on macOS with gpui 0.3 ([bd3f42a](https://github.com/beingbalveer/Vantage/commit/bd3f42a0db474e36720c7aedd8ef4496d6672677))
+* **ui:** pass app context to draw clear after gpui 0.3 merge ([1d67d27](https://github.com/beingbalveer/Vantage/commit/1d67d279e22f579c4ebee29941de76e9a3140380))
+
 ## [0.7.0](https://github.com/beingbalveer/Vantage/compare/v0.6.0...v0.7.0) (2026-12-21)
 
 
