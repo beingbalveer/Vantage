@@ -1,6 +1,7 @@
+---
 name: CI
 
-on:
+"on":
   push:
     branches: [main, staging]
   pull_request:
@@ -23,11 +24,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, macos-15-intel]
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
@@ -54,13 +55,13 @@ jobs:
             libvulkan-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable  # yamllint disable-line rule:line-length
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
         with:
           toolchain: stable
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Rust cache
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           workspaces: "."
 
@@ -80,18 +81,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Rust with both Apple targets
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable  # yamllint disable-line rule:line-length
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
         with:
           toolchain: stable
+          components: rustfmt, clippy
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Rust cache
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           workspaces: "."
 
@@ -114,8 +116,46 @@ jobs:
         run: |
           plutil -lint dist/Vantage.app/Contents/Info.plist
           codesign --verify --deep --strict dist/Vantage.app
-          lipo -archs dist/Vantage.app/Contents/MacOS/vantage
+          archs="$(lipo -archs dist/Vantage.app/Contents/MacOS/vantage)"
+          echo "binary architectures: $archs"
+          case " $archs " in
+            *" x86_64 "*) ;;
+            *) echo "::error::universal binary is missing x86_64"; exit 1 ;;
+          esac
+          case " $archs " in
+            *" arm64 "*) ;;
+            *) echo "::error::universal binary is missing arm64"; exit 1 ;;
+          esac
           hdiutil attach -nobrowse -readonly dist/Vantage_*_universal.dmg
           test -d /Volumes/Vantage/Vantage.app
           hdiutil detach /Volumes/Vantage
           (cd dist && shasum -a 256 -c SHA256SUMS)
+
+  workflow-lint:
+    name: Workflow and script lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install yamllint
+        run: |
+          python3 -m venv "$RUNNER_TEMP/yamllint-venv"
+          "$RUNNER_TEMP/yamllint-venv/bin/pip" install --quiet yamllint
+          echo "$RUNNER_TEMP/yamllint-venv/bin" >>"$GITHUB_PATH"
+
+      - name: Lint workflows
+        run: yamllint -c .yamllint.yml .github/workflows
+
+      - name: Check workflow supply-chain security
+        run: ./scripts/check-workflow-security.sh
+
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh scripts/vantage
+
+      - name: Smoke-test update manifest signing
+        run: ./scripts/test-sign-update-manifest.sh

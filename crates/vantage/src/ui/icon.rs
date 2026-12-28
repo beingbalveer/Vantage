@@ -1,5 +1,6 @@
 //! Icon and icon-button primitives.
 
+use crate::ui::DelayedTooltip;
 use std::time::Duration;
 
 use gpui::{
@@ -49,7 +50,7 @@ pub fn icon_button(
         .flex_shrink_0()
         .cursor_pointer()
         .hover(move |s| s.bg(g.hover))
-        .tooltip(label_tooltip(theme, label))
+        .app_tooltip(label_tooltip(theme, label))
         .child(icon(name, IconSize::Md, g.text2))
 }
 

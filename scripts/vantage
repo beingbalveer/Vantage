@@ -12,7 +12,16 @@
 # cargo build (release first). Arguments are passed through unchanged.
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source="${BASH_SOURCE[0]}"
+while [ -L "$source" ]; do
+    dir="$(cd -P "$(dirname "$source")" && pwd)"
+    target="$(readlink "$source")"
+    case "$target" in
+        /*) source="$target" ;;
+        *) source="$dir/$target" ;;
+    esac
+done
+here="$(cd -P "$(dirname "$source")" && pwd)"
 
 if [ -n "${VANTAGE_BIN:-}" ]; then
     bin="$VANTAGE_BIN"

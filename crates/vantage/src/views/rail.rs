@@ -8,6 +8,7 @@ use gpui::{div, prelude::*, px, Context, IntoElement, Styled};
 
 use crate::app::VantageApp;
 use crate::theme::{scaled_px, TextArea};
+use crate::ui::DelayedTooltip;
 use crate::ui::{icon, label_tooltip, IconSize, Txt};
 
 /// The menu shortcut that selects each destination. Mirrors the bindings in
@@ -74,7 +75,7 @@ impl VantageApp {
                         d.border_color(gpui::rgba(0x00000000))
                             .hover(move |s| s.bg(theme.nav_hover_bg))
                     })
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, label.clone()))
                             .into()
                     })
@@ -191,7 +192,7 @@ impl VantageApp {
                             .rounded(px(8.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.nav_hover_bg))
-                            .tooltip(label_tooltip(theme, "Settings · ⌘,"))
+                            .app_tooltip(label_tooltip(theme, "Settings · ⌘,"))
                             .on_click(cx.listener(|this, _e, _w, cx| this.open_settings(cx)))
                             .child(icon("settings", IconSize::Md, theme.icon_idle)),
                     ),

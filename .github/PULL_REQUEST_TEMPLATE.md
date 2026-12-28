@@ -12,6 +12,6 @@
 - [ ] PR title follows Conventional Commits (`feat(ui): add x`) and branch uses an allowed prefix (`docs/WORKFLOW.md`)
 - [ ] My code follows the code style of this project
 - [ ] I have run `cargo fmt --all -- --check`
-- [ ] I have run `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] I have run `cargo test --workspace`
+- [ ] I have run `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- [ ] I have run `cargo test --workspace --locked`
 - [ ] I have added tests that prove my fix is effective or that my feature works

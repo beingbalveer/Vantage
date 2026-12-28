@@ -1,7 +1,7 @@
 ---
 name: Labeler
 
-on:
+"on":
   # GitHub blocks pull_request_target by default on public repositories. This
   # workflow never checks out PR code; it only reads changed file paths and
   # applies labels, so the unprivileged pull_request trigger is sufficient.
@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: labeler-${{ github.event.pull_request.number }}
@@ -21,6 +20,9 @@ jobs:
     name: label
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
     # Fork and Dependabot pull requests receive a read-only GITHUB_TOKEN, so
     # they cannot apply labels; skip them instead of failing the check.
     if: >-
@@ -31,6 +33,6 @@ jobs:
       # Labels are applied from changed file paths only; untrusted PR code is
       # never checked out in this workflow.
       - name: Apply path labels
-        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13  # v7.0.0
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}

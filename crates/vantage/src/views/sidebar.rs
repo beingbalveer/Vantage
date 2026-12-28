@@ -10,6 +10,7 @@ use gpui::{div, prelude::*, px, rgba, Context, Div, IntoElement, MouseButton, St
 use crate::app::{FieldId, VantageApp};
 use crate::model::Repository;
 use crate::theme::{TextArea, FONT_MONO, FONT_SANS, W_MEDIUM};
+use crate::ui::DelayedTooltip;
 use crate::ui::{
     hit_target, icon, label_tooltip, FieldVariant, IconSize, TextTooltip, Txt, HIT_TARGET_MIN,
 };
@@ -93,7 +94,7 @@ impl VantageApp {
                             .rounded(px(5.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.panel))
-                            .tooltip(label_tooltip(theme, "Add repository"))
+                            .app_tooltip(label_tooltip(theme, "Add repository"))
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.open_add_modal(cx);
                             }))
@@ -103,7 +104,7 @@ impl VantageApp {
 
         header = header.child(self.render_group_strip(cx));
 
-        if self.is_adding_group {
+        if self.is_adding_group && self.workbench_open() {
             header = header.child(
                 div()
                     .flex()
@@ -174,7 +175,7 @@ impl VantageApp {
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.panel))
-                .tooltip(label_tooltip(theme, "New group"))
+                .app_tooltip(label_tooltip(theme, "New group"))
                 .on_click(cx.listener(|this, _e, _w, cx| this.toggle_new_group(cx)))
                 .child(icon("plus", IconSize::Xxs, theme.icon_idle)),
         )
@@ -230,7 +231,7 @@ impl VantageApp {
                     .fg(theme.text_meta)
                     .hover(move |s| s.bg(theme.panel).fg(theme.text_app))
             })
-            .tooltip(move |_window, cx| {
+            .app_tooltip(move |_window, cx| {
                 cx.new(|_| TextTooltip::new(theme, tooltip_text.clone()))
                     .into()
             })
@@ -253,7 +254,7 @@ impl VantageApp {
                     .cursor_pointer()
                     .opacity(0.55)
                     .hover(move |s| s.bg(theme.row_hover_bg).opacity(1.0))
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| TextTooltip::new(theme, remove_label.clone()))
                             .into()
                     })

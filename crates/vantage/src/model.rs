@@ -277,6 +277,13 @@ pub struct Repository {
     /// repository's details, not during the overview scan.
     pub stash_count: usize,
     pub current_branch: String,
+    /// Number of local branches. Loaded during the overview scan so the tile
+    /// chip never depends on opening the details drawer.
+    pub branch_count: usize,
+    /// Total checkouts sharing this repository (main plus linked worktrees).
+    /// Loaded during the overview scan so the tile chip never depends on the
+    /// details drawer.
+    pub worktree_count: usize,
     /// `None` when git has no usable `user.name` / `user.email` here, which
     /// also means a commit would fail. Loaded with the selected repository's
     /// details.
@@ -453,6 +460,8 @@ mod tests {
             has_remote,
             stash_count: 0,
             current_branch: "main".to_string(),
+            branch_count: 0,
+            worktree_count: 0,
             author: None,
             sync_state: RepoSyncState::Ahead,
             operation: None,

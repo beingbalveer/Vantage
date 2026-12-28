@@ -1,6 +1,7 @@
+---
 name: Release
 
-on:
+"on":
   push:
     tags:
       - "v*"
@@ -32,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
@@ -115,7 +116,7 @@ jobs:
           exit 1
 
       - name: Install Rust with both Apple targets
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # yamllint disable-line rule:line-length
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
         with:
           toolchain: stable
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -169,7 +170,16 @@ jobs:
         run: |
           plutil -lint dist/Vantage.app/Contents/Info.plist
           codesign --verify --deep --strict --verbose=2 dist/Vantage.app
-          lipo -archs dist/Vantage.app/Contents/MacOS/vantage
+          archs="$(lipo -archs dist/Vantage.app/Contents/MacOS/vantage)"
+          echo "binary architectures: $archs"
+          case " $archs " in
+            *" x86_64 "*) ;;
+            *) echo "::error::universal binary is missing x86_64"; exit 1 ;;
+          esac
+          case " $archs " in
+            *" arm64 "*) ;;
+            *) echo "::error::universal binary is missing arm64"; exit 1 ;;
+          esac
           hdiutil attach -nobrowse -readonly dist/Vantage_*_universal.dmg
           test -d /Volumes/Vantage/Vantage.app
           hdiutil detach /Volumes/Vantage
@@ -180,9 +190,93 @@ jobs:
             echo "::warning::Preview build: skipping spctl; Gatekeeper may reject this build"
           fi
 
+      # latest.json is signed with the Ed25519 update key and points at the
+      # exact zip that was just verified. Both the signed and preview paths
+      # publish it; a missing key or signing error fails the release.
+      - name: Generate and verify the update manifest
+        env:
+          UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_SIGNING_PRIVATE_KEY }}
+          TAG: ${{ steps.release-tag.outputs.tag }}
+          VERSION: ${{ steps.release-tag.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "${UPDATE_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "::error::UPDATE_SIGNING_PRIVATE_KEY secret is missing; cannot sign latest.json"
+            exit 1
+          fi
+          zip="dist/Vantage_${VERSION}_universal.app.zip"
+          if [ ! -f "$zip" ]; then
+            echo "::error::missing $zip; cannot build the update manifest"
+            exit 1
+          fi
+
+          sha256="$(shasum -a 256 "$zip" | awk '{print $1}')"
+          download_url="https://github.com/${REPO}/releases/download/${TAG}/Vantage_${VERSION}_universal.app.zip"
+
+          key_file="$(mktemp)"
+          trap 'rm -f "$key_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$UPDATE_SIGNING_PRIVATE_KEY" >"$key_file"
+
+          if ! node scripts/sign-update-manifest.mjs \
+            --version "$VERSION" \
+            --download-url "$download_url" \
+            --sha256 "$sha256" \
+            --private-key-file "$key_file" \
+            --out dist/latest.json; then
+            echo "::error::failed to sign latest.json with UPDATE_SIGNING_PRIVATE_KEY"
+            exit 1
+          fi
+          rm -f "$key_file"
+
+          SHA256="$sha256" DOWNLOAD_URL="$download_url" node - dist/latest.json <<'NODE'
+          const fs = require("node:fs");
+          const crypto = require("node:crypto");
+          const manifest = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const keys = ["version", "pub_date", "download_url", "sha256", "signature"];
+          for (const key of keys) {
+            if (typeof manifest[key] !== "string" || manifest[key] === "") {
+              throw new Error("latest.json is missing " + key);
+            }
+          }
+          if (manifest.version !== process.env.VERSION) {
+            throw new Error("latest.json version does not match " + process.env.VERSION);
+          }
+          if (manifest.download_url !== process.env.DOWNLOAD_URL) {
+            throw new Error("latest.json download_url is wrong");
+          }
+          if (manifest.sha256 !== process.env.SHA256) {
+            throw new Error("latest.json sha256 does not match the app zip");
+          }
+          if (!/^[0-9a-f]{64}$/.test(manifest.sha256)) {
+            throw new Error("latest.json sha256 is not lowercase hex");
+          }
+          if (Number.isNaN(Date.parse(manifest.pub_date))) {
+            throw new Error("latest.json pub_date is not a valid RFC3339 timestamp");
+          }
+          const rawKey = Buffer.from(
+            "9vDtZSD0YMmJ/GsLkwiTLduZRLKOscaeCp1i9lvVMQ8=",
+            "base64",
+          );
+          const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+          const publicKey = crypto.createPublicKey({
+            key: Buffer.concat([spkiPrefix, rawKey]),
+            format: "der",
+            type: "spki",
+          });
+          const payload =
+            `${manifest.version}\n${manifest.download_url}\n${manifest.sha256}`;
+          const signature = Buffer.from(manifest.signature, "base64");
+          if (!crypto.verify(null, Buffer.from(payload, "utf8"), publicKey, signature)) {
+            throw new Error("latest.json signature does not match the embedded key");
+          }
+          console.log(`latest.json verified for Vantage ${manifest.version}`);
+          NODE
+
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_MODE: ${{ steps.signing-policy.outputs.mode }}
           TAG: ${{ steps.release-tag.outputs.tag }}
         run: |
@@ -196,41 +290,77 @@ jobs:
           > Homebrew cask; use the latest stable release instead.
           EOF
             title="Vantage $TAG (preview, not notarized)"
-            args=(--notes-file release-notes.md --prerelease --latest=false)
-            assets=(dist/Vantage_*_universal.dmg dist/Vantage_*_universal.app.zip dist/SHA256SUMS)
+            assets=(dist/Vantage_*_universal.dmg \
+              dist/Vantage_*_universal.app.zip \
+              dist/SHA256SUMS \
+              dist/latest.json)
           else
             title="Vantage $TAG"
-            args=(--generate-notes)
-            assets=(dist/Vantage_*_universal.dmg dist/Vantage_*_universal.app.zip dist/SHA256SUMS dist/vantage.rb)
+            assets=(dist/Vantage_*_universal.dmg \
+              dist/Vantage_*_universal.app.zip \
+              dist/SHA256SUMS \
+              dist/vantage.rb \
+              dist/latest.json)
           fi
-          # release-please creates the GitHub Release (with changelog notes)
-          # when it tags a release, before this workflow runs. Reuse that
-          # release and upload/replace assets instead of failing on create.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "GitHub Release $TAG already exists; uploading assets"
+
+          # release-please creates the GitHub Release as a draft together with
+          # the tag. Reuse that draft when present; otherwise create a draft so
+          # every asset is uploaded before the release becomes public.
+          is_draft=true
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$TAG" --repo "$GH_REPO" \
+              --json isDraft --jq '.isDraft')"
+            echo "GitHub Release $TAG already exists (draft=$is_draft); updating"
             if [ "$RELEASE_MODE" = "adhoc" ]; then
-              gh release edit "$TAG" \
+              gh release edit "$TAG" --repo "$GH_REPO" \
                 --title "$title" \
                 --notes-file release-notes.md \
                 --prerelease \
                 --latest=false
             else
-              gh release edit "$TAG" \
+              gh release edit "$TAG" --repo "$GH_REPO" \
                 --title "$title" \
-                --prerelease=false \
-                --latest
+                --prerelease=false
             fi
-            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" \
-              --title "$title" \
-              "${args[@]}" \
-              "${assets[@]}"
+            echo "Creating draft GitHub Release $TAG"
+            if [ "$RELEASE_MODE" = "adhoc" ]; then
+              gh release create "$TAG" --repo "$GH_REPO" --draft \
+                --title "$title" \
+                --notes-file release-notes.md \
+                --prerelease \
+                --latest=false
+            else
+              gh release create "$TAG" --repo "$GH_REPO" --draft \
+                --title "$title" \
+                --generate-notes
+            fi
+          fi
+
+          gh release upload "$TAG" --repo "$GH_REPO" "${assets[@]}" --clobber
+
+          # Publish only after every artifact (including latest.json) uploaded.
+          if [ "$RELEASE_MODE" = "adhoc" ]; then
+            if [ "$is_draft" = "true" ]; then
+              gh release edit "$TAG" --repo "$GH_REPO" \
+                --draft=false --prerelease --latest=false
+            else
+              gh release edit "$TAG" --repo "$GH_REPO" \
+                --prerelease --latest=false
+            fi
+          else
+            if [ "$is_draft" = "true" ]; then
+              gh release edit "$TAG" --repo "$GH_REPO" --draft=false --latest
+            else
+              gh release edit "$TAG" --repo "$GH_REPO" \
+                --prerelease=false --latest
+            fi
           fi
 
       # Keeps the in-repo cask pinned to the build that was just published.
-      # A no-op when main already moved past this tag. Never runs for an ad-hoc
-      # preview: the stable cask stays on the last notarized release.
+      # The update is based on origin/main so a moved main never causes a
+      # non-fast-forward push. Never runs for an ad-hoc preview: the stable
+      # cask stays on the last notarized release.
       - name: Sync the cask back to main
         if: steps.signing-policy.outputs.mode == 'signed'
         continue-on-error: true
@@ -242,20 +372,71 @@ jobs:
           tag="$TAG"
           version="${tag#v}"
           if [ "$HAS_PAT" != "true" ]; then
-            echo "::warning::RELEASE_PLEASE_TOKEN is not set; GITHUB_TOKEN cannot bypass protected main. The cask push may be rejected; configure RELEASE_PLEASE_TOKEN or open a cask update PR."
+            echo "::warning::RELEASE_PLEASE_TOKEN is not set; GITHUB_TOKEN cannot"
+            echo "::warning::bypass protected main. The cask push may be rejected;"
+            echo "::warning::configure RELEASE_PLEASE_TOKEN or open a cask update PR."
           fi
           gh auth setup-git
           git fetch --no-tags origin main
+
           if git show origin/main:Casks/vantage.rb 2>/dev/null \
-            | grep -F "version \"$version\"" >/dev/null; then
-            echo "main already pins $version; skipping cask update"
+            | cmp -s - dist/vantage.rb; then
+            echo "main already has the generated cask; skipping cask update"
             exit 0
           fi
+
+          cask_sha() {
+            sed -n 's/^  sha256 "\(.*\)"/\1/p' "$1" | head -1
+          }
+          cask_version() {
+            sed -n 's/^  version "\(.*\)"/\1/p' "$1" | head -1
+          }
+          generated_sha="$(cask_sha dist/vantage.rb)"
+          main_cask="$(mktemp)"
+          trap 'rm -f "$main_cask"' EXIT
+          if git show origin/main:Casks/vantage.rb >"$main_cask" 2>/dev/null; then
+            main_sha="$(cask_sha "$main_cask")"
+            main_version="$(cask_version "$main_cask")"
+          else
+            main_sha=""
+            main_version=""
+          fi
+          rm -f "$main_cask"
+
+          # Never downgrade the cask: skip when main already points at the same
+          # checksum with the same or a newer version.
+          version_ge() {
+            local IFS='.'
+            local -a left right
+            left=($1)
+            right=($2)
+            local i x y
+            for ((i = 0; i < ${#left[@]} || i < ${#right[@]}; i++)); do
+              x="${left[i]:-0}"
+              y="${right[i]:-0}"
+              if ((10#$x > 10#$y)); then return 0; fi
+              if ((10#$x < 10#$y)); then return 1; fi
+            done
+            return 0
+          }
+          if [ -n "$generated_sha" ] && [ "$main_sha" = "$generated_sha" ] \
+            && [ -n "$main_version" ] \
+            && version_ge "$main_version" "$version"; then
+            echo "main already pins $main_version with this checksum; skipping cask update"
+            exit 0
+          fi
+          if [ -n "$main_version" ] && [ "$main_version" != "$version" ] \
+            && version_ge "$main_version" "$version"; then
+            echo "main already pins newer release $main_version; skipping cask update"
+            exit 0
+          fi
+
+          git checkout -B cask-sync origin/main
           mkdir -p Casks
           cp dist/vantage.rb Casks/vantage.rb
           git add Casks/vantage.rb
           if git diff --cached --quiet -- Casks/vantage.rb; then
-            echo "cask already current"
+            echo "cask already current on main"
             exit 0
           fi
           bot="41898282+github-actions[bot]@users.noreply.github.com"

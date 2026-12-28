@@ -137,7 +137,9 @@ impl CheckoutDefault {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SortOrder {
+    /// The order the user arranged by dragging cards.
     #[default]
+    Manual,
     Recent,
     Name,
     Changes,
@@ -402,7 +404,7 @@ impl Default for UiSettings {
             version: SETTINGS_VERSION,
             theme: ThemeChoice::System,
             default_view: DefaultView::Overview,
-            sort: SortOrder::Recent,
+            sort: SortOrder::Manual,
             sidebar_collapsed: false,
             sidebar_width: 256.0,
             auto_fetch_minutes: DEFAULT_AUTO_FETCH_MINUTES,
@@ -598,7 +600,7 @@ mod tests {
         let settings = UiSettings::default();
         assert_eq!(settings.theme, ThemeChoice::System);
         assert_eq!(settings.default_view, DefaultView::Overview);
-        assert_eq!(settings.sort, SortOrder::Recent);
+        assert_eq!(settings.sort, SortOrder::Manual);
         assert_eq!(settings.auto_fetch_minutes, 5);
         assert!(settings.fetch_on_launch);
         assert!(!settings.check_for_updates_on_launch);

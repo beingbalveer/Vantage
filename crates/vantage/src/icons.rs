@@ -45,6 +45,7 @@ icons! {
     "cloud-up" => "cloud-up.svg",
     "cloud-x" => "cloud-x.svg",
     "copy" => "copy.svg",
+    "download" => "download.svg",
     "external-link" => "external-link.svg",
     "eye" => "eye.svg",
     "file-diff" => "file-diff.svg",

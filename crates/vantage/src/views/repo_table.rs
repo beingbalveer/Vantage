@@ -9,6 +9,7 @@ use crate::app::{FieldId, SummaryFilter, VantageApp, REPO_LIST_KEY_CONTEXT};
 use crate::model::RepoSyncState;
 use crate::theme::{alpha, Theme};
 use crate::ui::focus::focus_ring;
+use crate::ui::DelayedTooltip;
 use crate::ui::{
     hit_target, icon, label_tooltip, status_badges, BadgeDensity, FieldVariant, IconSize,
 };
@@ -448,7 +449,7 @@ impl VantageApp {
                             .mono_xs()
                             .fg(theme.text_meta)
                             .truncate()
-                            .tooltip(move |_window, cx| {
+                            .app_tooltip(move |_window, cx| {
                                 cx.new(|_| crate::ui::TextTooltip::new(theme, tip.clone()))
                                     .into()
                             })
@@ -599,7 +600,7 @@ impl VantageApp {
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.nav_hover_bg))
-                    .tooltip(label_tooltip(theme, "Clear search"))
+                    .app_tooltip(label_tooltip(theme, "Clear search"))
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         this.clear_repo_search(cx);
                     }))

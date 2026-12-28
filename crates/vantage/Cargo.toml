@@ -11,7 +11,7 @@ gpui = "0.3.0"
 # gpui_platform only wires the real CoreText text system into the macOS backend
 # when its `font-kit` feature is on; without it every glyph is a no-op and the
 # UI renders no text at all.
-gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 vantage-core = { path = "../vantage-core" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -21,6 +21,12 @@ dirs = "6"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 chrono = { version = "0.4", features = ["serde"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "tracing-log"] }
+# Release manifest verification and archive hashing for in-app updates.
+base64 = "0.23"
+ed25519-dalek = "3"
+sha2 = "0.11"
+# Strict HTTPS/host validation for update URLs.
+url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

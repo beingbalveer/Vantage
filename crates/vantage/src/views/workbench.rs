@@ -23,6 +23,7 @@ use crate::theme::{
     alpha, scaled_px, RepoglanceTokens, StatusPair, TextArea, Theme, REPOGLANCE_FONT_MONO,
     REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM, W_SEMIBOLD,
 };
+use crate::ui::DelayedTooltip;
 use crate::ui::{icon, label_tooltip, spinner, FieldVariant, IconSize, Txt};
 use crate::views::diff_search::{file_matches_filter, DiffMatch, Highlight};
 use crate::views::diff_syntax::{highlighted_runs, Language, TokenKind};
@@ -191,7 +192,7 @@ impl VantageApp {
             .medium()
             .fg(t.text_primary)
             .hover(move |s| s.bg(t.hover))
-            .tooltip(label_tooltip(theme, "Back to all repositories (Esc)"))
+            .app_tooltip(label_tooltip(theme, "Back to all repositories (Esc)"))
             .on_click(cx.listener(|this, _e, _w, cx| {
                 this.workbench_prs_tab = false;
                 this.select_section(NavSection::Overview, cx);
@@ -249,7 +250,7 @@ impl VantageApp {
             .when(!crumb_is_detached, |d| {
                 d.cursor_pointer()
                     .hover(move |s| s.bg(t.hover))
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, crumb_tooltip.clone()))
                             .into()
                     })
@@ -418,7 +419,7 @@ impl VantageApp {
             fetch = fetch
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.hover))
-                .tooltip(label_tooltip(theme, "Fetch origin"))
+                .app_tooltip(label_tooltip(theme, "Fetch origin"))
                 .on_click(cx.listener(|this, _e, _w, cx| this.fetch_selected(cx)));
         } else {
             fetch = fetch
@@ -427,7 +428,7 @@ impl VantageApp {
                 } else {
                     0.55
                 })
-                .tooltip(label_tooltip(theme, "Fetch origin"));
+                .app_tooltip(label_tooltip(theme, "Fetch origin"));
         }
 
         let pull_color = if behind > 0 {
@@ -483,13 +484,13 @@ impl VantageApp {
             pull = pull
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.hover))
-                .tooltip(move |_window, cx| {
+                .app_tooltip(move |_window, cx| {
                     cx.new(|_| crate::ui::TextTooltip::new(theme, pull_tip.clone()))
                         .into()
                 })
                 .on_click(cx.listener(|this, _e, _w, cx| this.pull_selected(cx)));
         } else {
-            pull = pull.tooltip(move |_window, cx| {
+            pull = pull.app_tooltip(move |_window, cx| {
                 cx.new(|_| crate::ui::TextTooltip::new(theme, pull_tip.clone()))
                     .into()
             });
@@ -545,13 +546,13 @@ impl VantageApp {
             push = push
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.hover))
-                .tooltip(move |_window, cx| {
+                .app_tooltip(move |_window, cx| {
                     cx.new(|_| crate::ui::TextTooltip::new(theme, push_tip.clone()))
                         .into()
                 })
                 .on_click(cx.listener(|this, _e, _w, cx| this.push_selected(cx)));
         } else {
-            push = push.tooltip(move |_window, cx| {
+            push = push.app_tooltip(move |_window, cx| {
                 cx.new(|_| crate::ui::TextTooltip::new(theme, push_tip.clone()))
                     .into()
             });
@@ -569,7 +570,7 @@ impl VantageApp {
                 .rounded(px(SEGMENT_RADIUS))
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.hover))
-                .tooltip(label_tooltip(theme, "Pull with rebase (⌘⌥P)"))
+                .app_tooltip(label_tooltip(theme, "Pull with rebase (⌘⌥P)"))
                 .child(icon("git-merge", IconSize::Xs, t.text_secondary))
                 .on_click(cx.listener(|this, _e, _w, cx| this.pull_selected_with_rebase(cx)))
         });
@@ -637,6 +638,24 @@ impl VantageApp {
             }),
         );
 
+        let update = self.update_state.update_tooltip().map(|tooltip| {
+            div()
+                .id("workbench-update")
+                .debug_selector(|| "workbench-update".to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(7.0))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.sidebar))
+                .app_tooltip(crate::ui::text_tooltip(theme, tooltip))
+                .on_click(cx.listener(|this, _e, _w, cx| this.open_update_dialog(cx)))
+                .child(icon("download", IconSize::Sm, t.text_secondary))
+        });
+
         div()
             .debug_selector(|| "workbench-toolbar".to_string())
             .relative()
@@ -680,6 +699,7 @@ impl VantageApp {
             .child(nav)
             .child(div().flex_1().min_w(px(8.0)))
             .child(seg)
+            .when_some(update, |toolbar, update| toolbar.child(update))
             .child(terminal)
             .child(github)
             .child(more)
@@ -822,7 +842,7 @@ impl VantageApp {
                         .rounded(px(5.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.surface_subtle))
-                        .tooltip(label_tooltip(self.theme, "Clear filter"))
+                        .app_tooltip(label_tooltip(self.theme, "Clear filter"))
                         .child(icon("x", IconSize::Xs, t.text_secondary))
                         .on_click(cx.listener(|this, _e, _w, cx| this.clear_changes_filter(cx))),
                 )
@@ -1082,7 +1102,7 @@ impl VantageApp {
             })
             .when(!selected, move |d| d.hover(move |s| s.bg(t.row_hover)))
             .cursor_pointer()
-            .tooltip(move |_window, cx| {
+            .app_tooltip(move |_window, cx| {
                 cx.new(|_| crate::ui::TextTooltip::new(theme, tooltip_path.clone()))
                     .into()
             })
@@ -1556,7 +1576,7 @@ impl VantageApp {
                 t.text_secondary
             })
             .hover(move |s| s.bg(t.hover))
-            .tooltip(label_tooltip(
+            .app_tooltip(label_tooltip(
                 theme,
                 if staged { "Unstage file" } else { "Stage file" },
             ))
@@ -1749,7 +1769,7 @@ impl VantageApp {
                     "Unified",
                     current_view == DiffView::Unified,
                 )
-                .tooltip(label_tooltip(theme, "One-column unified diff"))
+                .app_tooltip(label_tooltip(theme, "One-column unified diff"))
                 .on_click(
                     cx.listener(|this, _e, _w, cx| this.set_diff_view(DiffView::Unified, cx)),
                 ),
@@ -1761,7 +1781,7 @@ impl VantageApp {
                     "Split",
                     current_view == DiffView::Split,
                 )
-                .tooltip(label_tooltip(theme, "Side-by-side split diff"))
+                .app_tooltip(label_tooltip(theme, "Side-by-side split diff"))
                 .on_click(cx.listener(|this, _e, _w, cx| this.set_diff_view(DiffView::Split, cx))),
             );
 
@@ -1771,7 +1791,7 @@ impl VantageApp {
             "Whitespace",
             options.ignore_whitespace,
         )
-        .tooltip(label_tooltip(theme, "Ignore whitespace-only changes (-w)"))
+        .app_tooltip(label_tooltip(theme, "Ignore whitespace-only changes (-w)"))
         .on_click(cx.listener(|this, _e, _w, cx| this.toggle_diff_ignore_whitespace(cx)));
 
         let mut context_chips = div().flex().items_center().gap(px(2.0));
@@ -1782,7 +1802,7 @@ impl VantageApp {
                 context.label(),
                 options.context == context,
             )
-            .tooltip(label_tooltip(theme, context_tooltip(context)))
+            .app_tooltip(label_tooltip(theme, context_tooltip(context)))
             .on_click(cx.listener(move |this, _e, _w, cx| this.set_diff_context(context, cx)));
             context_chips = context_chips.child(chip);
         }
@@ -2225,7 +2245,7 @@ impl VantageApp {
                 )
                 .medium()
                 .fg(apply_color)
-                .tooltip(label_tooltip(
+                .app_tooltip(label_tooltip(
                     theme,
                     if file.staged {
                         "Unstage the selected lines"
@@ -2262,7 +2282,7 @@ impl VantageApp {
                     )
                     .medium()
                     .fg(t.diverged.fg)
-                    .tooltip(label_tooltip(theme, "Discard the selected lines"))
+                    .app_tooltip(label_tooltip(theme, "Discard the selected lines"))
                     .on_click(cx.listener(|this, _e, _w, cx| this.ask_discard_selected_lines(cx)))
                     .child(icon("circle-x", IconSize::Xs, t.diverged.fg))
                     .child("Discard"),
@@ -2281,7 +2301,7 @@ impl VantageApp {
                 .rounded(px(SEGMENT_RADIUS))
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.hover))
-                .tooltip(label_tooltip(theme, "Clear the selection"))
+                .app_tooltip(label_tooltip(theme, "Clear the selection"))
                 .on_click(cx.listener(|this, _e, _w, cx| this.clear_line_selection(cx)))
                 .child(icon("x", IconSize::Xs, t.text_muted)),
         );
@@ -2466,7 +2486,7 @@ impl VantageApp {
             .whitespace_nowrap()
             .cursor_pointer()
             .hover(move |s| s.bg(alpha(t.accent_primary, 0.18)))
-            .tooltip(label_tooltip(theme, "Select this hunk's changed lines"))
+            .app_tooltip(label_tooltip(theme, "Select this hunk's changed lines"))
             .on_click(cx.listener(move |this, _e, _w, cx| this.click_diff_hunk(index, cx)))
             .child(
                 div()
@@ -3201,7 +3221,7 @@ impl VantageApp {
                 let checkout_tip = format!("Check out {display_name}");
                 row = row
                     .cursor_pointer()
-                    .tooltip(move |_window, cx| {
+                    .app_tooltip(move |_window, cx| {
                         cx.new(|_| crate::ui::TextTooltip::new(theme, checkout_tip.clone()))
                             .into()
                     })
@@ -3981,7 +4001,7 @@ fn topbar_icon_button(
         .flex_shrink_0()
         .cursor_pointer()
         .hover(move |s| s.bg(t.sidebar))
-        .tooltip(label_tooltip(theme, label))
+        .app_tooltip(label_tooltip(theme, label))
         .child(icon(name, IconSize::Sm, t.text_secondary))
 }
 
@@ -4005,7 +4025,7 @@ fn toolbar_icon_button(
         .rounded(px(7.0))
         .cursor_pointer()
         .hover(move |s| s.bg(t.surface_subtle))
-        .tooltip(label_tooltip(theme, label))
+        .app_tooltip(label_tooltip(theme, label))
         .child(icon(name, IconSize::Sm, t.text_secondary))
 }
 
@@ -4124,7 +4144,7 @@ fn diff_step_button(
         .rounded(px(6.0))
         .cursor_pointer()
         .hover(move |s| s.bg(t.surface_subtle))
-        .tooltip(label_tooltip(theme, label))
+        .app_tooltip(label_tooltip(theme, label))
         .child(icon(name, IconSize::Xs, t.text_secondary))
 }
 

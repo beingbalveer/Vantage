@@ -20,6 +20,7 @@ mod text;
 mod theme;
 mod ui;
 mod update_check;
+mod updater;
 mod views;
 mod watcher;
 

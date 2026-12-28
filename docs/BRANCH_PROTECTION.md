@@ -45,7 +45,7 @@ Both enforce:
   - allowed merge methods: `merge` and `squash`.
 - `required_status_checks` — checks must pass, branch need not be up to date:
   - `Check & Test (ubuntu-latest)`
-  - `Check & Test (macos-15)`
+  - `Check & Test (macos-15-intel)`
   - `Package app (macos-15)`
   - `pr-title`
 
@@ -139,7 +139,7 @@ gh api "repos/$REPO/rulesets/$ID" |
   jq '.rules |= map(if .type == "required_status_checks" then
         .parameters.required_status_checks = [
           {"context": "Check & Test (ubuntu-latest)"},
-          {"context": "Check & Test (macos-15)"},
+          {"context": "Check & Test (macos-15-intel)"},
           {"context": "Package app (macos-15)"},
           {"context": "pr-title"}
         ] else . end)' |

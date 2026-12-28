@@ -14,13 +14,15 @@
 //! of incoming commits.
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Div, IntoElement, MouseButton, Rgba, Stateful, Styled,
+    div, ease_out_quint, prelude::*, px, Animation, AnimationExt, AnyElement, Context, Div,
+    ElementId, IntoElement, MouseButton, Rgba, SharedString, Stateful, Styled,
 };
 
-use crate::app::{FieldId, RepoOp, VantageApp};
+use crate::app::{FieldId, RepoDrawerMode, RepoOp, VantageApp};
 use crate::icons::icon;
 use crate::model::{
-    file_status_code, ChangedFile, CommitEntry, FileChangeStatus, RepoSyncState, Repository,
+    file_status_code, BranchInfo, ChangedFile, CommitEntry, FileChangeStatus, RepoSyncState,
+    Repository,
 };
 use crate::theme::{
     RepoglanceTokens, StatusPair, REPOGLANCE_FONT_MONO, REPOGLANCE_FONT_SANS, W_BOLD, W_MEDIUM,
@@ -52,50 +54,85 @@ impl VantageApp {
             .pt(px(16.0))
             .pb(px(24.0));
 
-        // Local changes lead the drawer when the working tree is dirty, so the
-        // composer stays visible without scrolling past history.
-        if !repo.uncommitted_files.is_empty() {
-            let count = repo.uncommitted_files.len();
-            let mut section = drawer_section(t, format!("LOCAL CHANGES · {count}"));
-            for file in &repo.uncommitted_files {
-                section = section.child(drawer_file_row(t, file));
+        match self.repo_drawer_mode {
+            RepoDrawerMode::Changes => {
+                if repo.uncommitted_files.is_empty() {
+                    body = body.child(
+                        drawer_section(t, "LOCAL CHANGES".to_string()).child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(t.muted)
+                                .child("No local changes"),
+                        ),
+                    );
+                } else {
+                    let count = repo.uncommitted_files.len();
+                    let mut section = drawer_section(t, format!("LOCAL CHANGES · {count}"));
+                    for file in &repo.uncommitted_files {
+                        section = section.child(drawer_file_row(t, file));
+                    }
+                    section = section.child(self.drawer_composer(&repo, t, cx));
+                    body = body.child(section);
+                }
             }
-            section = section.child(self.drawer_composer(&repo, t, cx));
-            body = body.child(section);
-        }
-
-        body = body.child(self.drawer_sync_banner(&repo, t, cx));
-
-        // The log splits into commits no remote has yet and everything else.
-        // The per-row check is the source of truth: history can interleave a
-        // pushed commit between two local ones.
-        let (unpushed, pushed): (Vec<&CommitEntry>, Vec<&CommitEntry>) = repo
-            .recent_commits
-            .iter()
-            .partition(|commit| repo.commit_is_local_only(commit));
-
-        if !unpushed.is_empty() {
-            let section = drawer_section(t, format!("NOT YET PUSHED · {}", unpushed.len())).child(
-                drawer_commit_list(
-                    t,
-                    unpushed
-                        .into_iter()
-                        .map(|commit| drawer_commit_row(t, "arrow-up", t.ahead.fg, commit)),
-                ),
-            );
-            body = body.child(section);
-        }
-
-        if !pushed.is_empty() {
-            let section = drawer_section(t, format!("RECENT COMMITS · {}", pushed.len())).child(
-                drawer_commit_list(
-                    t,
-                    pushed
-                        .into_iter()
-                        .map(|commit| drawer_commit_row(t, "git-commit", t.muted, commit)),
-                ),
-            );
-            body = body.child(section);
+            RepoDrawerMode::Branches => {
+                let branch_total = repo.branches.len().max(repo.branch_count);
+                if repo.branches.is_empty() {
+                    body = body.child(
+                        drawer_section(t, format!("BRANCHES · {branch_total}")).child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(t.muted)
+                                .child(if branch_total > 0 {
+                                    "Loading branches…"
+                                } else {
+                                    "No branches"
+                                }),
+                        ),
+                    );
+                } else {
+                    body = body.child(render_branch_list(
+                        t,
+                        &repo.branches,
+                        &repo.id,
+                        "repo-drawer",
+                        false,
+                        cx,
+                    ));
+                }
+            }
+            RepoDrawerMode::Worktrees => {
+                let total = repo.worktrees.len().max(repo.worktree_count);
+                if repo.worktrees.is_empty() {
+                    body = body.child(
+                        drawer_section(t, format!("WORKTREES · {total}")).child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(t.muted)
+                                .child(if total > 1 {
+                                    "Loading worktrees…"
+                                } else {
+                                    "No linked worktrees"
+                                }),
+                        ),
+                    );
+                } else {
+                    let mut worktrees = drawer_section(t, format!("WORKTREES · {}", total))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    for worktree in &repo.worktrees {
+                        worktrees = worktrees.child(drawer_worktree_row(t, worktree, cx));
+                    }
+                    body = body.child(worktrees);
+                }
+            }
         }
 
         div()
@@ -106,7 +143,7 @@ impl VantageApp {
             .min_w(px(0.0))
             .min_h(px(0.0))
             .overflow_hidden()
-            .bg(t.win)
+            .bg(t.tile)
             .text_color(t.text)
             .font_family(REPOGLANCE_FONT_SANS)
             .text_size(px(13.0))
@@ -135,7 +172,7 @@ impl VantageApp {
             .pr(px(16.0))
             .pb(px(14.0))
             .pl(px(20.0))
-            .bg(t.tool)
+            .bg(t.tile)
             .border_b_1()
             .border_color(t.line)
             .child(
@@ -176,7 +213,7 @@ impl VantageApp {
                                     .child(icon("git-branch", 13.0, t.muted))
                                     .child(
                                         div()
-                                            .font_family(REPOGLANCE_FONT_MONO)
+                                            .font_family(REPOGLANCE_FONT_SANS)
                                             .text_size(px(11.5))
                                             .truncate()
                                             .child(branch),
@@ -220,6 +257,7 @@ impl VantageApp {
     }
 
     /// Remote-sync summary with the Pull / Push actions that really apply.
+    #[allow(dead_code)]
     fn drawer_sync_banner(
         &mut self,
         repo: &Repository,
@@ -675,7 +713,7 @@ fn drawer_missing(t: RepoglanceTokens) -> AnyElement {
         .items_center()
         .justify_center()
         .size_full()
-        .bg(t.win)
+        .bg(t.tile)
         .text_color(t.muted)
         .font_family(REPOGLANCE_FONT_SANS)
         .text_size(px(13.0))
@@ -695,6 +733,7 @@ fn drawer_section(t: RepoglanceTokens, title: String) -> Div {
 }
 
 /// Stack commit rows in one bordered card with a thin divider between rows.
+#[allow(dead_code)]
 fn drawer_commit_list(t: RepoglanceTokens, rows: impl Iterator<Item = Div>) -> Div {
     let mut list = div()
         .flex()
@@ -713,6 +752,293 @@ fn drawer_commit_list(t: RepoglanceTokens, rows: impl Iterator<Item = Div>) -> D
     list
 }
 
+/// Shared branch list used by both the drawer and the card's branch menu.
+pub(crate) fn render_branch_list(
+    t: RepoglanceTokens,
+    branches: &[BranchInfo],
+    repo_id: &str,
+    id_prefix: &str,
+    in_menu: bool,
+    cx: &mut Context<VantageApp>,
+) -> AnyElement {
+    let default_branch = branches.iter().find(|branch| branch.is_default);
+    let rest: Vec<&BranchInfo> = branches
+        .iter()
+        .filter(|branch| !branch.is_default)
+        .collect();
+    let recent_count = rest.len().min(5);
+    let (recent, other) = rest.split_at(recent_count);
+
+    let mut groups = div().flex().flex_col().gap(px(14.0));
+    if let Some(branch) = default_branch {
+        groups = groups.child(drawer_branch_group(
+            t,
+            "Default Branch",
+            std::iter::once(branch),
+            repo_id,
+            id_prefix,
+            in_menu,
+            cx,
+        ));
+    }
+    if !recent.is_empty() {
+        groups = groups.child(drawer_branch_group(
+            t,
+            "Recent Branches",
+            recent.iter().copied(),
+            repo_id,
+            id_prefix,
+            in_menu,
+            cx,
+        ));
+    }
+    if !other.is_empty() {
+        groups = groups.child(drawer_branch_group(
+            t,
+            "Other Branches",
+            other.iter().copied(),
+            repo_id,
+            id_prefix,
+            in_menu,
+            cx,
+        ));
+    }
+    if in_menu {
+        groups.into_any_element()
+    } else {
+        div()
+            .child(groups)
+            .with_animation(
+                ElementId::Name(SharedString::from(format!("{id_prefix}-branches-anim"))),
+                Animation::new(std::time::Duration::from_millis(if cfg!(test) {
+                    1
+                } else {
+                    160
+                }))
+                .with_easing(ease_out_quint()),
+                |el, delta| el.opacity(if cfg!(test) { 1.0 } else { delta }),
+            )
+            .into_any_element()
+    }
+}
+
+/// One titled group of branches ("Default Branch", "Recent Branches", ...).
+#[allow(clippy::too_many_arguments)]
+fn drawer_branch_group<'a>(
+    t: RepoglanceTokens,
+    title: &'static str,
+    branches: impl Iterator<Item = &'a BranchInfo>,
+    repo_id: &str,
+    id_prefix: &str,
+    in_menu: bool,
+    cx: &mut Context<VantageApp>,
+) -> Div {
+    let mut group = div().flex().flex_col().gap(px(2.0)).child(
+        div()
+            .mb(px(4.0))
+            .px(px(10.0))
+            .text_size(px(13.0))
+            .font_weight(W_BOLD)
+            .text_color(t.text)
+            .child(title),
+    );
+    for branch in branches {
+        group = group.child(drawer_branch_row(
+            t, branch, repo_id, id_prefix, in_menu, cx,
+        ));
+    }
+    group
+}
+
+/// Local branch row: check when checked out, branch icon otherwise, age right.
+/// Clicking another branch switches to it.
+fn drawer_branch_row(
+    t: RepoglanceTokens,
+    branch: &BranchInfo,
+    repo_id: &str,
+    id_prefix: &str,
+    in_menu: bool,
+    cx: &mut Context<VantageApp>,
+) -> Stateful<Div> {
+    let icon_color = if branch.is_current { t.text } else { t.text2 };
+    let mut row = div()
+        .id(gpui::SharedString::from(format!(
+            "{id_prefix}-branch-{repo_id}-{}",
+            branch.name
+        )))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .when(branch.is_current, move |row| row.bg(t.hover))
+        .hover(move |s| s.bg(t.hover))
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(18.0))
+                .child(icon(
+                    if branch.is_current {
+                        "check"
+                    } else {
+                        "git-branch"
+                    },
+                    15.0,
+                    icon_color,
+                )),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .font_family(REPOGLANCE_FONT_SANS)
+                .text_size(px(13.0))
+                .font_weight(W_MEDIUM)
+                .text_color(t.text)
+                .truncate()
+                .child(branch.name.clone()),
+        )
+        .when(!branch.last_commit_time.trim().is_empty(), |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
+                    .child(branch.last_commit_time.clone()),
+            )
+        });
+    if !branch.is_current {
+        let switch_repo = repo_id.to_string();
+        let switch_branch = branch.name.clone();
+        row = row
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                if in_menu {
+                    this.close_file_menu(cx);
+                }
+                this.switch_branch(&switch_repo, &switch_branch, cx);
+            }));
+    }
+    row
+}
+
+#[allow(dead_code)]
+/// Worktree row with its branch, path and status badges.
+fn drawer_worktree_row(
+    t: RepoglanceTokens,
+    worktree: &vantage_core::git::worktrees::WorktreeInfo,
+    cx: &mut Context<VantageApp>,
+) -> Stateful<Div> {
+    let branch = worktree.display_branch();
+    let open_path = worktree.path.clone();
+    let mut row = div()
+        .id(SharedString::from(format!(
+            "repo-drawer-worktree-{}",
+            worktree.path
+        )))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .hover(move |s| s.bg(t.hover))
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(18.0))
+                .child(icon(
+                    if worktree.is_main {
+                        "folder"
+                    } else {
+                        "git-branch"
+                    },
+                    15.0,
+                    if worktree.is_main { t.text2 } else { t.accent },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .font_family(REPOGLANCE_FONT_SANS)
+                                .text_size(px(13.0))
+                                .font_weight(W_MEDIUM)
+                                .text_color(t.text)
+                                .truncate()
+                                .child(branch),
+                        )
+                        .when(worktree.is_main, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.behind.bg)
+                                    .text_color(t.behind.fg)
+                                    .text_size(px(10.0))
+                                    .font_weight(W_SEMIBOLD)
+                                    .child("Main"),
+                            )
+                        })
+                        .when(worktree.missing, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.diverged.bg)
+                                    .text_color(t.diverged.fg)
+                                    .text_size(px(10.0))
+                                    .font_weight(W_SEMIBOLD)
+                                    .child("Folder missing"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(REPOGLANCE_FONT_MONO)
+                        .text_size(px(11.0))
+                        .text_color(t.muted)
+                        .truncate()
+                        .child(worktree.path.clone()),
+                ),
+        );
+    if !worktree.missing {
+        row = row
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                this.open_worktree(&open_path, cx);
+            }));
+    }
+    row
+}
+
+#[allow(dead_code)]
 fn drawer_commit_row(
     t: RepoglanceTokens,
     icon_name: &'static str,
@@ -867,6 +1193,7 @@ fn file_pair(t: &RepoglanceTokens, status: FileChangeStatus) -> StatusPair {
     }
 }
 
+#[allow(dead_code)]
 fn drawer_sync_button(
     t: &RepoglanceTokens,
     id: &'static str,
@@ -938,6 +1265,8 @@ mod tests {
             has_remote: true,
             stash_count: 0,
             current_branch: "main".to_string(),
+            branch_count: 0,
+            worktree_count: 0,
             author: None,
             sync_state: RepoSyncState::Clean,
             operation: None,

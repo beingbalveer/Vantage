@@ -235,6 +235,7 @@ impl VantageApp {
         let current_sort = self.settings.sort;
         let mut sort_choices = div().flex().flex_wrap().gap(px(8.0));
         for (index, (sort, label)) in [
+            (SortOrder::Manual, "Manual (drag cards)"),
             (SortOrder::Recent, "Recent activity"),
             (SortOrder::Attention, "Attention first"),
             (SortOrder::Name, "Name"),
@@ -1426,6 +1427,24 @@ impl VantageApp {
                     release.version
                 )
             }
+            UpdateState::Downloading(release) => {
+                format!("Downloading Vantage v{}…", release.version)
+            }
+            UpdateState::Verifying(release) => {
+                format!("Verifying Vantage v{}…", release.version)
+            }
+            UpdateState::Installing(release) => {
+                format!("Installing Vantage v{}…", release.version)
+            }
+            UpdateState::ReadyToRestart { release, .. } => {
+                format!(
+                    "Vantage v{} is installed — restart to finish updating.",
+                    release.version
+                )
+            }
+            UpdateState::InstallFailed { release, error } => {
+                format!("Could not install Vantage v{}: {error}", release.version)
+            }
             UpdateState::Failed(error) => format!("Last check failed: {error}"),
         };
         let last_checked = self
@@ -1465,7 +1484,7 @@ impl VantageApp {
                     .items_center()
                     .gap(px(8.0))
                     .flex_shrink_0()
-                    .when(matches!(update_state, UpdateState::Available(_)), |row| {
+                    .when(update_state.release().is_some(), |row| {
                         row.child(
                             secondary_button(&theme, "View update", None)
                                 .debug_selector(|| "settings-view-update".to_string())
@@ -1528,8 +1547,8 @@ impl VantageApp {
                                 body_text(
                                     &theme,
                                     "Check GitHub Releases once after launch. Only an outbound \
-                                     request is made; nothing is downloaded or installed \
-                                     automatically.",
+                                     request is made; updates are downloaded and installed only \
+                                     when you choose Update Now.",
                                 )
                                 .text_color(t.muted),
                             ),

@@ -171,7 +171,7 @@ Bypasses are for exceptional recovery situations only; normal work must go throu
 
 ## What CI enforces
 
-- Pull requests to `main` and `staging` run formatting, strict clippy and locked workspace tests on macOS and Linux (`ubuntu-latest` and `macos-15`). A separate macOS-only job builds the universal app and runs `scripts/bundle-macos.sh` to package the DMG and cask.
+- Pull requests to `main` and `staging` run formatting, strict clippy and locked workspace tests on macOS and Linux (`ubuntu-latest` and `macos-15-intel`). A separate macOS-only job builds the universal app and runs `scripts/bundle-macos.sh` to package the DMG and cask.
 - Protected branches reject direct pushes and require pull requests with required checks; see [docs/BRANCH_PROTECTION.md](BRANCH_PROTECTION.md) for the exact rules.
 - Task PRs use squash merges; `staging` to `main` promotion PRs use merge commits so branch history is preserved.
 - Releases are automated through release-please from Conventional Commits on `main`; tagged releases are built and published by `.github/workflows/release.yml`. See [docs/RELEASING.md](RELEASING.md) for the release flow and manual fallback.
