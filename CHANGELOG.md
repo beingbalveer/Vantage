@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/beingbalveer/Vantage/compare/v0.8.0...v0.8.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **ci:** run release-please when its PR is auto-merged ([#30](https://github.com/beingbalveer/Vantage/issues/30)) ([abe6b43](https://github.com/beingbalveer/Vantage/commit/abe6b4342fd581ca58fcbc7aaa9d851332320c2b))
+
 ## [0.8.0](https://github.com/beingbalveer/Vantage/compare/v0.7.0...v0.8.0) (2026-12-28)
 
 
