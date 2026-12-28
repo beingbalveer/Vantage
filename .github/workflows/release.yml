@@ -19,8 +19,9 @@ jobs:
   release-macos:
     name: Build, sign and publish
     # Pinned image on Apple silicon: the runner is arm64 and cross-compiles the
-    # Intel slice, so the DMG is universal.
-    runs-on: macos-15
+    # Intel slice, so the DMG is universal. macos-26 has much better queue
+    # availability than the older macos-15 arm64 image.
+    runs-on: macos-26
     permissions:
       contents: write
     env:
